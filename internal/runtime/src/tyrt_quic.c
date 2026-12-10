@@ -505,6 +505,7 @@ static void *q_crypto_update_key_cb;
 static void *q_crypto_delete_aead_cb;
 static void *q_crypto_delete_cipher_cb;
 static void *q_crypto_get_path_challenge2_cb;
+static void *q_crypto_get_path_challenge_cb;
 static tyq_ossl_init_fn q_ossl_init;
 static tyq_ossl_ctx_new_fn q_ossl_ctx_new;
 static tyq_ossl_ctx_del_fn q_ossl_ctx_del;
@@ -540,7 +541,14 @@ static tyq_ssl_ctx_set_verify_fn q_ssl_ctx_set_verify;
 static tyq_ssl_ctx_set_sid_fn q_ssl_ctx_set_sid_ctx;
 
 #define TYQ_PROTO_VER_V1 0x00000001u
-#define TYQ_CALLBACKS_VERSION 3
+/* The callbacks version handed to the versioned constructors. V2, not V3:
+   V2's boundary is the end of begin_path_validation, which is exactly the
+   whole callbacks struct in ngtcp2 1.16 (Ubuntu), while 1.22 copies the same
+   prefix for V2 and simply leaves its later slots (get_new_connection_id2,
+   get_path_challenge_data2) empty. Both releases read the version-1 slots
+   those later ones replaced, and the loader fills them, so one number serves
+   both. Passing 3 is what made Ubuntu's 1.16 abort with "Unreachable". */
+#define TYQ_CALLBACKS_VERSION 2
 #define TYQ_SETTINGS_VERSION 3
 #define TYQ_TP_VERSION 1
 #define TYQ_PKT_INFO_VERSION 1
@@ -728,6 +736,15 @@ static int ty_quic_symbol(void *handle, const char *name, void **slot) {
   *slot = p;
   return 0;
 }
+
+/* A symbol some ngtcp2 releases have and older ones do not. The version-1
+   callback it replaces lives in the same soname, so both resolve into fields
+   that exist in every release, and a caller sets whichever it found. */
+static int ty_quic_symbol_opt(void *handle, const char *name, void **slot) {
+  void *p = dlsym(handle, name);
+  *slot = p;
+  return p ? 0 : -1;
+}
 #endif
 
 static int ty_quic_alpn_select(SSL *ssl, unsigned char **out, unsigned char *outlen,
@@ -850,8 +867,21 @@ static int ty_quic_load(void) {
                      &q_crypto_delete_aead_cb) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_delete_crypto_cipher_ctx_cb",
                      &q_crypto_delete_cipher_cb) < 0 ||
-      ty_quic_symbol(hc, "ngtcp2_crypto_get_path_challenge_data2_cb",
-                     &q_crypto_get_path_challenge2_cb) < 0 ||
+      /* Both forms are resolved when both exist: the callbacks version this
+         file hands the constructors is V2, whose prefix ends at
+         begin_path_validation -- past the version-1 slot but before the
+         version-2 one -- so the version-1 callback is the one a 1.22 library
+         actually copies. A 1.16 library has only the version-1 symbol. */
+      (ty_quic_symbol_opt(hc, "ngtcp2_crypto_get_path_challenge_data2_cb",
+                          &q_crypto_get_path_challenge2_cb),
+       ty_quic_symbol_opt(hc, "ngtcp2_crypto_get_path_challenge_data_cb",
+                          &q_crypto_get_path_challenge_cb),
+       (q_crypto_get_path_challenge2_cb || q_crypto_get_path_challenge_cb)
+           ? 0
+           : (snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
+                       "QUIC library not found: this ngtcp2 has neither "
+                       "get_path_challenge_data_cb nor its version-2 form"),
+              1)) ||
       ty_quic_symbol(hc, "ngtcp2_crypto_ossl_init", (void **)&q_ossl_init) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_ossl_ctx_new", (void **)&q_ossl_ctx_new) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_ossl_ctx_del", (void **)&q_ossl_ctx_del) < 0 ||
@@ -1127,7 +1157,14 @@ static void ty_quic_fill_callbacks(tyq_conn *c, tyq_callbacks *cb) {
   cb->recv_tx_key = ty_quic_recv_key_cb;
   cb->tls_early_data_rejected = ty_quic_handshake_completed_cb;
   cb->get_new_connection_id2 = ty_quic_get_new_cid2;
+  /* The same function answers the version-1 slot: its third argument is the
+     same 16-byte token as a pointer instead of a struct pointer. */
+  cb->get_new_connection_id = (tyq_any_fn)ty_quic_get_new_cid2;
   cb->get_path_challenge_data2 = (tyq_get_path_challenge2_fn)q_crypto_get_path_challenge2_cb;
+  /* The version-1 callback is what releases before 1.17 read; the version-2
+     one is what later releases prefer. Setting both is what makes one
+     binding serve Ubuntu's 1.16 and a 1.22 build alike. */
+  cb->get_path_challenge_data = (tyq_any_fn)q_crypto_get_path_challenge_cb;
 }
 
 static void ty_quic_fill_params(tyq_conn *c, tyq_transport_params *params) {

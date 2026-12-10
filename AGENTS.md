@@ -1028,7 +1028,11 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   才接上（per-session offer + server select callback，`ty_tls_alpn` 讀回；`https` 非 `h2` 就拒絕）。
   HTTP/3 的 framing 與 QPACK 在 Teyru（`lib/74`），QUIC transport 是新的 `tyrt_quic.c` 以 dlopen
   綁 ngtcp2＋crypto-ossl＋libssl（無標頭，API 切片本地宣告、`_Static_assert` 釘住結構尺寸）；
-  載入不到就具名 `IOException`。loopback 實測抓到的蟲：loopback factory 的 stream-id 編號與
+  載入不到就具名 `IOException`。**版本相容只靠傳 callbacks V2**：V2 邊界（到
+  `begin_path_validation`）正好是 ngtcp2 1.16 的完整 struct，1.22 複製這個前綴即可，v1 回呼
+  （`get_path_challenge_data`、`get_new_connection_id`）兩版都有，所以綁定對 Ubuntu 的 1.16 與
+  本機 1.22 同時可用（t362 在兩版的 .so 下都逐行相同，已量）。傳 V3 會讓 1.16 的
+  `ngtcp2_callbackslen_version` 落到 Unreachable abort。loopback 實測抓到的蟲：loopback factory 的 stream-id 編號與
   RFC 9000 §2.1 相反（自洽但對不上真 transport），已修。未涵蓋：0-RTT、遷移、client cert、
   Retry secret 是檔案內的固定常數（loopback 等級）。非同步 channel（`lib/70`）跑在既有 blocking
   channel 之上的 pool 執行緒：kernel 等待、沒有忙等；close 不保證喚醒已阻塞的 recv，lib 標頭寫明。
