@@ -601,6 +601,41 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   原本拿短規模的比值去支撐對外宣稱，那就正是計畫 §1.5 講的那個錯：整支程式短於 1 秒的計時
   說明的是啟動與小程式，不是吞吐。
 
+- **每次收集都重建整堆的 block-start bitmap，才是收集器最大的那一項（2026-12-11 改為按需）**：
+  `TEYRU_GCTRACE=1`（階段的 ns 計時是暫時加上去的，沒有留在樹裡）顯示 `bench_escape 20M`
+  每次收集的 pause 有 **86%** 花在 `build_block_starts`：4 MB heap（17 塊 256 KB 的
+  chunk）逐塊走 size word、順手寫起點位元，131k 個 block 約 0.52 ms；mark 只有 5.7%、
+  sweep 4.5%。`bench_string 16M` 是 87% / 7.8% / 4.2%，`bench_invoke 20M` 是 91% / 3.7% / 3.2%。
+  那個 bitmap 唯一的讀者是 `valid_obj` 的候選字查詢，而候選字只會出現在**掃描真的走到**的
+  chunk 裡，所以整堆重建大部分是白做的。改法：每個 chunk 記一個 `starts_gen`，收集開始時
+  `gc_gen++` 一次就讓所有 map 失效，`obj_in_chunk` 第一次碰到某個 chunk 時才建那一塊（平行
+  標記的 worker 之間用一個 mutex 序列化，每 chunk 每收集最多建一次）。沒有候選字指到的 chunk
+  不必有 map——它裡面沒有任何東西會被標記，反正整塊會被還回去。
+  **量測方法**（同機 linux/amd64 16 核、安靜時 load 1.4、`taskset -c 5`、交替執行、
+  每列取最小值）：兩個執行檔相比在這裡是錯的——它們只差 runtime 的文字，整程式 LTO 會
+  重新擺放程式碼，完全不配置的 `bench_loop` 就因此量到假的 6.6%（同一支執行檔 A/A 是
+  0.99，所以不是 harness 的偏差），與 §10 上面記的「單一佈局 ±10%」是同一件事。所以
+  A/B 用**同一個執行檔**，以一個暫時的環境開關切換 eager／lazy（量完就移除，沒有留在
+  樹裡），版面完全相同。**CPU 時間、最小值／中位數**：`bench_escape` 20M
+  0.420 → 0.390 s（1.077x／1.050x）、40M 0.840 → 0.790 s（1.063x／1.062x）；
+  `bench_string` 16M 0.510 → 0.450 s（1.133x／1.130x），短規模 20 萬次是 0.01 s，
+  低於 CPU 計時器的刻度；`bench_invoke` 20M 1.610 → 1.550 s（1.039x／1.025x）、
+  200M 16.340 → 15.480 s（1.056x／1.051x）；
+  對照組 `bench_loop`（零次收集）1.670 → 1.670 s、`bench_alloc`（逃逸分析後不配置）
+  中性。**收集 pause**（`TEYRU_GCTRACE=1`，同一個執行檔兩種模式）：`bench_escape` 40M
+  305 次收集共 **69.6 → 12.9 ms**、`bench_string` 16M 450 次共 **59.3 → 9.7 ms**、
+  `bench_invoke` 20M 305 次共 **68.8 → 9.9 ms**，每次平均 0.228 → 0.042／
+  0.132 → 0.022／0.226 → 0.032 ms。**同一批 pause 在負載 18–24 的機器上量到的是
+  35.0／96.7／252.2 ms 與 4.9–8.7 倍**：pause 是 wall clock，量測執行緒在停止世界
+  期間被排程器換下去的時間也記進去了，所以負載下只有比值可看、絕對值不可引用。
+  **不是**重做上面已否決的「配置時寫 bitmap」：那一條把 read-modify-write 塞進 inline
+  快路徑，這一條把「每次收集重走整個 heap」換成「只走掃描碰到的 chunk」，配置快路徑
+  一個字都沒動。正確性：`t57_gc_pressure`、`t245_dropped_reference`、
+  `t285_alloc_thread_stress` 綠，另加 `t135`／`t146`／`t159`／`t291`／`t304`／`t314`／`t316`
+  綠；`TEYRU_GC_STRESS=1`、`TEYRU_GC_VERIFY=1`（missing-root 檢查，沒有輸出）、
+  `TEYRU_GC_WORKERS=4` 都跑過；`emit` 對 `bench_string`／`t146_reflect`／`t02_oop` 與改前
+  逐位元組相同；`tyrt.c` 在 clang 與 gcc 的 `-O2 -Wall -Wextra` 下沒有警告。
+
 - **基準的量測方法與注意事項**（`/tmp/teyru-bench-report.md`，38 分鐘、10 節）：Java 那一欄
   每次都是全新的 JVM，短程式由暖機主導——同一個 fib(32) 暖機後 Java 只要 5–6 ms，而 Teyru 是
   4 ms，所以「fib 快 4.58 倍」大部分是冷解譯器造成的。**W10 把兩邊的量級一起量了出來**：短規模
@@ -1028,6 +1063,22 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   81,830 行），且它對用到註解的程式是具名拒絕（`TY-INT-0100`）。實測呼叫 TLS 的程式在兩個建置上
   一模一樣（都連 `libssl`、都印 `ctx=1`）。
 
+- **效能波（2026-12-11，全部有前後數字、語意不變）**：frame map 的 copy-temp 豁免
+  （`frames.go` 的 `copyTempExempt`：陣列引用複製暫存若在同一敘述內用完且中間沒有呼叫，
+  不必登記成 frame word）讓 `bench_loop` 長跑 **1.80s → 1.15s**（無 map 地板 1.12s），
+  `TestEveryFrameWordIsMapped` 獨立重推同一條豁免規則、同一個測試釘住。prune 的 live-dispatch
+  改以 slot 索引（`needIndex`）後，`emit` 時間 hello −27%、t146 −30%、webapp −43%（交錯量測、
+  產生的 C 逐位元組相同）；同一個 fixpoint 現在也剪 static-root 註冊行（`pruneStaticRoots`：
+  沒被活程式碼或反射成員表點名的 `ty_gc_register_static` 行清空、行數不動）讓 hello
+  **128,312 → 100,400 位元組（−21.8%）**，其餘四支程式同減固定量、輸出位元組不變。
+  GC 的 block-start bitmap 改成需求驅動（`chunk_starts_for_collection`，每 chunk 每收集只建一次、
+  `gc_gen` 一次失效全部）：收集暫停總和 escape 69.6→12.9ms、string 59.3→9.7ms、
+  invoke 68.8→9.9ms，bench 長跑快 4–13%。啟動的 mark_stack 8MB 與 profiler ring 2.3MB 改成
+  第一次收集／啟動取樣時才配置（BSS 的 huge-page first-touch 原本在 hello 啟動就付掉）；
+  hello 100,608 位元組、啟動 best 0.764ms、maxrss 5,648KB。Windows：`tyrt_quic.c` 補上
+  `TYPLAT_WANT_SOCKETS`（否則交叉建置 0/375，修後 **360/375**，其餘 15 是具名 TLS 拒絕）；
+  `EAGAIN` 在 mingw 是 11、`EWOULDBLOCK` 是 140 而 EWOULDBLOCK 映射被改成 EAGAIN、
+  `EINPROGRESS` 112 補進 `inProgress()`，t324 在 Wine 下由 FAIL 轉 PASS。
 - **HTTP/2、HTTP/3 與非同步 channel（`lib/73`、`lib/74`、`tyrt_quic.c`、`lib/70`）**：HTTP/2 是
   子集：循序單流（無多路複用）、CONTINUATION 重組、完整 HPACK 解碼（Huffman 與動態表）、編碼端只發
   literal-without-indexing；接收窗不補充，超窗的 body 在送出 HEADERS 前具名拒絕。TLS 的 ALPN 在這輪
