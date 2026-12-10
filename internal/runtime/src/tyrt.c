@@ -146,12 +146,15 @@ typedef struct tychunk {
   size_t used, cap;
   char *mem;
   /* One bit per TY_ALIGN bytes of `mem`, set for every address that is the
-     start of a block. Rebuilt at the beginning of each collection from the size
-     words, and consulted by the root scan: a conservative stack word can point
-     anywhere inside a live object, and following such an interior word as if it
-     were an object traces a garbage class pointer -- and writes the mark bit
-     into a live object's payload. */
+     start of a block. Consulted by the root scan: a conservative stack word can
+     point anywhere inside a live object, and following such an interior word as
+     if it were an object traces a garbage class pointer -- and writes the mark
+     bit into a live object's payload. `starts_gen` is the collection whose walk
+     built it (see chunk_starts_for_collection): the map is built on demand,
+     when a candidate word first lands in this chunk, rather than by walking
+     every chunk up front. */
   uint8_t *starts;
+  uint64_t starts_gen;
   /* Set by the collector when it marks an object here: whether anything in the
      slab is still live, which is what decides between walking the slab and
      handing the whole thing back to the system. The mark phase is where that is
@@ -434,10 +437,16 @@ static _Thread_local tychunk *valid_obj_last = NULL;
    and a stale pointer would be a use after free. */
 static void valid_obj_forget(void) { valid_obj_last = NULL; }
 
+/* The start map's demand builder, defined beside the map itself below. */
+static void chunk_starts_for_collection(tychunk *c);
+
 /* obj_in_chunk answers for one chunk: 1 valid object, 0 not an object, -1 the
    address is not in this chunk at all. */
 static int obj_in_chunk(tychunk *c, char *p) {
   if (p < c->mem || p + TY_HDR > c->mem + c->used) return -1;
+  /* This chunk holds a candidate, so its map is needed: build it here rather
+     than for every chunk at the start of the collection. */
+  chunk_starts_for_collection(c);
   /* The map is indexed by block header, and `p` is a payload, so step back a
      header first. A p that lies below the chunk's first payload wraps the
      index and is rejected by the bound below. */
@@ -491,19 +500,52 @@ static void mark_block_start(tychunk *c, char *p) {
   if (i < c->cap / TY_ALIGN) c->starts[i >> 3] |= (uint8_t)(1u << (i & 7));
 }
 
-/* Rebuilds the block-start map by walking every slab's size words. The walk uses
+/* The collection a chunk's start map was last built for. Every collection bumps
+   it, which invalidates every map at once -- the sweep can free blocks and the
+   mutators allocate new ones, so a map is only good for the collection that
+   built it -- without a pass over the chunks. */
+static uint64_t gc_gen = 0;
+/* Serialises building one chunk's map between the mark workers, which run
+   concurrently. A chunk is built at most once per collection whatever the
+   worker count, and the lock is taken only by the worker that finds the map
+   stale, so its cost is one acquisition per chunk that receives a candidate. */
+static typlat_mutex gc_starts_mtx = TYPLAT_MUTEX_INITIALIZER;
+
+/* Rebuilds one chunk's block-start map by walking its size words. The walk uses
    the same rule as the sweep, so the two passes agree on where blocks begin. */
-static void build_block_starts(void) {
-  for (size_t i = 0; i < gc_nslabs; i++) {
-    tychunk *c = gc_slabs[i];
-    memset(c->starts, 0, TY_START_BYTES(c->cap));
-    for (char *p = c->mem; p < c->mem + c->used;) {
-      int64_t sz = (int64_t)(*(uint64_t *)p & TY_SIZE_MASK);
-      if (sz < (int64_t)TY_HDR) break;
-      mark_block_start(c, p);
-      p += sz;
-    }
+static void build_chunk_starts(tychunk *c) {
+  memset(c->starts, 0, TY_START_BYTES(c->cap));
+  for (char *p = c->mem; p < c->mem + c->used;) {
+    int64_t sz = (int64_t)(*(uint64_t *)p & TY_SIZE_MASK);
+    if (sz < (int64_t)TY_HDR) break;
+    mark_block_start(c, p);
+    p += sz;
   }
+}
+
+/* Brings one chunk's start map up to date for this collection.
+ *
+ * The map used to be rebuilt for every chunk at the beginning of every
+ * collection, whether or not anything pointed into that chunk. That walk is
+ * proportional to the heap, while marking is proportional to what is live: in
+ * examples/bench_escape (a 4MB heap, 50kB live) the walk was 86% of the
+ * collection and marking 5%. A chunk no candidate word names cannot contribute
+ * an object to the trace, so its map is not needed -- including for the chunks
+ * that are about to be handed back wholesale because nothing in them is live.
+ * Building it here, on the first candidate a chunk receives, makes the cost
+ * proportional to the chunks the scan actually reaches.
+ *
+ * The answer is per collection and not per chunk lifetime: blocks are freed and
+ * allocated between collections, and a map from an earlier collection would
+ * name blocks that no longer begin there. */
+static void chunk_starts_for_collection(tychunk *c) {
+  if (__atomic_load_n(&c->starts_gen, __ATOMIC_ACQUIRE) == gc_gen) return;
+  typlat_mutex_lock(&gc_starts_mtx);
+  if (__atomic_load_n(&c->starts_gen, __ATOMIC_RELAXED) != gc_gen) {
+    build_chunk_starts(c);
+    __atomic_store_n(&c->starts_gen, gc_gen, __ATOMIC_RELEASE);
+  }
+  typlat_mutex_unlock(&gc_starts_mtx);
 }
 
 /* --------------------------------------------------------- parallel marking
@@ -604,9 +646,12 @@ static inline void gc_cpu_relax(void) {
 #endif
 }
 
-/* The serial fallback's mark stack, unchanged: one thread, and the existing
-   bound. The parallel path never touches it. */
-static void *mark_stack[1 << 20];
+/* The serial fallback's mark stack: one thread, and the existing bound. The
+   parallel path never touches it. Allocated on the first collection rather
+   than a static array: eight megabytes of never-touched BSS still fault in
+   the huge pages around them at startup (measured on hello: ~0.1 ms and
+   2 MB of RSS), and the first collection is the only place that needs it. */
+static void **mark_stack;
 static size_t mark_sp = 0;
 
 static void trace_object(void *obj, gc_mark_ctx *ctx);
@@ -1300,6 +1345,11 @@ static size_t heap_used(void) {
    TEYRU_GCTRACE. */
 static void gc_collect(const char *trigger) {
   if (gc_disabled) return;
+  if (!mark_stack) {
+    /* Before the world stops, so the pause does not include the allocation. */
+    mark_stack = (void **)malloc((size_t)(1 << 20) * sizeof(void *));
+    if (!mark_stack) abort();
+  }
   int64_t started = gc_trace ? typlat_monotonic_ns() : 0;
   size_t before = 0;
   /* This thread's own slab, before anything reads a watermark. */
@@ -1309,7 +1359,10 @@ static void gc_collect(const char *trigger) {
   ty_gc_stop_world();
   collect_slabs();
   if (gc_trace) before = gc_slab_used;
-  build_block_starts();
+  /* Every chunk's start map is invalid now (blocks were freed and allocated
+     since the last collection) and is rebuilt on demand by the first candidate
+     the scan lands in that chunk. */
+  gc_gen++;
   /* The roots, and then the trace. Which of the two paths runs is decided
      before either starts: the serial one keeps the mark stack it always had,
      and the parallel one splits the roots across the workers and traces on all
@@ -1524,6 +1577,10 @@ static tychunk *chunk_new(size_t total) {
     c->used = 0;
   c->next = NULL;
   c->live_any = 0;
+  /* No collection has built this chunk's map yet, and it is malloc'd memory, so
+     this field has to be written: a garbage value that happened to equal the
+     current generation would have the scan read a map that was never built. */
+  c->starts_gen = 0;
   if (!c->mem || !c->starts) abort();
   return c;
 }
@@ -2882,7 +2939,9 @@ typedef struct typrof_sample {
   uintptr_t frames[TY_PROF_FRAMES];
   int32_t nframes;
 } typrof_sample;
-static typrof_sample ty_prof_ring[TY_PROF_MAX];
+/* Allocated at first start, not a static array: two megabytes of BSS fault
+   in their huge pages at startup even in a program that never profiles. */
+static typrof_sample *ty_prof_ring;
 static volatile uint64_t ty_prof_taken = 0;
 static volatile sig_atomic_t ty_prof_running = 0;
 static volatile sig_atomic_t ty_prof_in_handler = 0;
@@ -2892,7 +2951,7 @@ static int64_t ty_prof_interval_us = 5000;
 static void ty_prof_handler(int sig, siginfo_t *info, void *uctx) {
   (void)sig;
   (void)info;
-  if (!ty_prof_running || ty_prof_in_handler) return;
+  if (!ty_prof_running || ty_prof_in_handler || !ty_prof_ring) return;
   ty_prof_in_handler = 1;
   uintptr_t leaf = 0;
 #if defined(__x86_64__)
@@ -2935,7 +2994,11 @@ static void ty_prof_stop_c(void) {
 static int32_t ty_prof_start_c(void) {
   if (ty_prof_running) return 1;
   ty_prof_stop_c();
-  memset(ty_prof_ring, 0, sizeof ty_prof_ring);
+  if (!ty_prof_ring) {
+    ty_prof_ring = (typrof_sample *)calloc(TY_PROF_MAX, sizeof(typrof_sample));
+    if (!ty_prof_ring) return 0;
+  }
+  memset(ty_prof_ring, 0, (size_t)TY_PROF_MAX * sizeof(typrof_sample));
   __atomic_store_n(&ty_prof_taken, 0, __ATOMIC_RELAXED);
   /* First unwinder use happens here, in ordinary context. */
   void *warm[TY_PROF_FRAMES];
@@ -2947,6 +3010,8 @@ static int32_t ty_prof_start_c(void) {
   sa.sa_flags = SA_SIGINFO | SA_RESTART;
   if (sigaction(SIGPROF, &sa, &ty_prof_old) != 0) return 0;
   ty_prof_installed = 1;
+  /* Publish the ring before the flag that lets the handler read it. */
+  __atomic_thread_fence(__ATOMIC_RELEASE);
   ty_prof_running = 1;
   struct itimerval it;
   memset(&it, 0, sizeof it);
