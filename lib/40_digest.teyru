@@ -8,7 +8,9 @@ package teyru
    intermediates have to exist where the program can see them.
 
    What is here. MessageDigest.getInstance answers for MD5, SHA-1, SHA-224,
-   SHA-256, SHA-384 and SHA-512: the SHA-2 family is one block function over 32
+   SHA-256, SHA-384, SHA-512 and SHA3-224, SHA3-256, SHA3-384, SHA3-512: the
+   SHA-3 sizes are the Keccak sponge in lib/75_sha3.teyru, one permutation
+   over four rates. The SHA-2 family is one block function over 32
    or 64 bit words, so the four SHA-2 sizes fall out of two implementations and
    two initial values, and MD5 is the other block function the JDK ships.
    CRC32 is java.util.zip's reflected CRC-32, over the same Checksum interface
@@ -18,12 +20,14 @@ package teyru
 
    What is not here, and why each is a decision rather than an omission.
 
-   * The JDK at 21 also answers for SHA3-256 and its siblings and for
-     SHA-512/256 (and SHA-512/224). getInstance throws NoSuchAlgorithmException
-     for those instead of answering with a different digest: a digest that is
-     silently not the one the caller named is the worst thing this file could
-     do, while a name that is not known is a compile-time-sized problem a
-     caller can see.
+   * The JDK at 21 also answers for SHA-512/256 (and SHA-512/224), which
+     getInstance does not: those are the SHA-512 block function under two
+     further initial values, and until they are written they are refused by
+     name rather than answered with a different digest, since a digest that
+     is silently not the one the caller named is the worst thing this file
+     could do. SHAKE128/SHAKE256 are refused for the reason lib/75 records:
+     a variable-length output has no fixed length for this shape to promise,
+     and the JDK refuses both names here too.
    * getInstance(String, String) and getInstance(String, Provider) are absent,
      for the reason the rest of this library has no Provider: there are no
      providers to name, and a method that ignored its second argument would be
@@ -58,24 +62,26 @@ package teyru
    that input, which is the only oracle that can say whether the round
    constants, the padding and the byte order are right.
 
+   tests/programs/t363_sha3.teyru is the same arrangement for the SHA-3
+   sizes: the empty message, inputs that exactly fill and straddle each
+   rate, a multi-block message, and the same message fed byte at a time, in
+   slices and across rate boundaries, all against the JDK's answers.
+
    tests/programs/t171_crc32.teyru is the same arrangement for CRC32, against
    the same javac. What neither test can reach: a digest of a message larger
    than the counters, and the messages of the failures (an unknown algorithm
    name, a null array, a digest buffer too short) which are checked but printed
    through getMessage() alone, because a Teyru exception's toString carries
    this runtime's package where Java's carries java.security's. */
-
 class GeneralSecurityException extends Exception {
-  public GeneralSecurityException() {
-  }
+  public GeneralSecurityException() {}
   public GeneralSecurityException(String message) {
     super(message)
   }
 }
 
 class NoSuchAlgorithmException extends GeneralSecurityException {
-  public NoSuchAlgorithmException() {
-  }
+  public NoSuchAlgorithmException() {}
   public NoSuchAlgorithmException(String message) {
     super(message)
   }
@@ -84,8 +90,7 @@ class NoSuchAlgorithmException extends GeneralSecurityException {
 /* What digest(byte[], int, int) throws when the caller's buffer cannot hold the
    digest. Java declares it on that one method and nowhere else in this file. */
 class DigestException extends GeneralSecurityException {
-  public DigestException() {
-  }
+  public DigestException() {}
   public DigestException(String message) {
     super(message)
   }
@@ -101,6 +106,10 @@ class MessageDigest extends Object {
   private static final int SHA256 = 3
   private static final int SHA384 = 4
   private static final int SHA512 = 5
+  private static final int SHA3_224 = 6
+  private static final int SHA3_256 = 7
+  private static final int SHA3_384 = 8
+  private static final int SHA3_512 = 9
 
   /* MD5, RFC 1321: T[i] is floor(2^32 * abs(sin(i + 1))) and S[i] the per-round
      rotation. These are arrays rather than named constants for a reason worth
@@ -205,6 +214,10 @@ class MessageDigest extends Object {
   private int[] h32
   private long[] h64
 
+  /* The Keccak lanes for the SHA-3 kinds (lib/75_sha3.teyru); twenty-five
+     lanes, all zero at the start of a message. */
+  private long[] kState
+
   /* The bytes of the message that do not complete a block yet, and how many of
      them there are. The block is 64 bytes for the 32-bit kinds and 128 for the
      64-bit ones. */
@@ -233,7 +246,23 @@ class MessageDigest extends Object {
 
   /* ------------------------------------------------------- the structure */
 
+  private boolean isSha3() {
+    return kind == SHA3_224 || kind == SHA3_256 || kind == SHA3_384 || kind == SHA3_512
+  }
+
   private int blockSize() {
+    if (kind == SHA3_224) {
+      return 144
+    }
+    if (kind == SHA3_256) {
+      return 136
+    }
+    if (kind == SHA3_384) {
+      return 104
+    }
+    if (kind == SHA3_512) {
+      return 72
+    }
     if (kind == SHA384 || kind == SHA512) {
       return 128
     }
@@ -246,8 +275,15 @@ class MessageDigest extends Object {
     h32 = new int[8]
     h64 = new long[8]
     buf = new byte[blockSize()]
+    kState = new long[25]
+    for (int i = 0 : i < 25 : i++) {
+      kState[i] = 0
+    }
     bufLen = 0
     total = 0
+    if (isSha3()) {
+      return
+    }
     if (kind == MD5) {
       for (int i = 0 : i < 4 : i++) {
         h32[i] = MD5_IV[i]
@@ -291,6 +327,10 @@ class MessageDigest extends Object {
       sha1Block(b, off)
       return
     }
+    if (isSha3()) {
+      Keccak1600.absorbBlock(kState, b, off, blockSize())
+      return
+    }
     if (kind == SHA384 || kind == SHA512) {
       sha512Block(b, off)
       return
@@ -323,7 +363,7 @@ class MessageDigest extends Object {
         f = bb ^ c ^ d
         g = (3 * i + 5) % 16
       } else {
-        f = c ^ (bb | ~d)
+        f = c ^ (bb |~d)
         g = (7 * i) % 16
       }
       int tmp = d
@@ -436,7 +476,7 @@ class MessageDigest extends Object {
     for (int i = 0 : i < 16 : i++) {
       int j = off + i * 8
       w[i] = ((b[j] & 0xFFL) << 56) | ((b[j + 1] & 0xFFL) << 48) | ((b[j + 2] & 0xFFL) << 40) | ((b[j + 3] & 0xFFL) << 32) |
-             ((b[j + 4] & 0xFFL) << 24) | ((b[j + 5] & 0xFFL) << 16) | ((b[j + 6] & 0xFFL) << 8) | (b[j + 7] & 0xFFL)
+        ((b[j + 4] & 0xFFL) << 24) | ((b[j + 5] & 0xFFL) << 16) | ((b[j + 6] & 0xFFL) << 8) | (b[j + 7] & 0xFFL)
     }
     for (int i = 16 : i < 80 : i++) {
       long x = w[i - 15]
@@ -486,6 +526,11 @@ class MessageDigest extends Object {
      message's length in bits -- little-endian for MD5, big-endian for the SHA
      family, and 128 bits wide for the 64-bit pair. */
   private void finish() {
+    if (isSha3()) {
+      Keccak1600.absorbFinal(kState, buf, 0, bufLen, blockSize(), 0x06L)
+      bufLen = 0
+      return
+    }
     long bits = total << 3
     int bs = blockSize()
     int lenField = 8
@@ -531,6 +576,9 @@ class MessageDigest extends Object {
      big-endian -- and for SHA-224 and SHA-384 only as many words as the
      standard prints, which is where their lengths come from. */
   private byte[] stateBytes() {
+    if (isSha3()) {
+      return Keccak1600.squeeze(kState, digestLength(), blockSize())
+    }
     byte[] out = new byte[digestLength()]
     if (kind == MD5) {
       for (int i = 0 : i < 4 : i++) {
@@ -604,6 +652,18 @@ class MessageDigest extends Object {
     if (algorithm.equalsIgnoreCase("SHA-512") || algorithm.equalsIgnoreCase("SHA512")) {
       return new MessageDigest(SHA512, algorithm)
     }
+    if (algorithm.equalsIgnoreCase("SHA3-224")) {
+      return new MessageDigest(SHA3_224, algorithm)
+    }
+    if (algorithm.equalsIgnoreCase("SHA3-256")) {
+      return new MessageDigest(SHA3_256, algorithm)
+    }
+    if (algorithm.equalsIgnoreCase("SHA3-384")) {
+      return new MessageDigest(SHA3_384, algorithm)
+    }
+    if (algorithm.equalsIgnoreCase("SHA3-512")) {
+      return new MessageDigest(SHA3_512, algorithm)
+    }
     throw new NoSuchAlgorithmException(algorithm + " MessageDigest not available")
   }
 
@@ -631,6 +691,18 @@ class MessageDigest extends Object {
     if (kind == SHA384) {
       return 48
     }
+    if (kind == SHA3_224) {
+      return 28
+    }
+    if (kind == SHA3_256) {
+      return 32
+    }
+    if (kind == SHA3_384) {
+      return 48
+    }
+    if (kind == SHA3_512) {
+      return 64
+    }
     return 64
   }
 
@@ -655,6 +727,18 @@ class MessageDigest extends Object {
     }
     if (kind == SHA384) {
       return "SHA-384"
+    }
+    if (kind == SHA3_224) {
+      return "SHA3-224"
+    }
+    if (kind == SHA3_256) {
+      return "SHA3-256"
+    }
+    if (kind == SHA3_384) {
+      return "SHA3-384"
+    }
+    if (kind == SHA3_512) {
+      return "SHA3-512"
     }
     return "SHA-512"
   }
@@ -831,8 +915,7 @@ class CRC32 extends Object implements Checksum {
      the same value. */
   private int crc = -1
 
-  public CRC32() {
-  }
+  public CRC32() {}
 
   public void update(int b) {
     crc = (crc >>> 8) ^ TABLE[(crc ^ b) & 0xFF]

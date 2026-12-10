@@ -48,9 +48,8 @@ package teyru
      backslash escapes and #hex form of RFC2253 for attribute types RFC2253
      has no keyword for.
 
-   KeyStore is lib/71_keystore.teyru. PKCS#12 is refused there by name
-   rather than faked, for the same reason an unsupported signature OID is
-   refused here rather than read as something else.
+   KeyStore is lib/71_keystore.teyru, with PKCS#12 in
+   lib/76_pkcs12.teyru; both parse certificates through this file.
 
    How this file is verified: tests/programs/t347_x509.teyru embeds a
    self-signed RSA-2048 certificate (generated once with openssl, serial
@@ -613,7 +612,7 @@ class X509Certificate extends Certificate {
   private final byte[] signatureBytes
   private final String signatureOid
 
-  public X509Certificate(byte[] der, X500Principal subject, X500Principal issuer,
+  X509Certificate(byte[] der, X500Principal subject, X500Principal issuer,
     BigInteger serial, Instant notBefore, Instant notAfter, RsaPublicKey publicKey,
     int version, ArrayList<ArrayList<Object>> sans, byte[] tbsEncoded,
     byte[] signatureBytes, String signatureOid) {
@@ -744,17 +743,32 @@ class X509Certificate extends Certificate {
         }
         return true
       }
-      X509Certificate issuer = findIssuer(current, trustAnchors)
-      if (issuer == null) {
+      /* Every anchor naming this issuer is tried: with a rekeyed or
+         cross-signed CA, an earlier same-subject anchor may hold the
+         wrong key while a later one verifies. */
+      X509Certificate issuer = null
+      boolean named = false
+      for (int i = 0 : i < trustAnchors.length : i++) {
+        X509Certificate anchor = trustAnchors[i]
+        if (anchor == null ||!anchor.subject.equals(current.issuer)) {
+          continue
+        }
+        named = true
+        boolean ok
+        try {
+          ok = current.verify(anchor.publicKey)
+        } catch (SignatureException e) {
+          throw new CertificateException("signature verification failed for " + current.subject.toString() + ": " + e.getMessage())
+        }
+        if (ok) {
+          issuer = anchor
+          break
+        }
+      }
+      if (!named) {
         throw new CertificateException("issuer not trusted: " + current.issuer.toString())
       }
-      boolean ok
-      try {
-        ok = current.verify(issuer.publicKey)
-      } catch (SignatureException e) {
-        throw new CertificateException("signature verification failed for " + current.subject.toString() + ": " + e.getMessage())
-      }
-      if (!ok) {
+      if (issuer == null) {
         throw new CertificateException("signature does not match for " + current.subject.toString())
       }
       current = issuer
@@ -786,15 +800,6 @@ class X509Certificate extends Certificate {
       }
     }
     return false
-  }
-
-  private static X509Certificate findIssuer(X509Certificate cert, X509Certificate[] anchors) {
-    for (int i = 0 : i < anchors.length : i++) {
-      if (anchors[i] != null && anchors[i].subject.equals(cert.issuer)) {
-        return anchors[i]
-      }
-    }
-    return null
   }
 
   /* Each entry is [Integer type, value]: a String for rfc822Name (1),
@@ -893,6 +898,9 @@ class CertificateFactory {
     int[] sig = Der.next(der, algOuter[3])
     if (sig[0] != Der.BIT_STRING) {
       throw new CertificateParsingException("signatureValue is not a BIT STRING")
+    }
+    if (sig[3] != top[3]) {
+      throw new CertificateParsingException("trailing data inside certificate SEQUENCE")
     }
     byte[] sigBody = Der.body(der, sig)
     if (sigBody.length == 0 || sigBody[0] != 0) {

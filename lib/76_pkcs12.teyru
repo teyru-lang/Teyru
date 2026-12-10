@@ -1,0 +1,1456 @@
+package teyru
+
+/* java.security.KeyStore for the "PKCS12" type, in lib/76_pkcs12.teyru
+   beside lib/71_keystore.teyru, which defines the KeyStore class and the
+   JKS format. This file is the PKCS#12 half: a PFX file is
+
+     SEQUENCE { INTEGER 3, ContentInfo (authSafe), MacData OPTIONAL }
+
+   where authSafe is a data ContentInfo whose OCTET STRING body is a
+   SEQUENCE OF ContentInfo, each either data (a SafeContents: a SEQUENCE
+   OF SafeBag) or encryptedData (SafeBags under a PBE). A SafeBag is one
+   of: a certBag (an X.509 certificate), a pkcs8ShroudedKeyBag (an
+   EncryptedPrivateKeyInfo), a plain keyBag, or a safeContentsBag nesting
+   more of the same. Bags carry attributes: friendlyName (a BMPString)
+   is the alias, localKeyId ties the leaf cert bag to its key bag, and
+   the JDK's trustedCertEntry attribute marks a cert bag as a trusted
+   certificate entry rather than a chain link.
+
+   Reading, verified against files written by openssl (OpenSSL 3.5) and
+   by OpenJDK 21 itself, covers:
+
+   * PBES2 (PKCS#5) with PBKDF2 (PRF HmacSHA1/224/256/384/512) and
+     AES-128/192/256-CBC or DES-EDE3-CBC encryption -- the modern
+     openssl and JDK default. The PBKDF2 password bytes are the UTF-8
+     bytes of the password; that is what both writers emit and both
+     readers accept, checked byte for byte below.
+   * The legacy PKCS#12 PBEs with the RFC 7292 appendix-B KDF (SHA-1,
+     diversifier bytes 1 for key and 2 for IV): pbeWithSHA1And3-Key
+     TripleDES-CBC, the two-key variant, pbeWithSHA1And40BitRC2-CBC and
+     pbeWithSHA1And128BitRC2-CBC. The password there is the BMPString
+     form, UTF-16BE with its terminating NUL, as the KDF expects.
+   * The MAC: the key is the PKCS#12 KDF (diversifier 3, BMPString
+     password) under the MAC's digest, and the MAC value is HMAC of
+     that digest over the authSafe octet-string body. SHA-1 (legacy)
+     and SHA-256 (modern) are the two in the wild; SHA-224/384/512
+     follow the same construction. A MacData naming an HMAC algorithm
+     OID instead of a digest OID is also accepted, with the key then
+     tried as both the PKCS#12 KDF and PBKDF2 outputs, because writers
+     differ on which of the two the OID means and a wrong password
+     fails both alike. A wrong password at load is the JDK's
+     IOException("keystore password was incorrect"); a wrong key
+     password at getKey is UnrecoverableKeyException.
+
+   Writing is the modern form only, whichever form was read: PBES2 with
+   PBKDF2-HMAC-SHA256 and AES-256-CBC for both the shrouded key bag
+   (in a data ContentInfo, as openssl and the JDK both lay it out) and
+   the encrypted cert bags, under a SHA-256 MAC as above. OpenJDK 21
+   loads those bytes back (checked at authoring, in t364's notes), so
+   this is a store the JDK reads, not merely one this file rereads.
+
+   Deviations from the JDK, each named because each is visible:
+
+   * Aliases are lowercased, as lib/71's JKS spi does and as the JDK's
+     PKCS12 spi also does (verified: a JDK alias "MiXeD" enumerates as
+     "mixed" there too), so the two store types answer alike here.
+   * Chain assembly is the simple version: the leaf is the cert bag
+     whose localKeyId matches the key bag's (else whose friendlyName
+     matches the key's), and the rest of the chain follows issuer to
+     subject. A leftover cert bag becomes a trusted entry when it
+     carries the trustedCertEntry attribute, or a friendlyName that is
+     not its own subject name; the JDK writes a chain CA's friendlyName
+     as that subject name and consumes the bag into the chain, and a
+     bag with neither mark is dropped rather than answered under an
+     invented alias. The JDK's full CertPath-style assembly from an
+     unordered pool is not reproduced.
+   * A null password at load skips MAC verification (as the JDK
+     accepts a passwordless load) but encrypted contents then cannot
+     be opened and the load refuses them by name; an empty password is
+     zero bytes in both password encodings, where the JDK keeps empty
+     and null apart for the BMPString form. No fixture here exercises
+     either, and both are refusals, not silent misreads.
+   * SafeBag types other than the four above, PBES2 encryption schemes
+     other than AES-CBC and DES-EDE3-CBC, and legacy PBE OIDs other
+     than the four named are refused by OID with IOException at load
+     (UnrecoverableKeyException at getKey) rather than skipped: a bag
+     dropped silently is an alias this store would lie about.
+   * Only RSA keys are recovered, through lib/53_rsa, as in lib/71; a
+     shrouded key whose PKCS#8 algorithm is not rsaEncryption is
+     refused by UnrecoverableKeyException there.
+
+   KeyStore.getType() answers "PKCS12" for an instance got that way;
+   changing type is getInstance's job, as in the JDK. There is no
+   setKeyEntry: entries arrive by load and trusted certificates by
+   setCertificateEntry, exactly the surface lib/71 offers for JKS.
+
+   How this is verified: tests/programs/t364_pkcs12.teyru embeds two
+   files generated once with openssl from the same CA and leaf as
+   t354 (RSA-2048, leaf serial 0x2002, CA serial 0x1001): a modern
+   PBES2/AES-256 file and an unmodified openssl -legacy file (SHA-1
+   MAC, RC2-40 on the cert bags, PBEWithSHA1And3-KeyTripleDES-CBC on
+   the key bag), so both legacy schemes are exercised as openssl
+   emits them. Store password
+   "storepass123" is also the key password, as openssl's export makes
+   it. The program loads each, prints the fields lib/64 parses, the
+   recovered key's modulus against the leaf certificate's, and
+   store-then-reload; t364_pkcs12.java.ref is the same program on
+   OpenJDK 21 and its run is t364_pkcs12.expected. At authoring, the
+   bytes this file's store() wrote were also read back by a scratch
+   OpenJDK 21 program (alias, chain and key modulus all matched). */
+
+/* DER writing, for the store half. The reader is lib/53_rsa's Der and
+   lib/64's CertificateDer.oid; this is the matching writer, kept to the
+   tags a PFX needs. */
+final class Pkcs12DerW {
+  private Pkcs12DerW() {}
+
+  static byte[] tlv(int tag, byte[] content) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream()
+    out.write(tag)
+    int len = content.length
+    if (len < 128) {
+      out.write(len)
+    } else {
+      byte[] tmp = new byte[4]
+      int n = 0
+      int v = len
+      while (v > 0) {
+        tmp[3 - n] = (byte) v
+        v = v >>> 8
+        n++
+      }
+      out.write(128 | n)
+      out.write(tmp, 4 - n, n)
+    }
+    out.write(content, 0, content.length)
+    return out.toByteArray()
+  }
+
+  static byte[] concat(byte[]...parts) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream()
+    for (int i = 0 : i < parts.length : i++) {
+      out.write(parts[i], 0, parts[i].length)
+    }
+    return out.toByteArray()
+  }
+
+  static byte[] seq(byte[]...parts) {
+    return tlv(Der.SEQUENCE, concat(parts))
+  }
+
+  static byte[] setOf(byte[]...parts) {
+    return tlv(0x31, concat(parts))
+  }
+
+  static byte[] octet(byte[] body) {
+    return tlv(Der.OCTET_STRING, body)
+  }
+
+  static byte[] explicit0(byte[] inner) {
+    return tlv(0xa0, inner)
+  }
+
+  static byte[] implicit0(byte[] body) {
+    return tlv(0x80, body)
+  }
+
+  static byte[] nullTlv() {
+    return new byte[] { 5, 0 }
+  }
+
+  /* A non-negative INTEGER, minimal two's complement: leading zero
+     bytes dropped, then a zero kept when the top bit would read as a
+     sign. Every integer a PFX writes (version, counts, iterations) is
+     of this kind. */
+  static byte[] integer(long v) {
+    byte[] tmp = new byte[8]
+    for (int i = 7 : i >= 0 : i--) {
+      tmp[i] = (byte) v
+      v = v >>> 8
+    }
+    int at = 0
+    while (at < 7 && tmp[at] == 0 && (tmp[at + 1] & 128) == 0) {
+      at++
+    }
+    byte[] body = new byte[8 - at]
+    System.arraycopy(tmp, at, body, 0, body.length)
+    return tlv(Der.INTEGER, body)
+  }
+
+  /* A BMPString: UTF-16BE code units, the friendlyName encoding. No
+     terminator: attribute values are length-delimited, and the
+     terminator belongs to the KDF's password form, not to this. */
+  static byte[] bmp(String s) {
+    byte[] body = new byte[s.length() * 2]
+    for (int i = 0 : i < s.length() : i++) {
+      int c = s.charAt(i)
+      body[i * 2] = (byte) (c >> 8)
+      body[i * 2 + 1] = (byte) c
+    }
+    return tlv(0x1e, body)
+  }
+
+  private static byte[] subid(long v) {
+    byte[] tmp = new byte[10]
+    int at = 10
+    tmp[--at] = (byte) (v & 127)
+    v = v >>> 7
+    while (v != 0) {
+      tmp[--at] = (byte) (128 | (v & 127))
+      v = v >>> 7
+    }
+    byte[] out = new byte[10 - at]
+    System.arraycopy(tmp, at, out, 0, out.length)
+    return out
+  }
+
+  static byte[] oid(String dotted) {
+    long[] arcs = new long[12]
+    int n = 0
+    long v = 0
+    for (int i = 0 : i <= dotted.length() : i++) {
+      if (i == dotted.length() || dotted.charAt(i) == 46) {
+        arcs[n] = v
+        n++
+        v = 0
+      } else {
+        v = v * 10 + (dotted.charAt(i) - 48)
+      }
+    }
+    ByteArrayOutputStream body = new ByteArrayOutputStream()
+    byte[] first = subid(arcs[0] * 40 + arcs[1])
+    body.write(first, 0, first.length)
+    for (int i = 2 : i < n : i++) {
+      byte[] b = subid(arcs[i])
+      body.write(b, 0, b.length)
+    }
+    return tlv(Der.OID, body.toByteArray())
+  }
+}
+
+/* The password arithmetic: both encodings the format uses, PBKDF2
+   (RFC 8018, over lib/49's Mac), and the PKCS#12 KDF of RFC 7292
+   appendix B. Empirically (openssl's own PKCS12KDF oracle and both
+   fixture files): the KDF hashes D || I, diversifier first, then the
+   previous digest alone, iteration times; and each block's I update
+   adds B + 1 blockwise as big integers, B being the block hash A
+   repeated to the hash's block length. */
+final class Pkcs12Kdf {
+  private Pkcs12Kdf() {}
+
+  /* BMPString password bytes: UTF-16BE plus the terminating NUL char.
+     An empty password is zero bytes here (see the header deviation),
+     not a lone terminator. */
+  static byte[] bmpPassword(char[] password) {
+    if (password == null || password.length == 0) {
+      return new byte[0]
+    }
+    byte[] b = new byte[password.length * 2 + 2]
+    for (int i = 0 : i < password.length : i++) {
+      b[i * 2] = (byte) (password[i] >> 8)
+      b[i * 2 + 1] = (byte) password[i]
+    }
+    return b
+  }
+
+  /* The PBKDF2 password bytes: UTF-8. */
+  static byte[] utf8Password(char[] password) {
+    if (password == null || password.length == 0) {
+      return new byte[0]
+    }
+    return new String(password).getBytes()
+  }
+
+  static String macNameFor(String hashName) {
+    if (hashName.equals("SHA-1")) {
+      return "HmacSHA1"
+    }
+    if (hashName.equals("SHA-224")) {
+      return "HmacSHA224"
+    }
+    if (hashName.equals("SHA-256")) {
+      return "HmacSHA256"
+    }
+    if (hashName.equals("SHA-384")) {
+      return "HmacSHA384"
+    }
+    return "HmacSHA512"
+  }
+
+  static byte[] hmac(String hashName, byte[] key, byte[] data) {
+    Mac mac = Mac.getInstance(macNameFor(hashName))
+    /* Mac.init refuses an empty key (lib/49), but HMAC with an empty
+       key pads to the same zero block as a one-byte zero key, so the
+       substitution is the same MAC, not an approximation. */
+    if (key.length == 0) {
+      mac.init(new byte[] { 0 })
+    } else {
+      mac.init(key)
+    }
+    return mac.doFinal(data)
+  }
+
+  static int blockSize(String hashName) {
+    if (hashName.equals("SHA-384") || hashName.equals("SHA-512")) {
+      return 128
+    }
+    return 64
+  }
+
+  static byte[] digest(String hashName, byte[] data) {
+    return MessageDigest.getInstance(hashName).digest(data)
+  }
+
+  static byte[] pbkdf2(String hashName, byte[] password, byte[] salt, int iterations, int dkLen) {
+    int hLen = MessageDigest.getInstance(hashName).getDigestLength()
+    int blocks = (dkLen + hLen - 1) / hLen
+    byte[] out = new byte[dkLen]
+    byte[] saltBlock = new byte[salt.length + 4]
+    System.arraycopy(salt, 0, saltBlock, 0, salt.length)
+    for (int block = 1 : block <= blocks : block++) {
+      saltBlock[salt.length] = (byte) (block >>> 24)
+      saltBlock[salt.length + 1] = (byte) (block >>> 16)
+      saltBlock[salt.length + 2] = (byte) (block >>> 8)
+      saltBlock[salt.length + 3] = (byte) block
+      Mac mac = Mac.getInstance(macNameFor(hashName))
+      if (password.length == 0) {
+        mac.init(new byte[] { 0 })
+      } else {
+        mac.init(password)
+      }
+      byte[] u = mac.doFinal(saltBlock)
+      byte[] t = new byte[hLen]
+      System.arraycopy(u, 0, t, 0, hLen)
+      for (int r = 1 : r < iterations : r++) {
+        u = mac.doFinal(u)
+        for (int i = 0 : i < hLen : i++) {
+          t[i] = (byte) (t[i] ^ u[i])
+        }
+      }
+      int at = (block - 1) * hLen
+      int n = dkLen - at
+      if (n > hLen) {
+        n = hLen
+      }
+      System.arraycopy(t, 0, out, at, n)
+    }
+    return out
+  }
+
+  /* RFC 7292 B.2. `id` is 1 (key), 2 (IV) or 3 (MAC). */
+  static byte[] pkcs12Kdf(String hashName, int id, byte[] password, byte[] salt, int iterations, int dkLen) {
+    int v = blockSize(hashName)
+    int u = MessageDigest.getInstance(hashName).getDigestLength()
+    byte[] d = new byte[v]
+    for (int i = 0 : i < v : i++) {
+      d[i] = (byte) id
+    }
+    /* I = S || P, each repeated to a whole number of v-byte blocks. */
+    byte[] sRep = repeat(salt, v)
+    byte[] pRep = repeat(password, v)
+    byte[] iBytes = new byte[sRep.length + pRep.length]
+    System.arraycopy(sRep, 0, iBytes, 0, sRep.length)
+    System.arraycopy(pRep, 0, iBytes, sRep.length, pRep.length)
+    byte[] out = new byte[dkLen]
+    int blocks = (dkLen + u - 1) / u
+    for (int block = 0 : block < blocks : block++) {
+      byte[] a = digest(hashName, Pkcs12DerW.concat(d, iBytes))
+      for (int r = 1 : r < iterations : r++) {
+        a = digest(hashName, a)
+      }
+      int at = block * u
+      int n = dkLen - at
+      if (n > u) {
+        n = u
+      }
+      System.arraycopy(a, 0, out, at, n)
+      if (block + 1 < blocks) {
+        /* B is A repeated to v bytes; each v-byte block of I becomes
+           that block plus B plus one, as a big integer. */
+        byte[] b = new byte[v]
+        for (int i = 0 : i < v : i++) {
+          b[i] = a[i % u]
+        }
+        for (int off = 0 : off + v <= iBytes.length : off += v) {
+          int carry = 1
+          for (int j = v - 1 : j >= 0 : j--) {
+            int sum = (iBytes[off + j] & 255) + (b[j] & 255) + carry
+            iBytes[off + j] = (byte) sum
+            carry = sum >>> 8
+          }
+        }
+      }
+    }
+    return out
+  }
+
+  private static byte[] repeat(byte[] src, int v) {
+    if (src.length == 0) {
+      return new byte[0]
+    }
+    int n = v * ((src.length + v - 1) / v)
+    byte[] out = new byte[n]
+    for (int i = 0 : i < n : i++) {
+      out[i] = src[i % src.length]
+    }
+    return out
+  }
+}
+
+/* DES and DES-EDE3-CBC, because PKCS#5's legacy PBE for a private key
+   is 3DES and lib/52_cipher has no DES. The block cipher is a literal
+   transliteration of Go's crypto/des (public-domain-style BSD code,
+   FIPS PUB 46-3 tables): its permuteInitialBlock/FinalBlock bit
+   exchanges, its rotated Feistel with the precomputed sbox-plus-P
+   boxes, and its key schedule with the unpacked subkeys. Written with
+   longs masked to 32 bits wherever Go's uint32 wraps. Verified here
+   by the legacy fixture: the same bytes openssl encrypted under
+   PBEWithSHA1And3-KeyTripleDES-CBC decrypt to the PKCS#8 key whose
+   modulus the leaf certificate carries. */
+final class Pkcs12Des {
+  private Pkcs12Des() {}
+
+  private static final int[] PERM_FUNCTION = {
+    16, 25, 12, 11, 3, 20, 4, 15,
+    31, 17, 9, 6, 27, 14, 1, 22,
+    30, 24, 8, 18, 0, 5, 29, 23,
+    13, 19, 2, 26, 10, 21, 28, 7,
+  }
+  private static final int[] PC1 = {
+    7, 15, 23, 31, 39, 47, 55, 63,
+    6, 14, 22, 30, 38, 46, 54, 62,
+    5, 13, 21, 29, 37, 45, 53, 61,
+    4, 12, 20, 28, 1, 9, 17, 25,
+    33, 41, 49, 57, 2, 10, 18, 26,
+    34, 42, 50, 58, 3, 11, 19, 27,
+    35, 43, 51, 59, 36, 44, 52, 60,
+  }
+  private static final int[] PC2 = {
+    42, 39, 45, 32, 55, 51, 53, 28,
+    41, 50, 35, 46, 33, 37, 44, 52,
+    30, 48, 40, 49, 29, 36, 43, 54,
+    15, 4, 25, 19, 9, 1, 26, 16,
+    5, 11, 23, 8, 12, 7, 17, 0,
+    22, 3, 10, 14, 6, 20, 27, 24,
+  }
+  private static final int[] KS_ROT = { 1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1 }
+  /* The eight S-boxes, row-major in one flat table: s*64 + row*16 + col. */
+  private static final int[] SBOX = {
+    14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
+    0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+    4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
+    15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
+    3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
+    0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
+    13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
+    13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+    13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
+    1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
+    13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+    10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
+    3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
+    14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+    4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
+    11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
+    10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+    9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
+    4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
+    13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+    1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+    6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+    1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+    7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+    2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+  }
+
+  private static long[] feistelBox
+  private static boolean desReady = false
+  private static final long M32 = 4294967295L
+
+  private static long permuteBlock(long src, int[] perm) {
+    long block = 0
+    for (int position = 0 : position < perm.length : position++) {
+      long bit = (src >>> perm[position]) & 1L
+      block |= bit << (perm.length - 1 - position)
+    }
+    return block
+  }
+
+  private static void initFeistelBox() {
+    if (desReady) {
+      return
+    }
+    feistelBox = new long[512]
+    for (int s = 0 : s < 8 : s++) {
+      for (int i = 0 : i < 4 : i++) {
+        for (int j = 0 : j < 16 : j++) {
+          long f = ((long) SBOX[s * 64 + i * 16 + j]) << (4 * (7 - s))
+          f = permuteBlock(f, PERM_FUNCTION)
+          int row = ((i & 2) << 4) | (i & 1)
+          int col = j << 1
+          int t = row | col
+          f = ((f << 1) | (f >>> 31)) & M32
+          feistelBox[s * 64 + t] = f
+        }
+      }
+    }
+    desReady = true
+  }
+
+  private static long permuteInitialBlock(long block) {
+    long b1 = block >>> 48
+    long b2 = block << 48
+    block ^= b1 ^ b2 ^ (b1 << 48) ^ (b2 >>> 48)
+    b1 = (block >>> 32) & 0xff00ffL
+    b2 = block & 0xff00ff00L
+    block ^= (b1 << 32) ^ b2 ^ (b1 << 8) ^ (b2 << 24)
+    b1 = block & 0x0f0f00000f0f0000L
+    b2 = block & 0x0000f0f00000f0f0L
+    block ^= b1 ^ b2 ^ (b1 >>> 12) ^ (b2 << 12)
+    b1 = block & 0x3300330033003300L
+    b2 = block & 0x00cc00cc00cc00ccL
+    block ^= b1 ^ b2 ^ (b1 >>> 6) ^ (b2 << 6)
+    b1 = block & 0xaaaaaaaa55555555L
+    block ^= b1 ^ (b1 >>> 33) ^ (b1 << 33)
+    return block
+  }
+
+  private static long permuteFinalBlock(long block) {
+    long b1 = block & 0xaaaaaaaa55555555L
+    block ^= b1 ^ (b1 >>> 33) ^ (b1 << 33)
+    b1 = block & 0x3300330033003300L
+    long b2 = block & 0x00cc00cc00cc00ccL
+    block ^= b1 ^ b2 ^ (b1 >>> 6) ^ (b2 << 6)
+    b1 = block & 0x0f0f00000f0f0000L
+    b2 = block & 0x0000f0f00000f0f0L
+    block ^= b1 ^ b2 ^ (b1 >>> 12) ^ (b2 << 12)
+    b1 = (block >>> 32) & 0xff00ffL
+    b2 = block & 0xff00ff00L
+    block ^= (b1 << 32) ^ b2 ^ (b1 << 8) ^ (b2 << 24)
+    b1 = block >>> 48
+    b2 = block << 48
+    block ^= b1 ^ b2 ^ (b1 << 48) ^ (b2 >>> 48)
+    return block
+  }
+
+  private static long[] ksRotate(long in) {
+    long[] out = new long[16]
+    long last = in & M32
+    for (int i = 0 : i < 16 : i++) {
+      int rot = KS_ROT[i]
+      long left = ((last << (4 + rot)) & M32) >>> 4
+      long right = ((last << 4) & M32) >>> (32 - rot)
+      out[i] = (left | right) & M32
+      last = out[i]
+    }
+    return out
+  }
+
+  private static long unpack(long x) {
+    return (((x >>> 6) & 255L)) |
+      (((x >>> 18) & 255L) << 8) |
+      (((x >>> 30) & 255L) << 16) |
+      (((x >>> 42) & 255L) << 24) |
+      (((x >>> 0) & 255L) << 32) |
+      (((x >>> 12) & 255L) << 40) |
+      (((x >>> 24) & 255L) << 48) |
+      (((x >>> 36) & 255L) << 56)
+  }
+
+  private static long[] subkeys(byte[] key, int off) {
+    initFeistelBox()
+    long key64 = 0
+    for (int i = 0 : i < 8 : i++) {
+      key64 = (key64 << 8) | (key[off + i] & 255)
+    }
+    long permutedKey = permuteBlock(key64, PC1)
+    long[] leftRot = ksRotate((permutedKey >>> 28) & M32)
+    long[] rightRot = ksRotate(((permutedKey << 4) & M32) >>> 4)
+    long[] sub = new long[16]
+    for (int i = 0 : i < 16 : i++) {
+      long pc2Input = (leftRot[i] << 28) | rightRot[i]
+      sub[i] = unpack(permuteBlock(pc2Input, PC2))
+    }
+    return sub
+  }
+
+  private static void feistel(long[] lr, long k0, long k1) {
+    long l = lr[0]
+    long r = lr[1]
+    long t = (r ^ (k0 >>> 32)) & M32
+    l = (l ^ feistelBox[7 * 64 + (int) (t & 63)] ^ feistelBox[5 * 64 + (int) ((t >>> 8) & 63)] ^ feistelBox[3 * 64 + (int) ((t >>> 16) & 63)] ^ feistelBox[1 * 64 + (int) ((t >>> 24) & 63)]) & M32
+    t = ((((r << 28) & M32) | (r >>> 4)) ^ (k0 & M32)) & M32
+    l = (l ^ feistelBox[6 * 64 + (int) (t & 63)] ^ feistelBox[4 * 64 + (int) ((t >>> 8) & 63)] ^ feistelBox[2 * 64 + (int) ((t >>> 16) & 63)] ^ feistelBox[0 * 64 + (int) ((t >>> 24) & 63)]) & M32
+    t = (l ^ (k1 >>> 32)) & M32
+    r = (r ^ feistelBox[7 * 64 + (int) (t & 63)] ^ feistelBox[5 * 64 + (int) ((t >>> 8) & 63)] ^ feistelBox[3 * 64 + (int) ((t >>> 16) & 63)] ^ feistelBox[1 * 64 + (int) ((t >>> 24) & 63)]) & M32
+    t = ((((l << 28) & M32) | (l >>> 4)) ^ (k1 & M32)) & M32
+    r = (r ^ feistelBox[6 * 64 + (int) (t & 63)] ^ feistelBox[4 * 64 + (int) ((t >>> 8) & 63)] ^ feistelBox[2 * 64 + (int) ((t >>> 16) & 63)] ^ feistelBox[0 * 64 + (int) ((t >>> 24) & 63)]) & M32
+    lr[0] = l
+    lr[1] = r
+  }
+
+  /* One DES block. `sub` is the 16 subkeys for the key at keyOff in
+     key; the caller that reuses a key for many blocks generates once. */
+  static byte[] desBlock(long[] sub, byte[] src, int off, boolean decrypt) {
+    long b = 0
+    for (int i = 0 : i < 8 : i++) {
+      b = (b << 8) | (src[off + i] & 255)
+    }
+    b = permuteInitialBlock(b)
+    long[] lr = new long[] {(b >>> 32) & M32, b & M32 }
+    lr[0] = ((lr[0] << 1) | (lr[0] >>> 31)) & M32
+    lr[1] = ((lr[1] << 1) | (lr[1] >>> 31)) & M32
+    if (decrypt) {
+      for (int i = 0 : i < 8 : i++) {
+        feistel(lr, sub[15 - 2 * i], sub[15 - (2 * i + 1)])
+      }
+    } else {
+      for (int i = 0 : i < 8 : i++) {
+        feistel(lr, sub[2 * i], sub[2 * i + 1])
+      }
+    }
+    lr[0] = ((lr[0] << 31) | (lr[0] >>> 1)) & M32
+    lr[1] = ((lr[1] << 31) | (lr[1] >>> 1)) & M32
+    long pre = (lr[1] << 32) | lr[0]
+    long out = permuteFinalBlock(pre)
+    byte[] dst = new byte[8]
+    for (int i = 7 : i >= 0 : i--) {
+      dst[i] = (byte) out
+      out = out >>> 8
+    }
+    return dst
+  }
+
+  /* DES-EDE3-CBC decryption with PKCS#5 unpadding by the caller shape
+     lib/52 uses: a 24-byte key is K1,K2,K3; a 16-byte key is K1,K2 with
+     K3 = K1 (the two-key form); an 8-byte key is plain DES. Returns the
+     still-padded plaintext; the caller unpads so its failure can be
+     named in its own terms. */
+  static byte[] edeCbcDecrypt(byte[] key, byte[] iv, byte[] data) {
+    if (data.length == 0 || (data.length & 7) != 0) {
+      throw new IllegalArgumentException("ciphertext length is not a multiple of the DES block size")
+    }
+    long[] s1 = subkeys(key, 0)
+    long[] s2 = key.length >= 16 ? subkeys(key, 8) : s1
+    long[] s3 = key.length >= 24 ? subkeys(key, 16) : s1
+    byte[] out = new byte[data.length]
+    byte[] prev = new byte[8]
+    System.arraycopy(iv, 0, prev, 0, 8)
+    for (int off = 0 : off < data.length : off += 8) {
+      byte[] block = new byte[8]
+      System.arraycopy(data, off, block, 0, 8)
+      block = desBlock(s3, block, 0, true)
+      block = desBlock(s2, block, 0, false)
+      block = desBlock(s1, block, 0, true)
+      for (int i = 0 : i < 8 : i++) {
+        out[off + i] = (byte) (block[i] ^ prev[i])
+      }
+      System.arraycopy(data, off, prev, 0, 8)
+    }
+    return out
+  }
+}
+
+/* One shrouded or plain key bag, before it becomes a KeyStoreEntry:
+   the entry is built only once every cert bag has been seen, because
+   the chain hangs off the matching. */
+class Pkcs12KeyBag {
+  String friendly
+  byte[] localKeyId
+  byte[] keyBytes
+  boolean plain
+}
+
+class Pkcs12CertBag {
+  X509Certificate cert
+  String friendly
+  byte[] localKeyId
+  boolean trusted
+}
+
+/* An AlgorithmIdentifier split into its OID and its parameter TLV
+   (indices into the buffer it was read from; params is null when the
+   identifier carries none). */
+class Pkcs12Alg {
+  String oid
+  int[] params
+}
+
+/* PBES2 encryption output: the AlgorithmIdentifier DER and the
+   ciphertext under it. */
+class Pkcs12Enc {
+  byte[] alg
+  byte[] data
+}
+
+final class Pkcs12Codec {
+  private Pkcs12Codec() {}
+
+  private static final int ITERATIONS = 2048
+
+  static boolean bytesEqual(byte[] a, byte[] b) {
+    if (a == null || b == null || a.length != b.length) {
+      return false
+    }
+    for (int i = 0 : i < a.length : i++) {
+      if (a[i] != b[i]) {
+        return false
+      }
+    }
+    return true
+  }
+
+  static long uintValue(byte[] buf, int[] tlv) {
+    long v = 0
+    for (int i = tlv[1] : i < tlv[3] : i++) {
+      v = (v << 8) | (buf[i] & 255)
+    }
+    return v
+  }
+
+  static Pkcs12Alg algOf(byte[] buf, int[] algSeq) {
+    Pkcs12Alg a = new Pkcs12Alg()
+    int[] oidTlv = Der.next(buf, algSeq[1])
+    a.oid = CertificateDer.oid(buf, oidTlv)
+    if (oidTlv[3] < algSeq[3]) {
+      a.params = Der.next(buf, oidTlv[3])
+    }
+    return a
+  }
+
+  static byte[] unpad(byte[] padded, int blockSize) {
+    if (padded.length == 0) {
+      throw new IllegalArgumentException("bad padding")
+    }
+    int n = padded[padded.length - 1] & 255
+    if (n < 1 || n > blockSize || n > padded.length) {
+      throw new IllegalArgumentException("bad padding")
+    }
+    for (int i = 0 : i < n : i++) {
+      if ((padded[padded.length - 1 - i] & 255) != n) {
+        throw new IllegalArgumentException("bad padding")
+      }
+    }
+    byte[] out = new byte[padded.length - n]
+    System.arraycopy(padded, 0, out, 0, out.length)
+    return out
+  }
+
+  static String hashForOid(String oid, boolean[] isHmacOid) {
+    isHmacOid[0] = false
+    if (oid.equals("1.3.14.3.2.26")) {
+      return "SHA-1"
+    }
+    if (oid.equals("2.16.840.1.101.3.4.2.4")) {
+      return "SHA-224"
+    }
+    if (oid.equals("2.16.840.1.101.3.4.2.1")) {
+      return "SHA-256"
+    }
+    if (oid.equals("2.16.840.1.101.3.4.2.2")) {
+      return "SHA-384"
+    }
+    if (oid.equals("2.16.840.1.101.3.4.2.3")) {
+      return "SHA-512"
+    }
+    if (oid.equals("1.2.840.113549.2.7")) {
+      isHmacOid[0] = true
+      return "SHA-1"
+    }
+    if (oid.equals("1.2.840.113549.2.8")) {
+      isHmacOid[0] = true
+      return "SHA-224"
+    }
+    if (oid.equals("1.2.840.113549.2.9")) {
+      isHmacOid[0] = true
+      return "SHA-256"
+    }
+    if (oid.equals("1.2.840.113549.2.10")) {
+      isHmacOid[0] = true
+      return "SHA-384"
+    }
+    if (oid.equals("1.2.840.113549.2.11")) {
+      isHmacOid[0] = true
+      return "SHA-512"
+    }
+    return null
+  }
+
+  /* Decrypt `data` under the AlgorithmIdentifier `algSeq` (a TLV in
+     `buf`) with `password`, unpadding PKCS#5. Refusals are
+     IllegalArgumentException named by OID; callers at load wrap them
+     in IOException and at getKey in UnrecoverableKeyException. */
+  static byte[] decryptAlg(byte[] buf, int[] algSeq, byte[] data, char[] password) {
+    Pkcs12Alg alg = algOf(buf, algSeq)
+    if (alg.oid.equals("1.2.840.113549.1.5.13")) {
+      return decryptPbes2(buf, alg.params, data, password)
+    }
+    if (alg.oid.equals("1.2.840.113549.1.12.1.3") || alg.oid.equals("1.2.840.113549.1.12.1.4") ||
+      alg.oid.equals("1.2.840.113549.1.12.1.6") || alg.oid.equals("1.2.840.113549.1.12.1.1")) {
+      return decryptLegacyPbe(buf, alg, data, password)
+    }
+    throw new IllegalArgumentException("unsupported PKCS12 encryption algorithm " + alg.oid)
+  }
+
+  private static byte[] decryptPbes2(byte[] buf, int[] params, byte[] data, char[] password) {
+    int[] kdfAlgSeq = Der.next(buf, params[1])
+    Pkcs12Alg kdfAlg = algOf(buf, kdfAlgSeq)
+    if (!kdfAlg.oid.equals("1.2.840.113549.1.5.12")) {
+      throw new IllegalArgumentException("unsupported PKCS12 KDF " + kdfAlg.oid)
+    }
+    int[] kp = kdfAlg.params
+    int[] saltTlv = Der.next(buf, kp[1])
+    byte[] salt = Der.body(buf, saltTlv)
+    int[] iterTlv = Der.next(buf, saltTlv[3])
+    long iterV = uintValue(buf, iterTlv)
+    if (iterV <= 0 || iterV > 100000000L) {
+      throw new IllegalArgumentException("bad PBKDF2 iteration count " + iterV)
+    }
+    int iterations = (int) iterV
+    long keyLenV = -1
+    String prfHash = "SHA-1"
+    int pos = iterTlv[3]
+    while (pos < kp[3]) {
+      int[] t = Der.next(buf, pos)
+      if (t[0] == Der.INTEGER) {
+        keyLenV = uintValue(buf, t)
+      } else if (t[0] == Der.SEQUENCE) {
+        Pkcs12Alg prf = algOf(buf, t)
+        boolean[] hmacOid = new boolean[] { false }
+        String h = hashForOid(prf.oid, hmacOid)
+        if (h == null) {
+          throw new IllegalArgumentException("unsupported PBKDF2 PRF " + prf.oid)
+        }
+        prfHash = h
+      } else {
+        throw new IllegalArgumentException("unsupported PBKDF2 parameter tag " + t[0])
+      }
+      pos = t[3]
+    }
+    int[] encAlgSeq = Der.next(buf, kdfAlgSeq[3])
+    Pkcs12Alg encAlg = algOf(buf, encAlgSeq)
+    byte[] iv = encAlg.params == null ? new byte[0] : Der.body(buf, encAlg.params)
+    int keyLen = keyLenV < 0 ? -1 : (int) keyLenV
+    if (encAlg.oid.equals("2.16.840.1.101.3.4.1.42") || encAlg.oid.equals("2.16.840.1.101.3.4.1.22") ||
+      encAlg.oid.equals("2.16.840.1.101.3.4.1.2")) {
+      if (keyLen < 0) {
+        keyLen = encAlg.oid.equals("2.16.840.1.101.3.4.1.42") ? 32 : encAlg.oid.equals("2.16.840.1.101.3.4.1.22") ? 24 : 16
+      }
+      byte[] key = Pkcs12Kdf.pbkdf2(prfHash, Pkcs12Kdf.utf8Password(password), salt, iterations, keyLen)
+      Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+      cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv))
+      return cipher.doFinal(data)
+    }
+    if (encAlg.oid.equals("1.2.840.113549.3.7") || encAlg.oid.equals("1.3.14.3.2.7")) {
+      if (keyLen < 0) {
+        keyLen = 24
+      }
+      byte[] key = Pkcs12Kdf.pbkdf2(prfHash, Pkcs12Kdf.utf8Password(password), salt, iterations, keyLen)
+      return unpad(Pkcs12Des.edeCbcDecrypt(key, iv, data), 8)
+    }
+    throw new IllegalArgumentException("unsupported PBES2 encryption scheme " + encAlg.oid)
+  }
+
+  private static byte[] decryptLegacyPbe(byte[] buf, Pkcs12Alg alg, byte[] data, char[] password) {
+    int[] saltTlv = Der.next(buf, alg.params[1])
+    byte[] salt = Der.body(buf, saltTlv)
+    int[] iterTlv = Der.next(buf, saltTlv[3])
+    long iterV = uintValue(buf, iterTlv)
+    if (iterV <= 0 || iterV > 100000000L) {
+      throw new IllegalArgumentException("bad PBE iteration count " + iterV)
+    }
+    int iterations = (int) iterV
+    byte[] bmp = Pkcs12Kdf.bmpPassword(password)
+    boolean is3des = alg.oid.equals("1.2.840.113549.1.12.1.3") || alg.oid.equals("1.2.840.113549.1.12.1.4")
+    int keyLen = alg.oid.equals("1.2.840.113549.1.12.1.3") ? 24 : alg.oid.equals("1.2.840.113549.1.12.1.4") ? 16 : alg.oid.equals("1.2.840.113549.1.12.1.6") ? 5 : 16
+    byte[] key = Pkcs12Kdf.pkcs12Kdf("SHA-1", 1, bmp, salt, iterations, keyLen)
+    byte[] iv = Pkcs12Kdf.pkcs12Kdf("SHA-1", 2, bmp, salt, iterations, 8)
+    if (is3des) {
+      return unpad(Pkcs12Des.edeCbcDecrypt(key, iv, data), 8)
+    }
+    int effective = alg.oid.equals("1.2.840.113549.1.12.1.6") ? 40 : 128
+    return unpad(Pkcs12Rc2.cbcDecrypt(key, effective, iv, data), 8)
+  }
+
+  /* PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC: the one scheme
+     store() writes, for both the key bag and the cert bags. */
+  static Pkcs12Enc encryptPbes2(byte[] plain, char[] password) {
+    byte[] salt = new byte[16]
+    new SecureRandom().nextBytes(salt)
+    byte[] iv = new byte[16]
+    new SecureRandom().nextBytes(iv)
+    byte[] key = Pkcs12Kdf.pbkdf2("SHA-256", Pkcs12Kdf.utf8Password(password), salt, ITERATIONS, 32)
+    Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+    cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv))
+    byte[] data = cipher.doFinal(plain)
+    byte[] prfAlg = Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.2.9"), Pkcs12DerW.nullTlv())
+    byte[] kdfParams = Pkcs12DerW.seq(Pkcs12DerW.octet(salt), Pkcs12DerW.integer(ITERATIONS),
+      Pkcs12DerW.integer(32), prfAlg)
+    byte[] kdfAlg = Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.5.12"), kdfParams)
+    byte[] encAlg = Pkcs12DerW.seq(Pkcs12DerW.oid("2.16.840.1.101.3.4.1.42"), Pkcs12DerW.octet(iv))
+    Pkcs12Enc enc = new Pkcs12Enc()
+    enc.alg = Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.5.13"), Pkcs12DerW.seq(kdfAlg, encAlg))
+    enc.data = data
+    return enc
+  }
+
+  /* The plain PKCS#8 for an entry, under the password the caller
+     gave. A plain keyBag answers regardless of password, as in the
+     JDK; a shrouded bag is decrypted now, so a wrong key password is
+     UnrecoverableKeyException here rather than at load. */
+  static byte[] recover(KeyStoreEntry entry, char[] password) {
+    if (entry.pkcs12Plain) {
+      return entry.protectedKey
+    }
+    byte[] epki = entry.protectedKey
+    try {
+      int[] top = Der.next(epki, 0)
+      if (top[0] != Der.SEQUENCE) {
+        throw new IllegalArgumentException("key bag is not an EncryptedPrivateKeyInfo")
+      }
+      int[] alg = Der.next(epki, top[1])
+      int[] octets = Der.next(epki, alg[3])
+      return decryptAlg(epki, alg, Der.body(epki, octets), password)
+    } catch (UnrecoverableKeyException ex) {
+      throw ex
+    } catch (Exception ex) {
+      throw new UnrecoverableKeyException("Get Key failed: " + ex.getMessage())
+    }
+  }
+
+  private static String stringValue(byte[] buf, int[] tlv) {
+    if (tlv[0] == 0x1e) {
+      StringBuilder sb = new StringBuilder()
+      for (int i = tlv[1] : i + 1 < tlv[3] : i += 2) {
+        sb.append((char) (((buf[i] & 255) << 8) | (buf[i + 1] & 255)))
+      }
+      return sb.toString()
+    }
+    return new String(Der.body(buf, tlv))
+  }
+
+  /* One SafeContents (a SEQUENCE OF SafeBag TLV in `buf`) into the
+     two bag lists, recursing into safeContentsBags. */
+  static void parseBags(byte[] buf, int[] seqTlv, ArrayList<Pkcs12KeyBag> keys, ArrayList<Pkcs12CertBag> certs) {
+    CertificateFactory cf = CertificateFactory.getInstance("X.509")
+    int pos = seqTlv[1]
+    while (pos < seqTlv[3]) {
+      int[] bag = Der.next(buf, pos)
+      pos = bag[3]
+      if (bag[0] != Der.SEQUENCE) {
+        throw new IllegalArgumentException("SafeBag is not a SEQUENCE")
+      }
+      int[] oidTlv = Der.next(buf, bag[1])
+      String bagOid = CertificateDer.oid(buf, oidTlv)
+      int[] valTlv = Der.next(buf, oidTlv[3])
+      if (valTlv[0] != 0xa0) {
+        throw new IllegalArgumentException("SafeBag value is not [0]")
+      }
+      int[] inner = Der.next(buf, valTlv[1])
+      String friendly = null
+      byte[] localKeyId = null
+      boolean trusted = false
+      if (valTlv[3] < bag[3]) {
+        int[] setTlv = Der.next(buf, valTlv[3])
+        int ap = setTlv[1]
+        while (ap < setTlv[3]) {
+          int[] attr = Der.next(buf, ap)
+          ap = attr[3]
+          int[] aOid = Der.next(buf, attr[1])
+          String attrOid = CertificateDer.oid(buf, aOid)
+          int[] values = Der.next(buf, aOid[3])
+          int[] value = Der.next(buf, values[1])
+          if (attrOid.equals("1.2.840.113549.1.9.20")) {
+            friendly = stringValue(buf, value)
+          } else if (attrOid.equals("1.2.840.113549.1.9.21")) {
+            localKeyId = Der.body(buf, value)
+          } else if (attrOid.equals("2.16.840.1.113894.746875.1.1")) {
+            trusted = true
+          }
+        }
+      }
+      if (bagOid.equals("1.2.840.113549.1.12.10.1.3")) {
+        int[] certOidTlv = Der.next(buf, inner[1])
+        String certOid = CertificateDer.oid(buf, certOidTlv)
+        if (!certOid.equals("1.2.840.113549.1.9.22.1")) {
+          throw new IllegalArgumentException("unsupported certBag type " + certOid)
+        }
+        int[] expTlv = Der.next(buf, certOidTlv[3])
+        int[] octTlv = Der.next(buf, expTlv[1])
+        byte[] certDer = Der.body(buf, octTlv)
+        Pkcs12CertBag cb = new Pkcs12CertBag()
+        cb.cert = cf.generateCertificate(new ByteArrayInputStream(certDer))
+        cb.friendly = friendly
+        cb.localKeyId = localKeyId
+        cb.trusted = trusted
+        certs.add(cb)
+      } else if (bagOid.equals("1.2.840.113549.1.12.10.1.2") || bagOid.equals("1.2.840.113549.1.12.10.1.1")) {
+        Pkcs12KeyBag kb = new Pkcs12KeyBag()
+        kb.friendly = friendly
+        kb.localKeyId = localKeyId
+        kb.plain = bagOid.equals("1.2.840.113549.1.12.10.1.1")
+        kb.keyBytes = CertificateDer.slice(buf, valTlv[1], inner[3])
+        keys.add(kb)
+      } else if (bagOid.equals("1.2.840.113549.1.12.10.1.6")) {
+        parseBags(buf, inner, keys, certs)
+      } else {
+        throw new IllegalArgumentException("unsupported PKCS12 bag type " + bagOid)
+      }
+    }
+  }
+
+  private static void verifyMac(byte[] all, int[] macData, byte[] authSafeBody, char[] password) {
+    int[] digestInfo = Der.next(all, macData[1])
+    int[] algSeq = Der.next(all, digestInfo[1])
+    Pkcs12Alg alg = algOf(all, algSeq)
+    int[] digestTlv = Der.next(all, algSeq[3])
+    byte[] stored = Der.body(all, digestTlv)
+    int[] saltTlv = Der.next(all, digestInfo[3])
+    byte[] salt = Der.body(all, saltTlv)
+    int[] iterTlv = Der.next(all, saltTlv[3])
+    long iterV = uintValue(all, iterTlv)
+    int iterations = iterV > 2147483647L ? 2147483647 : (int) iterV
+    boolean[] isHmacOid = new boolean[] { false }
+    String hashName = hashForOid(alg.oid, isHmacOid)
+    if (hashName == null) {
+      throw new IOException("unsupported PKCS12 MAC algorithm " + alg.oid)
+    }
+    int dkLen = MessageDigest.getInstance(hashName).getDigestLength()
+    byte[] macKey = Pkcs12Kdf.pkcs12Kdf(hashName, 3, Pkcs12Kdf.bmpPassword(password), salt, iterations, dkLen)
+    if (bytesEqual(Pkcs12Kdf.hmac(hashName, macKey, authSafeBody), stored)) {
+      return
+    }
+    if (isHmacOid[0]) {
+      byte[] altKey = Pkcs12Kdf.pbkdf2(hashName, Pkcs12Kdf.utf8Password(password), salt, iterations, dkLen)
+      if (bytesEqual(Pkcs12Kdf.hmac(hashName, altKey, authSafeBody), stored)) {
+        return
+      }
+    }
+    throw new IOException("keystore password was incorrect")
+  }
+
+  static void load(KeyStore ks, InputStream in, char[] password) {
+    ByteArrayOutputStream buf = new ByteArrayOutputStream()
+    int b = in.read()
+    while (b != -1) {
+      buf.write(b)
+      b = in.read()
+    }
+    byte[] all = buf.toByteArray()
+    ArrayList<Pkcs12KeyBag> keys = new ArrayList<Pkcs12KeyBag>()
+    ArrayList<Pkcs12CertBag> certs = new ArrayList<Pkcs12CertBag>()
+    try {
+      int[] top = Der.next(all, 0)
+      if (top[0] != Der.SEQUENCE || top[3] != all.length) {
+        throw new IOException("Invalid keystore format")
+      }
+      int[] versionTlv = Der.next(all, top[1])
+      if (uintValue(all, versionTlv) != 3) {
+        throw new IOException("Invalid keystore format")
+      }
+      int[] authSafeCi = Der.next(all, versionTlv[3])
+      int[] ciOidTlv = Der.next(all, authSafeCi[1])
+      if (!CertificateDer.oid(all, ciOidTlv).equals("1.2.840.113549.1.7.1")) {
+        throw new IOException("Invalid keystore format")
+      }
+      int[] expTlv = Der.next(all, ciOidTlv[3])
+      int[] octetTlv = Der.next(all, expTlv[1])
+      byte[] authSafeBody = Der.body(all, octetTlv)
+      if (authSafeCi[3] < top[3] && password != null) {
+        int[] macData = Der.next(all, authSafeCi[3])
+        verifyMac(all, macData, authSafeBody, password)
+      }
+      int[] authSafe = Der.next(authSafeBody, 0)
+      int pos = authSafe[1]
+      while (pos < authSafe[3]) {
+        int[] ci = Der.next(authSafeBody, pos)
+        pos = ci[3]
+        int[] cOidTlv = Der.next(authSafeBody, ci[1])
+        String cOid = CertificateDer.oid(authSafeBody, cOidTlv)
+        int[] cVal = Der.next(authSafeBody, cOidTlv[3])
+        if (cVal[0] != 0xa0) {
+          throw new IOException("Invalid keystore format")
+        }
+        int[] inner = Der.next(authSafeBody, cVal[1])
+        if (cOid.equals("1.2.840.113549.1.7.1")) {
+          byte[] bodyBytes = Der.body(authSafeBody, inner)
+          int[] bags = Der.next(bodyBytes, 0)
+          parseBags(bodyBytes, bags, keys, certs)
+        } else if (cOid.equals("1.2.840.113549.1.7.6")) {
+          byte[] authAll = authSafeBody
+          int[] encData = Der.next(authAll, cVal[1])
+          int[] encVer = Der.next(authAll, encData[1])
+          int[] eci = Der.next(authAll, encVer[3])
+          int[] dataOidTlv = Der.next(authAll, eci[1])
+          if (!CertificateDer.oid(authAll, dataOidTlv).equals("1.2.840.113549.1.7.1")) {
+            throw new IOException("unsupported PKCS12 encrypted content type " + CertificateDer.oid(authAll, dataOidTlv))
+          }
+          int[] algSeq2 = Der.next(authAll, dataOidTlv[3])
+          byte[] cipherBytes = new byte[0]
+          if (algSeq2[3] < eci[3]) {
+            int[] ctTlv = Der.next(authAll, algSeq2[3])
+            cipherBytes = Der.body(authAll, ctTlv)
+          }
+          if (password == null) {
+            throw new IOException("PKCS12 encrypted content needs a password")
+          }
+          byte[] plainBags = decryptAlg(authAll, algSeq2, cipherBytes, password)
+          int[] bags2 = Der.next(plainBags, 0)
+          parseBags(plainBags, bags2, keys, certs)
+        } else {
+          throw new IOException("unsupported PKCS12 content type " + cOid)
+        }
+      }
+    } catch (IOException ex) {
+      throw ex
+    } catch (CertificateException ex) {
+      throw ex
+    } catch (RuntimeException ex) {
+      throw new IOException(ex.getMessage())
+    }
+    buildEntries(ks, keys, certs, password)
+  }
+
+  private static void buildEntries(KeyStore ks, ArrayList<Pkcs12KeyBag> keys, ArrayList<Pkcs12CertBag> certs, char[] password) {
+    HashMap<String, KeyStoreEntry> fresh = new HashMap<String, KeyStoreEntry>()
+    ArrayList<String> freshOrder = new ArrayList<String>()
+    boolean[] claimed = new boolean[certs.size()]
+    for (int ki = 0 : ki < keys.size() : ki++) {
+      Pkcs12KeyBag kb = keys.get(ki)
+      String aliasRaw = kb.friendly
+      if (aliasRaw == null) {
+        aliasRaw = kb.localKeyId == null ? "key" + ki : CertificateDer.hex(kb.localKeyId, 0, kb.localKeyId.length)
+      }
+      KeyStoreEntry e = new KeyStoreEntry(KeyStore.normalizedAlias(aliasRaw), System.currentTimeMillis())
+      e.privateKey = true
+      e.pkcs12 = true
+      e.pkcs12Plain = kb.plain
+      e.protectedKey = kb.keyBytes
+      if (kb.plain) {
+        e.plainKey = kb.keyBytes
+      } else if (password != null) {
+        try {
+          e.plainKey = recover(e, password)
+        } catch (Exception ex) {
+          e.plainKey = null
+        }
+      }
+      ArrayList<X509Certificate> chainList = new ArrayList<X509Certificate>()
+      int leafIdx = -1
+      for (int i = 0 : i < certs.size() : i++) {
+        Pkcs12CertBag cb = certs.get(i)
+        if (!claimed[i] && cb.localKeyId != null && kb.localKeyId != null && bytesEqual(cb.localKeyId, kb.localKeyId)) {
+          leafIdx = i
+          break
+        }
+      }
+      if (leafIdx < 0) {
+        for (int i = 0 : i < certs.size() : i++) {
+          Pkcs12CertBag cb = certs.get(i)
+          if (!claimed[i] && cb.friendly != null && cb.friendly.equalsIgnoreCase(aliasRaw)) {
+            leafIdx = i
+            break
+          }
+        }
+      }
+      if (leafIdx >= 0) {
+        claimed[leafIdx] = true
+        chainList.add(certs.get(leafIdx).cert)
+        boolean progress = true
+        while (progress) {
+          progress = false
+          X500Principal issuer = chainList.get(chainList.size() - 1).getIssuerX500Principal()
+          for (int i = 0 : i < certs.size() : i++) {
+            if (!claimed[i] && certs.get(i).cert.getSubjectX500Principal().equals(issuer)) {
+              claimed[i] = true
+              chainList.add(certs.get(i).cert)
+              progress = true
+              break
+            }
+          }
+        }
+      }
+      if (chainList.size() > 0) {
+        X509Certificate[] chain = new X509Certificate[chainList.size()]
+        for (int i = 0 : i < chainList.size() : i++) {
+          chain[i] = chainList.get(i)
+        }
+        e.chain = chain
+      }
+      if (!fresh.containsKey(e.alias)) {
+        freshOrder.add(e.alias)
+      }
+      fresh.put(e.alias, e)
+    }
+    for (int i = 0 : i < certs.size() : i++) {
+      if (claimed[i]) {
+        continue
+      }
+      Pkcs12CertBag cb = certs.get(i)
+      boolean dnFriendly = cb.friendly != null && cb.friendly.equals(cb.cert.getSubjectX500Principal().getName())
+      if (!cb.trusted && (cb.friendly == null || dnFriendly)) {
+        continue
+      }
+      KeyStoreEntry e = new KeyStoreEntry(KeyStore.normalizedAlias(cb.friendly), System.currentTimeMillis())
+      e.privateKey = false
+      e.cert = cb.cert
+      if (!fresh.containsKey(e.alias)) {
+        freshOrder.add(e.alias)
+      }
+      fresh.put(e.alias, e)
+    }
+    ks.loadPkcs12Entries(fresh, freshOrder)
+  }
+
+  private static byte[] concatList(ArrayList < byte[] > parts) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream()
+    for (int i = 0 : i < parts.size() : i++) {
+      byte[] p = parts.get(i)
+      out.write(p, 0, p.length)
+    }
+    return out.toByteArray()
+  }
+
+  private static byte[] friendlyAttr(String alias) {
+    return Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.9.20"), Pkcs12DerW.setOf(Pkcs12DerW.bmp(alias)))
+  }
+
+  private static byte[] localAttr(byte[] id) {
+    return Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.9.21"), Pkcs12DerW.setOf(Pkcs12DerW.octet(id)))
+  }
+
+  private static byte[] trustedAttr() {
+    /* The JDK writes the trustedCertEntry attribute's value as the
+       anyExtendedKeyUsage OID (2.5.29.37.0) and its reader expects an
+       OID there (a BOOLEAN fails its load with "not an OID"); this
+       form is what OpenJDK 21 both writes and reads, verified at
+       authoring against a JDK-written file byte for byte in the
+       attribute. */
+    return Pkcs12DerW.seq(Pkcs12DerW.oid("2.16.840.1.113894.746875.1.1"), Pkcs12DerW.setOf(Pkcs12DerW.oid("2.5.29.37.0")))
+  }
+
+  private static byte[] bagBytes(String bagOid, byte[] valueTlv, ArrayList < byte[] > attrs) {
+    return Pkcs12DerW.seq(Pkcs12DerW.oid(bagOid), Pkcs12DerW.explicit0(valueTlv),
+      Pkcs12DerW.tlv(0x31, concatList(attrs)))
+  }
+
+  private static byte[] certBagValue(X509Certificate cert) {
+    return Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.9.22.1"),
+      Pkcs12DerW.explicit0(Pkcs12DerW.octet(cert.getEncoded())))
+  }
+
+  static void store(KeyStore ks, OutputStream out, char[] password) {
+    ArrayList < byte[] > keyBags = new ArrayList < byte[] > ()
+    ArrayList < byte[] > certBags = new ArrayList < byte[] > ()
+    ArrayList<String> order = ks.pkcs12Order()
+    for (int oi = 0 : oi < order.size() : oi++) {
+      String alias = order.get(oi)
+      KeyStoreEntry e = ks.pkcs12Entry(alias)
+      if (e.privateKey) {
+        byte[] plain = e.plainKey
+        if (plain == null) {
+          try {
+            plain = recover(e, password)
+          } catch (Exception ex) {
+            throw new IOException("cannot store PKCS12 key for alias " + alias + ": " + ex.getMessage())
+          }
+        }
+        byte[] localId
+        if (e.chain != null && e.chain.length > 0) {
+          localId = MessageDigest.getInstance("SHA-1").digest(e.chain[0].getEncoded())
+        } else {
+          localId = MessageDigest.getInstance("SHA-1").digest(plain)
+        }
+        Pkcs12Enc enc = encryptPbes2(plain, password)
+        byte[] epki = Pkcs12DerW.seq(enc.alg, Pkcs12DerW.octet(enc.data))
+        ArrayList < byte[] > keyAttrs = new ArrayList < byte[] > ()
+        keyAttrs.add(friendlyAttr(e.alias))
+        keyAttrs.add(localAttr(localId))
+        keyBags.add(bagBytes("1.2.840.113549.1.12.10.1.2", epki, keyAttrs))
+        if (e.chain != null) {
+          for (int ci = 0 : ci < e.chain.length : ci++) {
+            ArrayList < byte[] > attrs = new ArrayList < byte[] > ()
+            if (ci == 0) {
+              attrs.add(friendlyAttr(e.alias))
+              attrs.add(localAttr(localId))
+            } else {
+              attrs.add(friendlyAttr(e.chain[ci].getSubjectX500Principal().getName()))
+            }
+            certBags.add(bagBytes("1.2.840.113549.1.12.10.1.3", certBagValue(e.chain[ci]), attrs))
+          }
+        }
+      } else {
+        ArrayList < byte[] > attrs = new ArrayList < byte[] > ()
+        attrs.add(friendlyAttr(e.alias))
+        attrs.add(trustedAttr())
+        certBags.add(bagBytes("1.2.840.113549.1.12.10.1.3", certBagValue(e.cert), attrs))
+      }
+    }
+    ArrayList < byte[] > contents = new ArrayList < byte[] > ()
+    if (keyBags.size() > 0) {
+      byte[] safe = Pkcs12DerW.seq(concatList(keyBags))
+      contents.add(Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.7.1"),
+        Pkcs12DerW.explicit0(Pkcs12DerW.octet(safe))))
+    }
+    if (certBags.size() > 0) {
+      byte[] safePlain = Pkcs12DerW.seq(concatList(certBags))
+      Pkcs12Enc enc = encryptPbes2(safePlain, password)
+      byte[] eci = Pkcs12DerW.seq(Pkcs12DerW.integer(0),
+        Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.7.1"), enc.alg, Pkcs12DerW.implicit0(enc.data)))
+      contents.add(Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.7.6"),
+        Pkcs12DerW.explicit0(eci)))
+    }
+    byte[] authSafe = Pkcs12DerW.seq(concatList(contents))
+    byte[] macSalt = new byte[16]
+    new SecureRandom().nextBytes(macSalt)
+    byte[] macKey = Pkcs12Kdf.pkcs12Kdf("SHA-256", 3, Pkcs12Kdf.bmpPassword(password), macSalt, ITERATIONS, 32)
+    byte[] mac = Pkcs12Kdf.hmac("SHA-256", macKey, authSafe)
+    byte[] digestInfo = Pkcs12DerW.seq(Pkcs12DerW.seq(Pkcs12DerW.oid("2.16.840.1.101.3.4.2.1"), Pkcs12DerW.nullTlv()),
+      Pkcs12DerW.octet(mac))
+    byte[] macData = Pkcs12DerW.seq(digestInfo, Pkcs12DerW.octet(macSalt), Pkcs12DerW.integer(ITERATIONS))
+    byte[] pfx = Pkcs12DerW.seq(Pkcs12DerW.integer(3),
+      Pkcs12DerW.seq(Pkcs12DerW.oid("1.2.840.113549.1.7.1"), Pkcs12DerW.explicit0(Pkcs12DerW.octet(authSafe))),
+      macData)
+    out.write(pfx, 0, pfx.length)
+    out.flush()
+  }
+}
+
+/* RC2-CBC decryption, for the legacy PBE that puts RC2 on the cert
+   bags. A transliteration of RFC 2268 as implemented independently in
+   Go's x/crypto pkcs12/rc2 (the mix/mash round structure -- five
+   mixing rounds, a mash, six more, a mash, five more -- and the key
+   expansion's reverse final pass are RFC 2268's, and neither is the
+   shape a first reading guesses). The PI table is RFC 2268's
+   permutation. Only decryption is needed: nothing here writes RC2. */
+final class Pkcs12Rc2 {
+  private Pkcs12Rc2() {}
+
+  private static final int[] PI = {
+    0xd9, 0x78, 0xf9, 0xc4, 0x19, 0xdd, 0xb5, 0xed, 0x28, 0xe9, 0xfd, 0x79, 0x4a, 0xa0, 0xd8, 0x9d, 0xc6, 0x7e, 0x37, 0x83, 0x2b, 0x76, 0x53, 0x8e, 0x62, 0x4c, 0x64, 0x88, 0x44, 0x8b, 0xfb, 0xa2,
+    0x17, 0x9a, 0x59, 0xf5, 0x87, 0xb3, 0x4f, 0x13, 0x61, 0x45, 0x6d, 0x8d, 0x09, 0x81, 0x7d, 0x32, 0xbd, 0x8f, 0x40, 0xeb, 0x86, 0xb7, 0x7b, 0x0b, 0xf0, 0x95, 0x21, 0x22, 0x5c, 0x6b, 0x4e, 0x82, 0x54, 0xd6, 0x65, 0x93, 0xce, 0x60, 0xb2, 0x1c, 0x73, 0x56,
+    0xc0, 0x14, 0xa7, 0x8c, 0xf1, 0xdc, 0x12, 0x75, 0xca, 0x1f, 0x3b, 0xbe, 0xe4, 0xd1, 0x42, 0x3d, 0xd4, 0x30, 0xa3, 0x3c, 0xb6, 0x26, 0x6f, 0xbf, 0x0e, 0xda, 0x46, 0x69, 0x07, 0x57, 0x27, 0xf2,
+    0x1d, 0x9b, 0xbc, 0x94, 0x43, 0x03, 0xf8, 0x11, 0xc7, 0xf6, 0x90, 0xef, 0x3e, 0xe7, 0x06, 0xc3, 0xd5, 0x2f, 0xc8, 0x66, 0x1e, 0xd7, 0x08, 0xe8, 0xea, 0xde, 0x80, 0x52, 0xee, 0xf7, 0x84, 0xaa, 0x72, 0xac, 0x35, 0x4d, 0x6a, 0x2a, 0x96, 0x1a,
+    0xd2, 0x71, 0x5a, 0x15, 0x49, 0x74, 0x4b, 0x9f, 0xd0, 0x5e, 0x04, 0x18, 0xa4, 0xec, 0xc2, 0xe0, 0x41, 0x6e, 0x0f, 0x51, 0xcb, 0xcc, 0x24, 0x91, 0xaf, 0x50, 0xa1, 0xf4, 0x70, 0x39, 0x99, 0x7c, 0x3a, 0x85, 0x23, 0xb8,
+    0xb4, 0x7a, 0xfc, 0x02, 0x36, 0x5b, 0x25, 0x55, 0x97, 0x31, 0x2d, 0x5d, 0xfa, 0x98, 0xe3, 0x8a, 0x92, 0xae, 0x05, 0xdf, 0x29, 0x10, 0x67, 0x6c, 0xba, 0xc9, 0xd3, 0x00, 0xe6, 0xcf, 0xe1, 0x9e, 0xa8, 0x2c, 0x63, 0x16, 0x01,
+    0x3f, 0x58, 0xe2, 0x89, 0xa9, 0x0d, 0x38, 0x34, 0x1b, 0xab, 0x33, 0xff, 0xb0, 0xbb, 0x48, 0x0c, 0x5f, 0xb9, 0xb1, 0xcd, 0x2e, 0xc5, 0xf3, 0xdb, 0x47, 0xe5, 0xa5, 0x9c, 0x77, 0x0a, 0xa6, 0x20, 0x68, 0xfe, 0x7f, 0xc1, 0xad,
+  }
+
+  static int[] expandKey(byte[] key, int effectiveBits) {
+    byte[] l = new byte[128]
+    System.arraycopy(key, 0, l, 0, key.length)
+    int t = key.length
+    int t8 = (effectiveBits + 7) / 8
+    int shift = 8 + effectiveBits - 8 * t8
+    int tm = 255 % (1 << shift)
+    for (int i = t : i < 128 : i++) {
+      l[i] = (byte) PI[(l[i - 1] + l[i - t]) & 255]
+    }
+    l[128 - t8] = (byte) PI[l[128 - t8] & tm]
+    for (int i = 127 - t8 : i >= 0 : i--) {
+      l[i] = (byte) PI[(l[i + 1] ^ l[i + t8]) & 255]
+    }
+    int[] k = new int[64]
+    for (int i = 0 : i < 64 : i++) {
+      k[i] = (l[2 * i] & 255) | ((l[2 * i + 1] & 255) << 8)
+    }
+    return k
+  }
+
+  private static int rotl16(int x, int n) {
+    return ((x << n) | (x >>> (16 - n))) & 65535
+  }
+
+  static byte[] decryptBlock(int[] k, byte[] src, int off) {
+    int r0 = (src[off] & 255) | ((src[off + 1] & 255) << 8)
+    int r1 = (src[off + 2] & 255) | ((src[off + 3] & 255) << 8)
+    int r2 = (src[off + 4] & 255) | ((src[off + 5] & 255) << 8)
+    int r3 = (src[off + 6] & 255) | ((src[off + 7] & 255) << 8)
+    int j = 63
+    while (j >= 44) {
+      r3 = rotl16(r3, 11)
+      r3 = (r3 - k[j] - (r2 & r1) - ((r2 ^ 65535) & r0)) & 65535
+      j--
+      r2 = rotl16(r2, 13)
+      r2 = (r2 - k[j] - (r1 & r0) - ((r1 ^ 65535) & r3)) & 65535
+      j--
+      r1 = rotl16(r1, 14)
+      r1 = (r1 - k[j] - (r0 & r3) - ((r0 ^ 65535) & r2)) & 65535
+      j--
+      r0 = rotl16(r0, 15)
+      r0 = (r0 - k[j] - (r3 & r2) - ((r3 ^ 65535) & r1)) & 65535
+      j--
+    }
+    r3 = (r3 - k[r2 & 63]) & 65535
+    r2 = (r2 - k[r1 & 63]) & 65535
+    r1 = (r1 - k[r0 & 63]) & 65535
+    r0 = (r0 - k[r3 & 63]) & 65535
+    while (j >= 20) {
+      r3 = rotl16(r3, 11)
+      r3 = (r3 - k[j] - (r2 & r1) - ((r2 ^ 65535) & r0)) & 65535
+      j--
+      r2 = rotl16(r2, 13)
+      r2 = (r2 - k[j] - (r1 & r0) - ((r1 ^ 65535) & r3)) & 65535
+      j--
+      r1 = rotl16(r1, 14)
+      r1 = (r1 - k[j] - (r0 & r3) - ((r0 ^ 65535) & r2)) & 65535
+      j--
+      r0 = rotl16(r0, 15)
+      r0 = (r0 - k[j] - (r3 & r2) - ((r3 ^ 65535) & r1)) & 65535
+      j--
+    }
+    r3 = (r3 - k[r2 & 63]) & 65535
+    r2 = (r2 - k[r1 & 63]) & 65535
+    r1 = (r1 - k[r0 & 63]) & 65535
+    r0 = (r0 - k[r3 & 63]) & 65535
+    while (j >= 0) {
+      r3 = rotl16(r3, 11)
+      r3 = (r3 - k[j] - (r2 & r1) - ((r2 ^ 65535) & r0)) & 65535
+      j--
+      r2 = rotl16(r2, 13)
+      r2 = (r2 - k[j] - (r1 & r0) - ((r1 ^ 65535) & r3)) & 65535
+      j--
+      r1 = rotl16(r1, 14)
+      r1 = (r1 - k[j] - (r0 & r3) - ((r0 ^ 65535) & r2)) & 65535
+      j--
+      r0 = rotl16(r0, 15)
+      r0 = (r0 - k[j] - (r3 & r2) - ((r3 ^ 65535) & r1)) & 65535
+      j--
+    }
+    byte[] dst = new byte[8]
+    dst[0] = (byte) r0
+    dst[1] = (byte) (r0 >> 8)
+    dst[2] = (byte) r1
+    dst[3] = (byte) (r1 >> 8)
+    dst[4] = (byte) r2
+    dst[5] = (byte) (r2 >> 8)
+    dst[6] = (byte) r3
+    dst[7] = (byte) (r3 >> 8)
+    return dst
+  }
+
+  static byte[] cbcDecrypt(byte[] key, int effectiveBits, byte[] iv, byte[] data) {
+    if (data.length == 0 || (data.length & 7) != 0) {
+      throw new IllegalArgumentException("ciphertext length is not a multiple of the RC2 block size")
+    }
+    int[] k = expandKey(key, effectiveBits)
+    byte[] out = new byte[data.length]
+    byte[] prev = new byte[8]
+    System.arraycopy(iv, 0, prev, 0, 8)
+    for (int off = 0 : off < data.length : off += 8) {
+      byte[] block = decryptBlock(k, data, off)
+      for (int i = 0 : i < 8 : i++) {
+        out[off + i] = (byte) (block[i] ^ prev[i])
+      }
+      System.arraycopy(data, off, prev, 0, 8)
+    }
+    return out
+  }
+}
