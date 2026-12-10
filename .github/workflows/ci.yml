@@ -44,6 +44,9 @@ jobs:
           # cache; without this the restore step warns on every run.
           cache: false
 
+      - name: install ngtcp2 (the QUIC transport binding dlopens it)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libngtcp2-crypto-ossl0
+
       - name: build
         run: go build ./...
 
@@ -72,6 +75,9 @@ jobs:
           # go.mod has no requirements, so there is no go.sum and nothing to
           # cache; without this the restore step warns on every run.
           cache: false
+
+      - name: install ngtcp2 (the QUIC transport binding dlopens it)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libngtcp2-crypto-ossl0
 
       - name: build the compiler
         run: go build -o teyru ./cmd/teyru
