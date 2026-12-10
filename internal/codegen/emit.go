@@ -1176,6 +1176,9 @@ func (e *Emitter) signature(m *ast.Method) string {
 	ret := e.ctype(m.Result)
 	if m.IsCtor {
 		ret = "void"
+		if _, _, ok := e.nativeDelegatingCtor(m); ok {
+			ret = cname(m.Owner) + "*"
+		}
 	}
 	var params []string
 	if !m.IsStatic() {
@@ -1371,6 +1374,10 @@ func ctorCallIndex(b *ast.Block) int {
 // appear before the super()/this() call, and they run first.
 func (e *Emitter) emitCtorBody(cl *ast.Class, m *ast.Method) {
 	e.line("\n")
+	if call, nf, ok := e.nativeDelegatingCtor(m); ok {
+		e.line("return (%s*)%s;\n", cname(m.Owner), e.nativeDelegateCall(call, nf))
+		return
+	}
 	body := bodyOf(m)
 	idx := -1
 	if body != nil {

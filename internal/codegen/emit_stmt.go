@@ -605,6 +605,53 @@ func (e *Emitter) stackFieldWords(slot string, cl *ast.Class) string {
 	return frameFieldsMarkFor(fields)
 }
 
+// nativeDelegatingCtor reports whether m is the one constructor shape whose
+// delegate is native: a body of exactly one this(...) to a constructor the
+// runtime implements, in a class with no instance fields and no captured
+// locals. Such a constructor cannot run as a void function mutating this --
+// the native constructor allocates and returns a new object -- so its body
+// returns the delegate's result and a new-expression takes the call's value
+// instead of an allocation of its own.
+func (e *Emitter) nativeDelegatingCtor(m *ast.Method) (*ast.Call, nativeFn, bool) {
+	if m == nil || !m.IsCtor || m.Owner == nil || len(m.Owner.InstFields) != 0 || len(e.prog.CapturedVars(m.Owner)) != 0 {
+		return nil, nativeFn{}, false
+	}
+	body := bodyOf(m)
+	if body == nil || len(body.Stmts) != 1 {
+		return nil, nativeFn{}, false
+	}
+	es, ok := body.Stmts[0].(*ast.ExprStmt)
+	if !ok {
+		return nil, nativeFn{}, false
+	}
+	call, ok := es.X.(*ast.Call)
+	if !ok || !call.ThisCtor || call.Super || call.Method == nil {
+		return nil, nativeFn{}, false
+	}
+	nf, ok := nativeTable[nativeKey(call.Method)]
+	if !ok || nf.fn == "" {
+		return nil, nativeFn{}, false
+	}
+	return call, nf, true
+}
+
+// nativeDelegateCall renders the runtime call a native-delegating
+// constructor's this(...) names, with that constructor's arguments.
+func (e *Emitter) nativeDelegateCall(call *ast.Call, nf nativeFn) string {
+	ops := make([]seqOperand, 0, len(call.Args))
+	for i, a := range call.Args {
+		var want ast.Type
+		if i < len(call.Method.Params) {
+			want = call.Method.Params[i]
+		}
+		ops = append(ops, seqOperand{x: a, text: e.coerce(e.expr(a), a.GetType(), want)})
+	}
+	if nf.recv != "" && len(ops) > 0 {
+		ops[0].text = "(" + nf.recv + ")" + ops[0].text
+	}
+	return e.callTo(ops, nf.fn+"(", ")")
+}
+
 // exprStmt emits an expression as a statement.
 func (e *Emitter) exprStmt(x ast.Expr) {
 	switch v := x.(type) {

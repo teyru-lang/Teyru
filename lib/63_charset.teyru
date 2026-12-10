@@ -1,0 +1,364 @@
+package teyru
+
+/* java.nio.charset.Charset and StandardCharsets, over the six charsets above.
+
+   The encodings are Teyru loops over the native UTF-8 paths: UTF-8 itself is
+   String.getBytes() and String(byte[]), and the single-byte and UTF-16 forms
+   are code point and code unit walks in StandardCharsets below. Malformed
+   input is replaced, as the JDK's decoders replace it: an ill-formed UTF-8
+   sequence becomes U+FFFD through the native String constructor, a byte at
+   or over 128 under US-ASCII becomes U+FFFD, an odd trailing byte under a
+   UTF-16 form becomes U+FFFD, and an unpaired surrogate in UTF-16 input
+   becomes one U+FFFD that also consumes the following unit when there is
+   one -- the JDK decoder reads a high surrogate together with the unit that
+   should have completed it. Unmappable characters on encode become '?' in
+   the single-byte forms and U+FFFD in the UTF-16 forms, one replacement per
+   code point.
+
+   UTF-16 follows the JDK's byte order mark rules: encoding writes a
+   big-endian BOM (an empty string encodes to no bytes at all, as in the
+   JDK), decoding honours either BOM and otherwise reads big-endian. The
+   explicit UTF_16BE and UTF_16LE forms write and read no BOM, so a BOM
+   there is the character U+FEFF.
+
+   Deviations from the JDK, each visible only where named:
+
+   - Only the six charsets StandardCharsets names exist. forName of any
+     other name throws UnsupportedCharsetException.
+   - aliases() returns a String[] where the JDK returns a Set<String>; the
+     alias spellings and counts are the JDK's, the order is this table's.
+   - Charset is a concrete class here, not abstract as in the JDK.
+   - defaultCharset() is UTF-8, which is the JDK's default on the platform
+     this runtime targets (UTF-8 by default since JDK 18).
+   - String(byte[], String) and String.getBytes(String) throw
+     UnsupportedEncodingException for an unknown name, as the JDK does;
+     Charset.forName in the same program throws
+     UnsupportedCharsetException for it, also as the JDK does. */
+class UnsupportedCharsetException extends IllegalArgumentException {
+  public UnsupportedCharsetException(String message) {
+    super(message)
+  }
+}
+
+class UnsupportedEncodingException extends IOException {
+  public UnsupportedEncodingException(String message) {
+    super(message)
+  }
+}
+
+class Charset {
+  private final String charsetName
+  private final String[] aliasList
+
+  Charset(String name, String[] aliases) {
+    this.charsetName = name
+    this.aliasList = aliases
+  }
+
+  public String name() {
+    return charsetName
+  }
+
+  public String[] aliases() {
+    String[] copy = new String[aliasList.length]
+    int i = 0
+    while (i < aliasList.length) {
+      copy[i] = aliasList[i]
+      i++
+    }
+    return copy
+  }
+
+  public boolean canEncode() {
+    return true
+  }
+
+  public String displayName() {
+    return charsetName
+  }
+
+  public String displayName(Locale locale) {
+    return charsetName
+  }
+
+  public String toString() {
+    return charsetName
+  }
+
+  boolean hasName(String candidate) {
+    if (charsetName.equalsIgnoreCase(candidate)) {
+      return true
+    }
+    int i = 0
+    while (i < aliasList.length) {
+      if (aliasList[i].equalsIgnoreCase(candidate)) {
+        return true
+      }
+      i++
+    }
+    return false
+  }
+
+  public static Charset forName(String name) {
+    if (name == null) {
+      throw new IllegalArgumentException("charset name is null")
+    }
+    Charset[] all = new Charset[] { StandardCharsets.UTF_8, StandardCharsets.US_ASCII, StandardCharsets.ISO_8859_1, StandardCharsets.UTF_16, StandardCharsets.UTF_16BE, StandardCharsets.UTF_16LE }
+    int i = 0
+    while (i < all.length) {
+      if (all[i].hasName(name)) {
+        return all[i]
+      }
+      i++
+    }
+    throw new UnsupportedCharsetException(name)
+  }
+
+  public static Charset defaultCharset() {
+    return StandardCharsets.UTF_8
+  }
+}
+
+class StandardCharsets {
+  public static final Charset UTF_8 = new Charset("UTF-8", new String[] { "UTF8", "unicode-1-1-utf-8" })
+  public static final Charset US_ASCII = new Charset("US-ASCII", new String[] { "ASCII", "ANSI_X3.4-1968", "ANSI_X3.4-1986", "CP367", "IBM367", "ISO646-US", "ISO_646.irv:1991", "ISO_646.irv:1983", "csASCII", "us", "iso-ir-6", "646", "ascii7" })
+  public static final Charset ISO_8859_1 = new Charset("ISO-8859-1", new String[] { "ISO_8859-1", "ISO8859-1", "8859_1", "IBM819", "IBM-819", "cp819", "csISOLatin1", "l1", "latin1", "819", "ISO_8859-1:1987", "ISO_8859_1", "ISO8859_1", "iso-ir-100" })
+  public static final Charset UTF_16 = new Charset("UTF-16", new String[] { "UTF_16", "UnicodeBig", "unicode", "utf16" })
+  public static final Charset UTF_16BE = new Charset("UTF-16BE", new String[] { "UTF_16BE", "UnicodeBigUnmarked", "X-UTF-16BE", "ISO-10646-UCS-2" })
+  public static final Charset UTF_16LE = new Charset("UTF-16LE", new String[] { "UTF_16LE", "UnicodeLittleUnmarked", "X-UTF-16LE" })
+
+  private static final int K_UTF8 = 0
+  private static final int K_ASCII = 1
+  private static final int K_LATIN1 = 2
+  private static final int K_UTF16 = 3
+  private static final int K_UTF16BE = 4
+  private static final int K_UTF16LE = 5
+
+  private StandardCharsets() {}
+
+  static int kindOf(Charset cs) {
+    if (cs == UTF_8 || cs.name().equals("UTF-8")) {
+      return K_UTF8
+    }
+    if (cs == US_ASCII || cs.name().equals("US-ASCII")) {
+      return K_ASCII
+    }
+    if (cs == ISO_8859_1 || cs.name().equals("ISO-8859-1")) {
+      return K_LATIN1
+    }
+    if (cs == UTF_16BE || cs.name().equals("UTF-16BE")) {
+      return K_UTF16BE
+    }
+    if (cs == UTF_16LE || cs.name().equals("UTF-16LE")) {
+      return K_UTF16LE
+    }
+    return K_UTF16
+  }
+
+  public static byte[] encode(String s, Charset cs) {
+    if (s == null) {
+      throw new NullPointerException()
+    }
+    if (cs == null) {
+      throw new NullPointerException()
+    }
+    int kind = kindOf(cs)
+    if (kind == K_UTF8) {
+      return s.getBytes()
+    }
+    if (kind == K_ASCII) {
+      return encodeSingle(s, 128)
+    }
+    if (kind == K_LATIN1) {
+      return encodeSingle(s, 256)
+    }
+    if (kind == K_UTF16LE) {
+      return encodeUtf16(s, false, true)
+    }
+    if (kind == K_UTF16) {
+      return encodeUtf16(s, true, false)
+    }
+    return encodeUtf16(s, false, false)
+  }
+
+  private static byte[] encodeSingle(String s, int limit) {
+    int n = 0
+    int i = 0
+    while (i < s.length()) {
+      i += Character.charCount(s.codePointAt(i))
+      n++
+    }
+    byte[] out = new byte[n]
+    int k = 0
+    i = 0
+    while (i < s.length()) {
+      int cp = s.codePointAt(i)
+      i += Character.charCount(cp)
+      out[k] = (byte) (cp < limit ? cp : '?')
+      k++
+    }
+    return out
+  }
+
+  private static byte[] encodeUtf16(String s, boolean bom, boolean little) {
+    int units = 0
+    int i = 0
+    while (i < s.length()) {
+      int cp = s.codePointAt(i)
+      i += Character.charCount(cp)
+      if (cp >= 0x10000 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        units += (cp >= 0x10000 ? 2 : 1)
+      } else {
+        units++
+      }
+    }
+    int head = (bom && s.length() > 0) ? 2 : 0
+    byte[] out = new byte[head + units * 2]
+    int k = 0
+    if (head == 2) {
+      if (little) {
+        out[k] = (byte) 0xFF
+        out[k + 1] = (byte) 0xFE
+      } else {
+        out[k] = (byte) 0xFE
+        out[k + 1] = (byte) 0xFF
+      }
+      k += 2
+    }
+    i = 0
+    while (i < s.length()) {
+      int cp = s.codePointAt(i)
+      i += Character.charCount(cp)
+      if (cp >= 0xD800 && cp <= 0xDFFF) {
+        cp = 0xFFFD
+      }
+      if (cp >= 0x10000) {
+        int hi = 0xD800 + ((cp - 0x10000) >> 10)
+        int lo = 0xDC00 + ((cp - 0x10000) & 0x3FF)
+        k = putUnit(out, k, hi, little)
+        k = putUnit(out, k, lo, little)
+      } else {
+        k = putUnit(out, k, cp, little)
+      }
+    }
+    return out
+  }
+
+  private static int putUnit(byte[] out, int k, int unit, boolean little) {
+    if (little) {
+      out[k] = (byte) unit
+      out[k + 1] = (byte) (unit >> 8)
+    } else {
+      out[k] = (byte) (unit >> 8)
+      out[k + 1] = (byte) unit
+    }
+    return k + 2
+  }
+
+  public static char[] decode(byte[] bytes, Charset cs) {
+    if (bytes == null) {
+      throw new NullPointerException()
+    }
+    return decode(bytes, 0, bytes.length, cs)
+  }
+
+  public static char[] decode(byte[] bytes, int offset, int length, Charset cs) {
+    if (bytes == null) {
+      throw new NullPointerException()
+    }
+    if (cs == null) {
+      throw new NullPointerException()
+    }
+    if (offset < 0 || length < 0 || offset + length > bytes.length) {
+      throw new IndexOutOfBoundsException()
+    }
+    int kind = kindOf(cs)
+    if (kind == K_UTF8) {
+      return new String(bytes, offset, length).toCharArray()
+    }
+    if (kind == K_ASCII) {
+      char[] out = new char[length]
+      int i = 0
+      while (i < length) {
+        int v = bytes[offset + i] & 0xFF
+        out[i] = v < 128 ? (char) v : '\uFFFD'
+        i++
+      }
+      return out
+    }
+    if (kind == K_LATIN1) {
+      char[] out = new char[length]
+      int i = 0
+      while (i < length) {
+        out[i] = (char) (bytes[offset + i] & 0xFF)
+        i++
+      }
+      return out
+    }
+    if (kind == K_UTF16) {
+      if (length >= 2 && (bytes[offset] & 0xFF) == 0xFE && (bytes[offset + 1] & 0xFF) == 0xFF) {
+        return decodeUtf16(bytes, offset + 2, length - 2, false)
+      }
+      if (length >= 2 && (bytes[offset] & 0xFF) == 0xFF && (bytes[offset + 1] & 0xFF) == 0xFE) {
+        return decodeUtf16(bytes, offset + 2, length - 2, true)
+      }
+      return decodeUtf16(bytes, offset, length, false)
+    }
+    return decodeUtf16(bytes, offset, length, kind == K_UTF16LE)
+  }
+
+  private static int unitAt(byte[] bytes, int at, boolean little) {
+    int a = bytes[at] & 0xFF
+    int b = bytes[at + 1] & 0xFF
+    return little ? (b << 8) | a : (a << 8) | b
+  }
+
+  private static char[] decodeUtf16(byte[] bytes, int offset, int length, boolean little) {
+    char[] out = new char[length / 2 + length % 2]
+    int k = 0
+    int p = 0
+    while (p + 1 < length) {
+      int u = unitAt(bytes, offset + p, little)
+      if (u >= 0xD800 && u <= 0xDBFF) {
+        if (p + 3 < length) {
+          int u2 = unitAt(bytes, offset + p + 2, little)
+          if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+            out[k] = (char) u
+            out[k + 1] = (char) u2
+            k += 2
+          } else {
+            out[k] = '\uFFFD'
+            k++
+          }
+          p += 4
+        } else {
+          out[k] = '\uFFFD'
+          k++
+          p += 2
+        }
+      } else if (u >= 0xDC00 && u <= 0xDFFF) {
+        out[k] = '\uFFFD'
+        k++
+        p += 2
+      } else {
+        out[k] = (char) u
+        k++
+        p += 2
+      }
+    }
+    if (p < length) {
+      out[k] = '\uFFFD'
+      k++
+    }
+    if (k == out.length) {
+      return out
+    }
+    char[] trimmed = new char[k]
+    int i = 0
+    while (i < k) {
+      trimmed[i] = out[i]
+      i++
+    }
+    return trimmed
+  }
+}

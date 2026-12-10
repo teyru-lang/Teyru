@@ -28,6 +28,46 @@ class String extends Object implements Comparable<String>, CharSequence {
   public native String(char[] value)
   public native String(char[] value, int offset, int count)
   public native String(int[] codePoints, int offset, int count)
+  /* The charset constructors delegate to the native char[] constructor with
+     the decoded units: a delegating constructor whose whole body is that one
+     call to a native constructor returns the native result (see
+     nativeDelegatingCtor in the C back end), which is what makes this shape
+     work without a second native entry point per charset. The named forms
+     look the charset up first, so an unknown name is the
+     UnsupportedEncodingException Java's String constructors throw. */
+  public String(byte[] bytes, Charset charset) {
+    this(StandardCharsets.decode(bytes, charset))
+  }
+  public String(byte[] bytes, int offset, int length, Charset charset) {
+    this(StandardCharsets.decode(bytes, offset, length, charset))
+  }
+  public String(byte[] bytes, String charsetName) {
+    this(decodeNamed(bytes, charsetName))
+  }
+  public String(byte[] bytes, int offset, int length, String charsetName) {
+    this(decodeNamed(bytes, offset, length, charsetName))
+  }
+  private static char[] decodeNamed(byte[] bytes, String name) {
+    try {
+      return StandardCharsets.decode(bytes, Charset.forName(name))
+    } catch (UnsupportedCharsetException e) {
+      throw new UnsupportedEncodingException(name)
+    }
+  }
+  private static char[] decodeNamed(byte[] bytes, int offset, int length, String name) {
+    try {
+      return StandardCharsets.decode(bytes, offset, length, Charset.forName(name))
+    } catch (UnsupportedCharsetException e) {
+      throw new UnsupportedEncodingException(name)
+    }
+  }
+  private static byte[] encodeNamed(String s, String name) {
+    try {
+      return StandardCharsets.encode(s, Charset.forName(name))
+    } catch (UnsupportedCharsetException e) {
+      throw new UnsupportedEncodingException(name)
+    }
+  }
   public native int length()
   public native boolean isEmpty()
   public native boolean isBlank()
@@ -181,6 +221,12 @@ class String extends Object implements Comparable<String>, CharSequence {
 
   public native char[] toCharArray()
   public native byte[] getBytes()
+  public byte[] getBytes(Charset charset) {
+    return StandardCharsets.encode(this, charset)
+  }
+  public byte[] getBytes(String charsetName) {
+    return encodeNamed(this, charsetName)
+  }
   public native String intern()
   public native String toString()
   public native String replace(char old, char now)

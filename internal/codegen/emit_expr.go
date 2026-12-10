@@ -2815,6 +2815,9 @@ func (e *Emitter) newExpr(v *ast.New) string {
 			}
 			return e.callTo(ops, "("+e.ctype(ct)+")"+nf.fn+"(", ")")
 		}
+		if _, _, ok := e.nativeDelegatingCtor(v.Ctor); ok {
+			return "(" + e.ctype(ct) + ")" + e.callTo(e.argsWithCaptures("NULL", v, cl), e.cfunc(v.Ctor)+"(", ")")
+		}
 	}
 	if fn, ok := specialNew[cl.Name]; ok && len(v.Args) == 0 {
 		p := cname(cl) + "*"

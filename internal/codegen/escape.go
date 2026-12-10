@@ -168,6 +168,9 @@ func (e *Emitter) promotable(nw *ast.New) bool {
 	if _, native := nativeTable[nativeKey(nw.Ctor)]; native {
 		return false
 	}
+	if _, _, delegating := e.nativeDelegatingCtor(nw.Ctor); delegating {
+		return false
+	}
 	return true
 }
 
