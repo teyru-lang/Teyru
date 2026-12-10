@@ -1380,11 +1380,14 @@ func (e *Emitter) emitCtorBody(cl *ast.Class, m *ast.Method) {
 	e.line("\n")
 	if call, nf, ok := e.nativeDelegatingCtor(m); ok {
 		// The delegate call's arguments can bind frame words like any
-		// statement's; give them back before returning, or the collector
-		// keeps whatever they last pointed at until the frame dies.
-		var text string
-		e.frameScope(func() { text = e.nativeDelegateCall(call, nf) })
-		e.line("return (%s*)%s;\n", cname(m.Owner), text)
+		// statement's (a native decode allocates, so the collector can run
+		// mid-argument); bind the result first, give the words back, then
+		// return -- releasing before the call would null them under it.
+		e.line("%s* _tydel;\n", cname(m.Owner))
+		e.frameScope(func() {
+			e.line("_tydel = (%s*)%s;\n", cname(m.Owner), e.nativeDelegateCall(call, nf))
+		})
+		e.line("return _tydel;\n")
 		return
 	}
 	body := bodyOf(m)

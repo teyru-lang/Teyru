@@ -3899,7 +3899,43 @@ func (ctx *methodCtx) checkThisCtor(v *ast.Call) {
 			v.Method = m
 		}
 	}
+	// A constructor whose whole body delegates to a native one does not fill
+	// this: the native constructor allocates and returns its object, which is
+	// what a new-expression takes. As a this(...)/super(...) target that
+	// result would be discarded and the caller would keep a zeroed object.
+	if v.Method != nil && nativeDelegatingCtorShape(v.Method) {
+		ctx.errf(v.Pos, "TY-TYP-0123", "%s returns a native object instead of filling this, so it cannot be chained to", describeMethod(v.Method))
+	}
 	v.SetType(ast.TVoid)
+}
+
+// nativeDelegatingCtorShape reports whether m is a constructor whose body is
+// exactly one this(...) to a native constructor, in a class with no instance
+// fields and no captured locals -- the shape the code generators compile to
+// a returning function rather than a void one (see nativeDelegatingCtor in
+// internal/codegen). The method is declared native here rather than looked up
+// in the back end's table, which only widens the refusal by constructors the
+// back end could not emit anyway.
+func nativeDelegatingCtorShape(m *ast.Method) bool {
+	if m == nil || !m.IsCtor || m.Owner == nil || len(m.Owner.InstFields) != 0 || len(capturedVars(m.Owner)) != 0 {
+		return false
+	}
+	body := m.Body
+	if body == nil && m.Decl != nil {
+		body = m.Decl.Body
+	}
+	if body == nil || len(body.Stmts) != 1 {
+		return false
+	}
+	es, ok := body.Stmts[0].(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.Call)
+	if !ok || !call.ThisCtor || call.Super || call.Method == nil {
+		return false
+	}
+	return call.Method.Mods.Has(ast.ModNative)
 }
 
 // delegationCloses reports whether the chain of this(...) calls reachable from

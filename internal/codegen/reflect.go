@@ -396,6 +396,21 @@ func (e *Emitter) emitInvoker(cl *ast.Class, m *ast.Method) {
 	}
 
 	if m.IsCtor {
+		// A native-delegating constructor allocates its own object (the
+		// native one), so the invoker must return that result rather than
+		// the zeroed allocation the ordinary path constructs through.
+		if _, _, delegating := e.nativeDelegatingCtor(m); delegating {
+			fmt.Fprintf(e.meta, "%svoid* %s(void* self, void** a) {\n  (void)self;\n", e.link, name)
+			if cl.ClInit != nil {
+				fmt.Fprintf(e.meta, "  ty_clinit(&cls_%s);\n", mangle(cl.Full))
+			}
+			sep := ""
+			if len(args) > 0 {
+				sep = ", "
+			}
+			fmt.Fprintf(e.meta, "  return (void*)%s(NULL%s%s);\n}\n\n", e.cfunc(m), sep, strings.Join(args, ", "))
+			return
+		}
 		fmt.Fprintf(e.meta, "%svoid* %s(void* self, void** a) {\n  (void)self;\n", e.link, name)
 		fmt.Fprintf(e.meta, "  %s* o = (%s*)ty_alloc(sizeof(%s));\n", cname(cl), cname(cl), cname(cl))
 		fmt.Fprintf(e.meta, "  o->obj.cls = &cls_%s;\n", mangle(cl.Full))
