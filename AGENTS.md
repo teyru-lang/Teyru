@@ -1022,14 +1022,41 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   81,830 行），且它對用到註解的程式是具名拒絕（`TY-INT-0100`）。實測呼叫 TLS 的程式在兩個建置上
   一模一樣（都連 `libssl`、都印 `ctx=1`）。
 
-- **`Charset` 為什麼還是沒有（2026-11-28 的嘗試，已回退）**：`java.nio.charset` 的
-  `StandardCharsets`／`Charset.forName` 與 `String.getBytes(Charset)` 都可以用 Teyru
-  寫（拉丁 1 與 ASCII 是一行一個 code unit 的迴圈），但 **`String(byte[], Charset)`
-  寫不出來**：String 的儲存屬於執行期，Teyru 建構子的 `this(...)` 轉呼（一般類別可用）
-  不會把被呼叫建構子的回傳值放進 `new` 配置的物件，所以 `new String(bytes, charset)`
-  得到空字串。要嘛把四種編碼寫進執行期（與 `lib/` 的實作重複），要嘛在編譯器支援
-  「原生儲存類別的建構子轉呼」，兩者都不是這一輪該做的事。於是整個檔案回退，`Charset`
-  留在 `docs/gaps` 的「沒有」清單裡；下一次要動的人從這兩條路的取捨開始。
+- **RSA 簽章、X.509 解析與 SSE 客戶端（`lib/53`、`lib/64`、`lib/65`）**：`Signature` 補上簽章產生
+  （PKCS#1 v1.5、CRT 私鑰運算，`t346` 與 JDK 的位元組逐字相同）；金鑰生成仍不做（金鑰由 DER 讀入）。
+  X.509 是 `CertificateFactory`／`X509Certificate` 的解析子集（subject／issuer、serial、有效期、SAN、
+  RSA SPKI；`getNotBefore` 回 `Instant` 因為沒有 `java.util.Date`；非 RSA 的 SPKI 在解析時具名拒絕），
+  沒有憑證鏈驗證、沒有 `KeyStore`。`X500Principal` 的 RFC1779／RFC2253 形式對著 JDK 量過。
+  SSE 是 `lib/65` 的 `EventSource`（增量逐事件解析、跨讀切分的行照樣補齊；無自動重連、3xx 具名拒絕）。
+  三支測試：`t346_rsa_sign`、`t347_x509`（JDK 差分）、`t348_sse`（無 JDK 對照，期望值由腳本推導，
+  測試檔頭寫明）。
+- **`FileChannel` 與 `ForkJoinPool`（`lib/51`、`lib/67`）**：FileChannel 走既有檔案 native 的
+  定位讀寫（POSIX `pread`/`pwrite` 迴圈、Windows 存讀 offset；每個傳輸是 GC 安全點並 root 陣列），
+  `transferTo` 後來源位置對齊 JDK（測試抓到過一格）。鎖定不偽造：`tryLock` 回 null、`lock` 具名拒絕。
+  ForkJoinPool 是單一 deque + join-helping（join 的執行緒邊等邊跑佇列裡的任務，這是有限池不死鎖的
+  機制），沒有 work stealing、沒有 per-worker deque——文件與類別註解都寫明。**實作時抓到的編譯器缺陷**：
+  子類別同名欄位遮蔽（`ForkJoinTask.result` 對上測試的 `ActionTask.result`）會讓子類別的欄位版面整組
+  消失（產生的 C 是空 struct、`_Static_assert` 擋下）。這次把 lib 欄位改名 `fjResult` 繞開並留測試
+  (`t350_forkjoin`)；遮蔽的正解還在編譯器裡，未修。
+- **堆疊追蹤與 JDBC-over-SQLite（`tyrt.c`、`lib/68`、`lib/69`、`tyrt_sqlite.c`）**：throw 時
+  以 `backtrace(3)` 捕獲位址（每物件一次、重丟不覆寫），第一次讀時讀 `/proc/self/exe` 的 ELF symtab
+  解出 `M_*` 符號——只留 `M_*` 就是跳過執行期 frame 的條件，trace 從丟出的方法開始。沒有行號、
+  frame 是 native 的、stripped 與非 Linux 是空 trace（具名降級，`t351` 以 `!linux` skip）。
+  位址存在以物件指標為鍵的固定側表，依賴「收集器不移動物件」這條既有性質。SQLite 走 `dlopen`
+  （本地宣告、不連結、不用標頭），載入不到就每入口具名 `SQLException`；新執行期檔已補
+  `embed.go`、`runtimeHash`、`writeRuntime` 兩處與 notices（§6 清單）。`java.sql` 是子集：
+  `DriverManager`／`Connection`／`Statement`／`PreparedStatement`／`ResultSet`，Windows 具名拒絕，
+  沒有連線池／ORM／migration。測試 `t352_sqlite`（無 JDK 驅動，期望值手推，allow-list 具名）。
+- **Charset 已落地，路徑是 codegen 的窄形狀修復（`lib/63`、`lib/02`）**：先前
+  回退的原因是「Teyru 建構子 `this(...)` 轉呼到原生儲存類別（String）的 native 建構子時，
+  回傳值被丟掉」。修法是窄 predicate `nativeDelegatingCtor`（`emit_stmt.go`）：建構子主體恰好
+  一個 `this(...)`、目標是 nativeTable 背景的建構子、owner 沒有 instance 欄位與捕獲區域變數時，
+  ctor 的簽名改回 `Owner*`、主體 `return` delegate 的結果、`new` 直接用該結果，不再配置一個空物件；
+  這類 ctor 不可被 escape 分析提升到堆疊。**未涵蓋**：LLVM 後端仍丟棄該結果、反射
+  `Constructor.newInstance` 建 charset String 建構子仍回空物件——都是具名差異，寫在 `lib/63` 開頭。
+  API：六種標準 Charset（UTF-8／US-ASCII／ISO-8859-1／UTF-16／BE／LE，BOM 照 JDK）、
+  `String(byte[],Charset)` 等四個建構子與 `getBytes(Charset)`；`aliases()` 回 `String[]`（JDK 是 Set）。
+  測試 `t345_charset`（JDK 差分逐行相同，含孤立代理、奇數字節、UTF-16 未配對高代理的消耗規則）。
 - **原子欄位更新器（`lib/62`）與它掀開的兩個中繼資料缺口**：
   `AtomicIntegerFieldUpdater`／`AtomicLongFieldUpdater`／`AtomicReferenceFieldUpdater`
   的鎖是**宣告類別的 `Class` 物件**（同一個類別的每個 updater 共用它，所以同一個欄位的
