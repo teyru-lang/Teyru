@@ -47,7 +47,8 @@
 
 /* Including <winsock2.h> is not free -- it brings <windows.h> and its macros
    with it -- so the socket half of the platform layer is behind this macro and
-   only this file and the two platform implementations define it. */
+   only the files that open a socket and the two platform implementations
+   define it. */
 #define TYPLAT_WANT_SOCKETS 1
 
 /* tyrt.h and not tyrt_net.h, which is the header this file has but cannot use.

@@ -232,7 +232,13 @@ static int map_wsa_error(int e) {
        runtime calls a timeout, and a timeout that arrived as an error of its
        own would be reported to the program as a connection failure. */
     case WSAETIMEDOUT: return EAGAIN;
-    case WSAEWOULDBLOCK: return EWOULDBLOCK;
+    /* EAGAIN, not EWOULDBLOCK: the two are the same number in the POSIX
+       errno, but mingw spells EWOULDBLOCK 140 while EAGAIN stays 11, and the
+       runtime's callers -- ty_net_is_timeout, the NIO layer's wouldBlock, a
+       non-blocking read that has nothing yet -- mean "nothing now" by EAGAIN.
+       Reporting the other spelling here made every non-blocking read on
+       Windows look like a failure. */
+    case WSAEWOULDBLOCK: return EAGAIN;
     case WSAEINPROGRESS: return EINPROGRESS;
     case WSAEALREADY: return EALREADY;
     case WSAEISCONN: return EISCONN;

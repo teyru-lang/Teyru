@@ -82,6 +82,11 @@
  * code beyond what it already does (it re-reads the peer address
  * from every packet), and t374's third request proves the pair.
  */
+/* The socket declarations, from the one header that names an operating system;
+   defined before tyrt.h for the reason tyrt_nio.c gives: after it, the
+   declarations arrive with struct sockaddr incomplete and every signature
+   here disagrees with the platform layer's. */
+#define TYPLAT_WANT_SOCKETS 1
 #include "tyrt.h"
 
 #include <stdlib.h>

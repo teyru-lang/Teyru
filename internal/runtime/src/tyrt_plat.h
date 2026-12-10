@@ -43,8 +43,9 @@
  * The socket declarations are behind TYPLAT_WANT_SOCKETS because including
  * <winsock2.h> is not free: on Windows it pulls in <windows.h>, which defines
  * min and max as macros and drags a hundred thousand lines of declarations into
- * the translation unit. The generated program and the four runtime files that
- * never open a socket do not include them; tyrt_net.c and the two platform
+ * the translation unit. The generated program and the runtime files that
+ * never open a socket do not include them; the three files that do --
+ * tyrt_net.c, tyrt_nio.c and tyrt_quic.c -- and the two platform
  * implementations define the macro before including tyrt.h and do.
  */
 #ifndef TYRT_PLAT_H

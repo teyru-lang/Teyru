@@ -153,6 +153,10 @@ final class Nio {
      covers both. */
   private static final int EAGAIN = 11
   private static final int EINPROGRESS = 115
+  /* mingw's EINPROGRESS is 112, and Windows is the one target where the
+     number differs from the Linux one the Teyru side was written against:
+     the C layer hands back its platform's errno unchanged. */
+  private static final int EINPROGRESS_WINDOWS = 112
 
   public static boolean wouldBlock(int code) {
     return code == -EAGAIN
@@ -160,17 +164,17 @@ final class Nio {
 
   /* A connect that is running rather than one that failed. */
   public static boolean inProgress(int code) {
-    return code == -EINPROGRESS
+    return code == -EINPROGRESS || code == -EINPROGRESS_WINDOWS
   }
 
   /* The C file-lock entry's Windows answer: -ENOSYS, whose number is the
-     platform's own (38 on Linux and in the Windows CRT, 78 on BSD/macOS
-     where ENOSYS is spelled differently, 99 in the mingw headers that spell
-     it EOPNOTSUPP's neighbour -- the three spellings this runtime is built
-     under). Teyru asks instead of comparing numbers, for the same reason
-     wouldBlock does: the numbering stays in the C layer. */
+     platform's own (38 on Linux, 40 in the mingw headers and the MSVC CRT
+     that agree with each other, 78 on BSD/macOS where ENOSYS is spelled
+     differently -- the three spellings this runtime is built under). Teyru
+     asks instead of comparing numbers, for the same reason wouldBlock does:
+     the numbering stays in the C layer. */
   public static boolean unsupported(int code) {
-    return code == -38 || code == -78 || code == -99
+    return code == -38 || code == -40 || code == -78
   }
 
   public static int ok(int code, String what) {
@@ -789,8 +793,7 @@ class SocketChannel extends SelectableChannel {
       throw new IllegalStateException("channel is closed")
     }
     int r = Nio.connect0(fd, addr.getHostString(), addr.getPort())
-    if (r == 0 || r == -115) {
-      /* -EINPROGRESS */
+    if (r == 0 || Nio.inProgress(r)) {
       connected = r == 0
       return connected
     }
