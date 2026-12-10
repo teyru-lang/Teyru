@@ -1,7 +1,10 @@
 package teyru
 
-/* Server-Sent Events client: an EventSource in the browser's shape, over the
-   blocking socket HttpClient also uses.
+/* Server-Sent Events: an EventSource in the browser's shape, over the
+   blocking socket HttpClient also uses, and below it the server half -- a
+   SseServer that accepts one connection at a time and a SseServerConnection
+   that writes event frames to it, so the client above has a server in this
+   library to talk to (and a test needs no scripted socket of its own).
 
    This is its own file rather than part of 32_http_client.teyru because the
    two have opposite reading shapes: HttpClient reads a whole, framed body and
@@ -66,7 +69,12 @@ class SseEvent {
 /* EventSource connects at construction, the way Socket does, and then hands
    out one parsed event per next() call. next() blocks until a whole event --
    terminated by a blank line -- has arrived, and returns null at the end of
-   the stream: the peer closed, the chunked body ended, or close() was called.
+   the stream: the peer closed or the chunked body ended. close() from
+   another thread does not reliably wake a next() already blocked in a read
+   (close(2) on a descriptor another thread is reading does not reliably
+   interrupt it on this platform, the limitation lib/70_async.teyru's header
+   names): such a next() returns when the peer sends, closes, or the kernel
+   otherwise answers, and every next() after close() returns null at once.
    A block with no data: line dispatches nothing, per the HTML spec, though an
    id: in it still advances the last event ID. An event still incomplete at
    EOF is discarded, also per the spec. Not thread-safe: one blocking reader
@@ -188,7 +196,9 @@ class EventSource {
   }
 
   /* next() returns the next dispatched event, or null at the end of the
-     stream. Lines are read one body byte at a time through the chunked
+     stream (including once close() has been called -- see the class
+     comment on whether close() wakes a next() blocked in a read). Lines
+     are read one body byte at a time through the chunked
      framing, so a line split across TCP reads or chunks is just a line that
      took longer to finish: the buffer holds it until its terminator arrives.
      Field handling follows the HTML "interpreting an event stream" rules,
@@ -385,6 +395,13 @@ class EventSource {
           } catch (NumberFormatException e) {
             throw new SseException("bad chunk size: " + sizeLine)
           }
+          /* parseInt accepts a sign, and "-1" would otherwise park
+             chunkRemaining at -1, where it never reaches 0: the rest of
+             the body would be read as one endless chunk instead of the
+             malformed framing being refused. */
+          if (n < 0) {
+            throw new SseException("bad chunk size: " + sizeLine)
+          }
           if (n == 0) {
             while (true) {
               String trailer = in.readLine()
@@ -421,5 +438,278 @@ class EventSource {
       return c
     }
     return in.read()
+  }
+}
+
+/* ------------------------------------------------------------------ server */
+
+/* The server end of one event stream: an accepted socket whose HTTP head
+   has been answered and which now carries nothing but event frames.
+
+   The socket constructor reads the request head itself -- request line and
+   headers, up to the blank line -- and refuses a non-GET or a peer that
+   closed first with SseException, then writes the 200 head:
+   text/event-stream, no-cache, Connection: close, and no length and no
+   chunking, because an event stream's body is delimited by the close, which
+   is the one framing EventSource above already reads to its end. The
+   request line and a Last-Event-ID header, when the client sent one on a
+   reconnect, stay readable afterwards.
+
+   wrap(peer) is the same connection for a peer whose request some framework
+   has already read: it writes only the head and reads nothing, so the
+   caller's headers are never consumed twice.
+
+   Every send writes its whole frame -- event:, id:, retry: and one data:
+   line per line of the data -- in one write and flushes it, so an event is
+   on the wire when send returns, not sitting in a buffer waiting for the
+   next one. A field value carrying CR, LF or NUL is refused with
+   IllegalArgumentException before anything is written: on the wire those
+   bytes are frame boundaries, and a value that smuggles them in would be
+   dispatched as extra fields the caller never named. The synchronisation is
+   the caller's, as with EventSource: one sending thread per connection. */
+class SseServerConnection {
+  private Socket socket
+  private SocketOutputStream out
+  private boolean closed = false
+  private String requestLine = ""
+  private String lastEventId = ""
+
+  public SseServerConnection(Socket peer) {
+    if (peer == null) {
+      throw new NullPointerException("peer")
+    }
+    socket = peer
+    out = peer.getOutputStream()
+    try {
+      readRequest(peer)
+    } catch (RuntimeException e) {
+      closed = true
+      peer.close()
+      throw e
+    }
+    writeHead()
+  }
+
+  public static SseServerConnection wrap(Socket peer) {
+    if (peer == null) {
+      throw new NullPointerException("peer")
+    }
+    SseServerConnection conn = new SseServerConnection(peer, true)
+    conn.writeHead()
+    return conn
+  }
+
+  private SseServerConnection(Socket peer, boolean alreadyRead) {
+    socket = peer
+    out = peer.getOutputStream()
+  }
+
+  private void readRequest(Socket peer) {
+    SocketInputStream in = peer.getInputStream()
+    String line = in.readLine()
+    if (line == null) {
+      throw new SseException("the client closed the connection without a request")
+    }
+    requestLine = line
+    if (!line.startsWith("GET ")) {
+      throw new SseException("expected a GET event-stream request, got: " + line)
+    }
+    while (true) {
+      line = in.readLine()
+      if (line == null || line.length() == 0) {
+        break
+      }
+      int colon = line.indexOf(':')
+      if (colon > 0 && line.substring(0, colon).trim().equalsIgnoreCase("Last-Event-ID")) {
+        lastEventId = line.substring(colon + 1).trim()
+      }
+    }
+  }
+
+  private void writeHead() {
+    out.write("HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      "Cache-Control: no-cache\r\n" +
+      "Connection: close\r\n\r\n")
+    out.flush()
+  }
+
+  public String getRequestLine() {
+    return requestLine
+  }
+
+  public String getLastEventId() {
+    return lastEventId
+  }
+
+  public boolean isClosed() {
+    return closed
+  }
+
+  public void send(String data) {
+    send("", data, "", -1)
+  }
+
+  public void send(String type, String data) {
+    send(type, data, "", -1)
+  }
+
+  public void send(String type, String data, String id) {
+    send(type, data, id, -1)
+  }
+
+  /* One event. An empty type names no event: field (the client reads it as
+     "message"), an empty id names no id: field (the client's last event ID
+     stands), and a retryMs below 0 names no retry: field. Data may span
+     lines: each line becomes its own data: field, and the client joins them
+     back with "\n", so "a\nb" written here is "a\nb" read there. */
+  public void send(String type, String data, String id, long retryMs) {
+    requireOpen()
+    String text = frame(type, data, id, retryMs)
+    out.write(text)
+    out.flush()
+  }
+
+  /* A comment frame: a line the client ignores by rule, and so the
+     heartbeat that keeps proxies and clients from mistaking a quiet stream
+     for a dead one. It dispatches no event. */
+  public void comment(String text) {
+    requireOpen()
+    if (text == null) {
+      throw new NullPointerException("text")
+    }
+    checkField("comment", text)
+    out.write(text.length() == 0 ? ":\r\n\r\n" : ": " + text + "\r\n\r\n")
+    out.flush()
+  }
+
+  /* The wire form of one event, blank line included, as send writes it.
+     Exposed so a caller can frame an event for a transport of its own -- and
+     so the encoding can be checked without a socket. */
+  public static String frame(String type, String data, String id, long retryMs) {
+    if (type == null) {
+      throw new NullPointerException("type")
+    }
+    if (data == null) {
+      throw new NullPointerException("data")
+    }
+    if (id == null) {
+      throw new NullPointerException("id")
+    }
+    checkField("event type", type)
+    checkField("id", id)
+    checkData(data)
+    if (retryMs < -1) {
+      throw new IllegalArgumentException("negative retry: " + retryMs)
+    }
+    StringBuilder b = new StringBuilder()
+    if (type.length() > 0) {
+      b.append("event: ").append(type).append("\r\n")
+    }
+    if (id.length() > 0) {
+      b.append("id: ").append(id).append("\r\n")
+    }
+    if (retryMs >= 0) {
+      b.append("retry: ").append(retryMs).append("\r\n")
+    }
+    /* One data: line per line of the data, CR and CRLF both read as the line
+       break they are, and a trailing break kept as a final empty line --
+       the joining client strips exactly one trailing newline, so the data
+       arrives as written, last empty line and all. */
+    int start = 0
+    int i = 0
+    while (i < data.length()) {
+      char c = data.charAt(i)
+      if (c == '\r' || c == '\n') {
+        b.append("data: ").append(data.substring(start, i)).append("\r\n")
+        if (c == '\r' && i + 1 < data.length() && data.charAt(i + 1) == '\n') {
+          i++
+        }
+        i++
+        start = i
+      } else {
+        i++
+      }
+    }
+    b.append("data: ").append(data.substring(start)).append("\r\n")
+    b.append("\r\n")
+    return b.toString()
+  }
+
+  public void close() {
+    if (closed) {
+      return
+    }
+    closed = true
+    Socket s = socket
+    socket = null
+    out = null
+    if (s != null) {
+      s.close()
+    }
+  }
+
+  private void requireOpen() {
+    if (closed) {
+      throw new SseException("the event stream is closed")
+    }
+  }
+
+  private static void checkField(String what, String value) {
+    for (int i = 0 : i < value.length() : i++) {
+      char c = value.charAt(i)
+      if (c == '\r' || c == '\n' || (int) c == 0) {
+        throw new IllegalArgumentException(what + " contains a line break or NUL: " + value)
+      }
+    }
+  }
+
+  private static void checkData(String data) {
+    for (int i = 0 : i < data.length() : i++) {
+      if ((int) data.charAt(i) == 0) {
+        throw new IllegalArgumentException("data contains NUL")
+      }
+    }
+  }
+}
+
+/* A listener for event streams: a ServerSocket that answers each accept()
+   with a SseServerConnection whose head is already written, ready for its
+   first send. One connection per accept, served on whatever thread calls
+   send -- a caller that wants concurrent streams runs accept on its own
+   thread per connection, as it would with raw sockets. Port 0 binds an
+   ephemeral port, read back with getLocalPort(). */
+class SseServer {
+  private ServerSocket listener
+
+  public SseServer(int port) {
+    this(new ServerSocket(port))
+  }
+
+  public SseServer(ServerSocket listener) {
+    if (listener == null) {
+      throw new NullPointerException("listener")
+    }
+    this.listener = listener
+  }
+
+  public SseServerConnection accept() {
+    return new SseServerConnection(listener.accept())
+  }
+
+  public void setSoTimeout(int millis) {
+    listener.setSoTimeout(millis)
+  }
+
+  public int getLocalPort() {
+    return listener.getLocalPort()
+  }
+
+  public boolean isClosed() {
+    return listener.isClosed()
+  }
+
+  public void close() {
+    listener.close()
   }
 }

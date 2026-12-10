@@ -1172,7 +1172,7 @@ class TlsSocket extends Socket {
     TlsSocket secure = new TlsSocket(plain.getDescriptor())
     try {
       secure.handshakeAlpn(Tls.clientContext(caFile), host, proto)
-    } catch (IOException e) {
+    } catch (Throwable e) {
       plain.close()
       throw e
     }
@@ -1191,7 +1191,7 @@ class TlsSocket extends Socket {
     TlsSocket secure = new TlsSocket(plain.getDescriptor())
     try {
       secure.handshakeAlpn(ctx, "", proto)
-    } catch (IOException e) {
+    } catch (Throwable e) {
       plain.close()
       throw e
     }

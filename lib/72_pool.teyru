@@ -176,7 +176,13 @@ class SimplePool implements DataSource {
    it shares the physical id, so statements made through it run on the real
    connection, but those statements name this wrapper as their connection,
    so returning it to the pool cuts them off with the same "closed" refusal
-   a closed connection gives. Auto-commit and transaction calls delegate to
+   a closed connection gives. The cut-off is not only a check at execution
+   start: statement execution (lib/69) holds this pool's monitor across the
+   whole native call via executionGate(), and close() below takes the same
+   monitor to mark the wrapper returned and release the physical
+   connection, so a return cannot land between a statement's open check and
+   its native call and leave the stale statement running on the next
+   borrower's connection. Auto-commit and transaction calls delegate to
    the physical connection, whose state the pool resets on the way back in. */
 class PooledConnection extends Connection {
   private final SimplePool pool
@@ -195,42 +201,62 @@ class PooledConnection extends Connection {
     }
   }
 
+  /* Statement execution in lib/69 gates on this: the pool's monitor, the
+     same one close() holds while returning the physical connection. A
+     statement either runs entirely before the return or sees the wrapper
+     returned and refuses; it cannot run across the return. */
+  Object executionGate() {
+    return pool
+  }
+
   public Statement createStatement() {
-    ensureOpen()
-    return new Statement(this)
+    synchronized (pool) {
+      ensureOpen()
+      return new Statement(this)
+    }
   }
 
   public PreparedStatement prepareStatement(String sql) {
-    ensureOpen()
-    if (sql == null) {
-      throw new SQLException("sql is null")
+    synchronized (pool) {
+      ensureOpen()
+      if (sql == null) {
+        throw new SQLException("sql is null")
+      }
+      long[] out = new long[1]
+      int code = Sql.prepareStmt0(id, sql, out)
+      if (code < 0) {
+        throw Sql.err(1, id)
+      }
+      return new PreparedStatement(this, out[0])
     }
-    long[] out = new long[1]
-    int code = Sql.prepareStmt0(id, sql, out)
-    if (code < 0) {
-      throw Sql.err(1, id)
-    }
-    return new PreparedStatement(this, out[0])
   }
 
   public boolean getAutoCommit() {
-    ensureOpen()
-    return realConn.getAutoCommit()
+    synchronized (pool) {
+      ensureOpen()
+      return realConn.getAutoCommit()
+    }
   }
 
   public void setAutoCommit(boolean ac) {
-    ensureOpen()
-    realConn.setAutoCommit(ac)
+    synchronized (pool) {
+      ensureOpen()
+      realConn.setAutoCommit(ac)
+    }
   }
 
   public void commit() {
-    ensureOpen()
-    realConn.commit()
+    synchronized (pool) {
+      ensureOpen()
+      realConn.commit()
+    }
   }
 
   public void rollback() {
-    ensureOpen()
-    realConn.rollback()
+    synchronized (pool) {
+      ensureOpen()
+      realConn.rollback()
+    }
   }
 
   public void close() {
@@ -244,7 +270,9 @@ class PooledConnection extends Connection {
   }
 
   public boolean isClosed() {
-    return returned
+    synchronized (pool) {
+      return returned
+    }
   }
 }
 
@@ -315,30 +343,44 @@ class Migrator {
 
   private void ensureTable() {
     Statement st = conn.createStatement()
-    st.executeUpdate("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")
-    st.close()
+    try {
+      st.executeUpdate("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")
+    } finally {
+      st.close()
+    }
   }
 
   private void loadApplied(ArrayList<Integer> versions, ArrayList<String> names) {
     Statement st = conn.createStatement()
-    ResultSet rs = st.executeQuery("SELECT version, name FROM schema_migrations ORDER BY version")
-    while (rs.next()) {
-      versions.add(Integer.valueOf(rs.getInt(1)))
-      names.add(rs.getString(2))
+    try {
+      ResultSet rs = st.executeQuery("SELECT version, name FROM schema_migrations ORDER BY version")
+      try {
+        while (rs.next()) {
+          versions.add(Integer.valueOf(rs.getInt(1)))
+          names.add(rs.getString(2))
+        }
+      } finally {
+        rs.close()
+      }
+    } finally {
+      st.close()
     }
-    rs.close()
-    st.close()
   }
 
   public int currentVersion() {
     ensureTable()
     Statement st = conn.createStatement()
-    ResultSet rs = st.executeQuery("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
-    rs.next()
-    int v = rs.getInt(1)
-    rs.close()
-    st.close()
-    return v
+    try {
+      ResultSet rs = st.executeQuery("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+      try {
+        rs.next()
+        return rs.getInt(1)
+      } finally {
+        rs.close()
+      }
+    } finally {
+      st.close()
+    }
   }
 
   public void migrate() {
@@ -403,22 +445,31 @@ class Migrator {
 
   private void executeAll(String[] sqls) {
     Statement st = conn.createStatement()
-    for (int i = 0 : i < sqls.length : i++) {
-      st.executeUpdate(sqls[i])
+    try {
+      for (int i = 0 : i < sqls.length : i++) {
+        st.executeUpdate(sqls[i])
+      }
+    } finally {
+      st.close()
     }
-    st.close()
   }
 
   private void applyUp(Migration m) {
+    if (!conn.getAutoCommit()) {
+      throw new SQLException("Migrator requires an auto-commit connection (migration " + m.version + " " + m.name + ")")
+    }
     conn.setAutoCommit(false)
     try {
       executeAll(m.upSql)
       PreparedStatement ps = conn.prepareStatement("INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)")
-      ps.setLong(1, m.version)
-      ps.setString(2, m.name)
-      ps.setLong(3, System.currentTimeMillis())
-      ps.executeUpdate()
-      ps.close()
+      try {
+        ps.setLong(1, m.version)
+        ps.setString(2, m.name)
+        ps.setLong(3, System.currentTimeMillis())
+        ps.executeUpdate()
+      } finally {
+        ps.close()
+      }
       conn.commit()
     } catch (SQLException e) {
       conn.rollback()
@@ -429,13 +480,19 @@ class Migrator {
   }
 
   private void applyDown(Migration m) {
+    if (!conn.getAutoCommit()) {
+      throw new SQLException("Migrator requires an auto-commit connection (migration " + m.version + " " + m.name + ")")
+    }
     conn.setAutoCommit(false)
     try {
       executeAll(m.downSql)
       PreparedStatement ps = conn.prepareStatement("DELETE FROM schema_migrations WHERE version = ?")
-      ps.setLong(1, m.version)
-      ps.executeUpdate()
-      ps.close()
+      try {
+        ps.setLong(1, m.version)
+        ps.executeUpdate()
+      } finally {
+        ps.close()
+      }
       conn.commit()
     } catch (SQLException e) {
       conn.rollback()

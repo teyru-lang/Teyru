@@ -35,8 +35,11 @@ package teyru
      - `getDisplayCountry`/`getDisplayLanguage` for every locale: the display
        names are translated CLDR strings, and a table of 40 languages' names in
        40 languages is a resource bundle, not a class.
-     - `ResourceBundle`, `Collator`, `BreakIterator`, `DateFormatSymbols`
-       beyond the one table: those are their own data sets.
+     - `ResourceBundle` (lib/77_resourcebundle.teyru), `Collator`
+       (lib/79_collator.teyru) and `BreakIterator` (lib/80_breakiter.teyru)
+       are not in this file but now exist as their own classes there, each
+       with its own data set; `DateFormatSymbols` beyond the one table is
+       likewise separate (lib/24_text.teyru carries a fixed ROOT-English one).
      - `Locale.Builder`, extensions and the `u`/`x` keyword space. */
 class Locale {
   /* ROOT is the empty language: it is the one locale whose data every other

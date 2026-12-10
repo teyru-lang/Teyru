@@ -6,37 +6,64 @@ package teyru
 //
 // There is no JDK twin for this API: java.net.http's HttpClient speaks h2, but
 // its surface is HTTP/1.1-shaped builders over a multiplexing engine, and this
-// library is a sequential client by design (below). The expectations in the
-// tests are derived from the RFCs, not from a JDK program.
+// library's client is the smaller shape of lib/32 plus a multiplexed stream
+// API (below). The expectations in the tests are derived from the RFCs, not
+// from a JDK program.
 //
 // What is here:
 //   - the client connection preface and SETTINGS exchange, HEADERS, DATA,
-//     WINDOW_UPDATE, PING and GOAWAY framing, and CONTINUATION reassembly on
-//     decode (a header block split anywhere, including mid-field, reads back
-//     whole);
+//     WINDOW_UPDATE, PING, RST_STREAM and GOAWAY framing, and CONTINUATION
+//     reassembly on decode (a header block split anywhere, including
+//     mid-field, reads back whole);
+//   - a multiplexed client: openStream starts a stream by id without waiting
+//     for its answer, a reader thread on the connection demultiplexes frames
+//     to the stream they name, and awaitStream (or Http2Stream.await) blocks
+//     only that stream. The sequential send of lib/32's shape is open plus
+//     await on the same machinery and keeps working on a reused connection;
+//   - trailers in both directions: a second HEADERS block on a stream is
+//     decoded as trailers (never as a second set of headers), a response's
+//     trailers are exposed on Http2MuxResponse, a request's on Http2Request,
+//     and a handler that sets trailers on its Http2Response has them sent
+//     after the body;
+//   - flow control that replenishes both windows (below);
 //   - a complete HPACK decoder: indexed fields, literal fields with and
 //     without incremental indexing (and never-indexed), dynamic table size
 //     updates, and Huffman-coded strings, which is what a real peer sends;
 //   - an HPACK encoder that emits literal fields without indexing and never
 //     Huffman-codes: larger on the wire, always legal, and it keeps one
 //     dynamic table out of the sending path entirely;
-//   - a sequential client shaped like lib/32's: HttpClientRequest in,
-//     HttpClientResponse out, one stream at a time on a reused connection.
-//     Concurrent multiplexed streams are out of scope and stated rather than
-//     half-done: a second request starts only when the first has ended, which
-//     is exactly the traffic a blocking caller can issue anyway;
 //   - an h2c prior-knowledge server (and h2 over TLS, below) with a handler
 //     callback in the shape of lib/18's minimal routing: decoded pseudo-
 //     headers in, a status/headers/body answer out.
 //
-// Flow control is the stated limit, not an oversight: both windows start at
-// the RFC default of 65535, WINDOW_UPDATE is honoured by adding to the window
-// it names, and no WINDOW_UPDATE is ever sent to replenish a receiving window
-// (the connection window therefore only shrinks across a reused connection's
-// answers, while each stream's own window starts fresh). A body larger than the
-// window that remains is refused with Http2FlowControlException instead of
-// being dribbled out against a window nobody is raising: sending it anyway
-// would be a protocol error the peer is entitled to punish with GOAWAY.
+// The server keeps the connection's reader loop on its own thread and starts
+// each completed request's handler (and answer) on a fresh thread, so streams
+// are read interleaved and may be answered out of order: a slow handler holds
+// its own stream, not the connection. A handler therefore runs concurrently
+// with itself and must be safe to call from several threads at once; frame
+// writes are serialised by the connection, and a stream's HEADERS plus its
+// CONTINUATIONs go out as one unbroken run, as RFC 7540 requires.
+//
+// Flow control: both receiving windows start at the RFC default of 65535 and
+// every DATA frame consumed is handed straight back with WINDOW_UPDATE, for
+// the stream and for the connection, so a body of any size crosses in
+// window-sized pieces in either direction. Sending respects the peer's
+// windows per stream and for the connection: a sender whose window is shut
+// waits for the WINDOW_UPDATE that reopens it, and one that stays shut past
+// the connection's timeout fails with Http2FlowControlException rather than
+// sending into a shut window (which the peer may punish with GOAWAY).
+// SETTINGS_INITIAL_WINDOW_SIZE deltas are applied to every open stream.
+// Bodies are buffered whole in memory on both sides (a stream's request or
+// response body is materialised before it is handed out), which is the limit
+// that remains: there is no streaming body API.
+//
+// PUSH_PROMISE is refused, by name, on both halves: this endpoint never asks
+// for a push (no SETTINGS_ENABLE_PUSH is sent, so the default -- pushes
+// disabled -- stands), a client reader that receives one fails that stream
+// and goaways the connection with PROTOCOL_ERROR, and the server answers a
+// client's PUSH_PROMISE the same way. A stream reset (RST_STREAM) fails only
+// its own stream: the awaiting caller gets Http2ProtocolException carrying
+// the wire error code, and the connection and its other streams carry on.
 //
 // TLS is h2 by ALPN: an https URL negotiates "h2" in the handshake (lib/15's
 // TlsSocket.startAlpn) and the client refuses a connection where the peer did
@@ -60,9 +87,9 @@ class Http2ProtocolException extends IOException {
 }
 
 // Http2FlowControlException is a body that does not fit the flow-control
-// window the peer has left open. See the file header: the window is never
-// replenished in this subset, so the honest answer to "send 100000 bytes
-// through a 65535 window" is this exception, not a truncated stream.
+// window the peer has left open. Sending waits for a WINDOW_UPDATE to reopen
+// the window; this exception is what a window that stayed shut for the whole
+// send timeout is reported as, instead of a send into a shut window.
 class Http2FlowControlException extends IOException {
   public Http2FlowControlException(String message) {
     super(message)
@@ -93,88 +120,105 @@ class Hpack {
   private static List<String> staticNames = null
   private static List<String> staticValues = null
 
+  // Guards the one-time builds below. A client and a server in one process
+  // (the tests do this) construct their first Hpack on different threads at
+  // the same moment; an unguarded build would let the two builders add
+  // their entries to each other's lists and leave a table of the wrong
+  // size (and wrong entries) for every decoder after them.
+  private static Object staticLock = new Object()
+
   // The dynamic table, newest entry first, which is the order its indexes
   // count in. dynSize is the sum of entry sizes as RFC 7541 counts them:
   // name bytes + value bytes + 32 per entry.
   private List<String> dynNames = new ArrayList<String>()
   private List<String> dynValues = new ArrayList<String>()
   private int dynSize = 0
-  // The decoder's advertised maximum. This endpoint never sends a
-  // SETTINGS_HEADER_TABLE_SIZE other than the default, so a size update above
-  // this is a peer error rather than a renegotiation.
-  private int maxDynSize = 4096
+  // The decoder's advertised maximum and the capacity the encoder has
+  // currently chosen within it. This endpoint never sends a
+  // SETTINGS_HEADER_TABLE_SIZE other than the default, so a size update
+  // above the advertised value is a peer error rather than a
+  // renegotiation. The two are kept apart because an encoder may shrink
+  // to 0 in one block and legitimately raise back toward the advertised
+  // maximum in a later one: updates are checked against the advertised
+  // value, while eviction tracks the chosen capacity.
+  private int advertisedMaxDynSize = 4096
+  private int dynCapacity = 4096
 
   public Hpack() {
     ensureStatic()
   }
 
   private static void ensureStatic() {
-    if (staticNames != null) {
-      return
+    synchronized (staticLock) {
+      if (staticNames != null) {
+        return
+      }
+      List<String> names = new ArrayList<String>()
+      List<String> values = new ArrayList<String>()
+      staticNames = names
+      staticValues = values
+      addStatic(":authority", "")
+      addStatic(":method", "GET")
+      addStatic(":method", "POST")
+      addStatic(":path", "/")
+      addStatic(":path", "/index.html")
+      addStatic(":scheme", "http")
+      addStatic(":scheme", "https")
+      addStatic(":status", "200")
+      addStatic(":status", "204")
+      addStatic(":status", "206")
+      addStatic(":status", "304")
+      addStatic(":status", "400")
+      addStatic(":status", "404")
+      addStatic(":status", "500")
+      addStatic("accept-charset", "")
+      addStatic("accept-encoding", "gzip, deflate")
+      addStatic("accept-language", "")
+      addStatic("accept-ranges", "")
+      addStatic("accept", "")
+      addStatic("access-control-allow-origin", "")
+      addStatic("age", "")
+      addStatic("allow", "")
+      addStatic("authorization", "")
+      addStatic("cache-control", "")
+      addStatic("content-disposition", "")
+      addStatic("content-encoding", "")
+      addStatic("content-language", "")
+      addStatic("content-length", "")
+      addStatic("content-location", "")
+      addStatic("content-range", "")
+      addStatic("content-type", "")
+      addStatic("cookie", "")
+      addStatic("date", "")
+      addStatic("etag", "")
+      addStatic("expect", "")
+      addStatic("expires", "")
+      addStatic("from", "")
+      addStatic("host", "")
+      addStatic("if-match", "")
+      addStatic("if-modified-since", "")
+      addStatic("if-none-match", "")
+      addStatic("if-range", "")
+      addStatic("if-unmodified-since", "")
+      addStatic("last-modified", "")
+      addStatic("link", "")
+      addStatic("location", "")
+      addStatic("max-forwards", "")
+      addStatic("proxy-authenticate", "")
+      addStatic("proxy-authorization", "")
+      addStatic("range", "")
+      addStatic("referer", "")
+      addStatic("refresh", "")
+      addStatic("retry-after", "")
+      addStatic("server", "")
+      addStatic("set-cookie", "")
+      addStatic("strict-transport-security", "")
+      addStatic("transfer-encoding", "")
+      addStatic("user-agent", "")
+      addStatic("vary", "")
+      addStatic("via", "")
+      addStatic("www-authenticate", "")
     }
-    staticNames = new ArrayList<String>()
-    staticValues = new ArrayList<String>()
-    addStatic(":authority", "")
-    addStatic(":method", "GET")
-    addStatic(":method", "POST")
-    addStatic(":path", "/")
-    addStatic(":path", "/index.html")
-    addStatic(":scheme", "http")
-    addStatic(":scheme", "https")
-    addStatic(":status", "200")
-    addStatic(":status", "204")
-    addStatic(":status", "206")
-    addStatic(":status", "304")
-    addStatic(":status", "400")
-    addStatic(":status", "404")
-    addStatic(":status", "500")
-    addStatic("accept-charset", "")
-    addStatic("accept-encoding", "gzip, deflate")
-    addStatic("accept-language", "")
-    addStatic("accept-ranges", "")
-    addStatic("accept", "")
-    addStatic("access-control-allow-origin", "")
-    addStatic("age", "")
-    addStatic("allow", "")
-    addStatic("authorization", "")
-    addStatic("cache-control", "")
-    addStatic("content-disposition", "")
-    addStatic("content-encoding", "")
-    addStatic("content-language", "")
-    addStatic("content-length", "")
-    addStatic("content-location", "")
-    addStatic("content-range", "")
-    addStatic("content-type", "")
-    addStatic("cookie", "")
-    addStatic("date", "")
-    addStatic("etag", "")
-    addStatic("expect", "")
-    addStatic("expires", "")
-    addStatic("from", "")
-    addStatic("host", "")
-    addStatic("if-match", "")
-    addStatic("if-modified-since", "")
-    addStatic("if-none-match", "")
-    addStatic("if-range", "")
-    addStatic("if-unmodified-since", "")
-    addStatic("last-modified", "")
-    addStatic("link", "")
-    addStatic("location", "")
-    addStatic("max-forwards", "")
-    addStatic("proxy-authenticate", "")
-    addStatic("proxy-authorization", "")
-    addStatic("range", "")
-    addStatic("referer", "")
-    addStatic("refresh", "")
-    addStatic("retry-after", "")
-    addStatic("server", "")
-    addStatic("set-cookie", "")
-    addStatic("strict-transport-security", "")
-    addStatic("transfer-encoding", "")
-    addStatic("user-agent", "")
-    addStatic("vary", "")
-    addStatic("via", "")
-    addStatic("www-authenticate", "")
   }
 
   private static void addStatic(String name, String value) {
@@ -205,7 +249,7 @@ class Hpack {
   }
 
   private void evict() {
-    while (dynSize > maxDynSize && dynNames.size() > 0) {
+    while (dynSize > dynCapacity && dynNames.size() > 0) {
       dynSize = dynSize - entrySize(dynNames.get(0), dynValues.get(0))
       dynNames.remove(0)
       dynValues.remove(0)
@@ -217,7 +261,7 @@ class Hpack {
     // An entry larger than the whole table evicts everything and is not
     // stored at all (RFC 7541 section 4.4): storing it and evicting it in the
     // same breath would leave the table one entry richer than the peer's.
-    if (size > maxDynSize) {
+    if (size > dynCapacity) {
       dynNames.clear()
       dynValues.clear()
       dynSize = 0
@@ -304,10 +348,10 @@ class Hpack {
           throw new Http2ProtocolException(9, "HPACK table size update inside a header block")
         }
         int size = readInt(block, pos, 5)
-        if (size > maxDynSize) {
-          throw new Http2ProtocolException(9, "HPACK table size " + size + " above the advertised " + maxDynSize)
+        if (size > advertisedMaxDynSize) {
+          throw new Http2ProtocolException(9, "HPACK table size " + size + " above the advertised " + advertisedMaxDynSize)
         }
-        maxDynSize = size
+        dynCapacity = size
         evict()
       } else if ((b & 192) == 64) {
         // Literal with incremental indexing: 01xxxxxx, a 6-bit prefix.
@@ -381,6 +425,12 @@ class Hpack {
   private static int[] huffLens = null
 
   private static void ensureHuffman() {
+    synchronized (staticLock) {
+      ensureHuffmanBuild()
+    }
+  }
+
+  private static void ensureHuffmanBuild() {
     if (huffCodes != null) {
       return
     }
@@ -442,9 +492,40 @@ class Hpack {
   }
 }
 
+// Http2StreamState is one stream's bookkeeping, shared by both halves: the
+// per-stream windows, the header block being reassembled (with whether it
+// is the opening HEADERS or a trailers HEADERS), the body received so far,
+// and the terminal outcome an awaiting caller is woken with. Fields are
+// guarded by the owning connection's monitor; `done` with `reset` or a
+// non-empty `error` is a failed stream, `done` alone an answered one.
+class Http2StreamState {
+  public int id = 0
+  public int sendWindow = 65535
+  public int recvWindow = 65535
+  public boolean headersSeen = false
+  public boolean done = false
+  public boolean reset = false
+  public int resetCode = 0
+  public int errorCode = 1
+  public String error = ""
+  public ByteArrayOutputStream body = new ByteArrayOutputStream()
+  public ByteArrayOutputStream block = null
+  public boolean blockEndStream = false
+  public boolean blockIsTrailers = false
+  // The client half's answer under construction, and the server half's
+  // request under construction. One stream is only ever one of the two.
+  public Http2MuxResponse response = null
+  public Http2Request request = null
+}
+
 // Http2Connection is the frame layer both halves share: one socket, one
 // decoder, the windows, and the reading discipline (SETTINGS are acked the
-// moment they land, PINGs are answered, a GOAWAY is remembered).
+// moment they land, PINGs are answered, a GOAWAY is remembered). Every
+// stream ever opened on the connection keeps its state here for the
+// connection's life, so a late frame for a reset stream is recognised and
+// dropped rather than mistaken for a new stream. The connection object is
+// also the monitor its windows and its streams' outcomes are guarded by:
+// senders wait on it for WINDOW_UPDATE and awaiters on it for `done`.
 class Http2Connection {
   private Socket socket
   private SocketInputStream in
@@ -458,19 +539,29 @@ class Http2Connection {
   private int peerInitialWindow = 65535
   private int peerMaxFrameSize = 16384
 
-  // Windows still open. The connection window is shared by every stream; the
-  // stream window is the one stream in flight, which is all a sequential
-  // client (and this server, answering one stream at a time) ever has.
+  // Windows still open. The connection send window is shared by every
+  // stream; each stream carries its own send and receive windows in its
+  // Http2StreamState. Receiving windows are handed back with WINDOW_UPDATE
+  // the moment DATA is consumed, so they oscillate around the default
+  // rather than draining across a reused connection.
   private int connWindow = 65535
   private int recvConnWindow = 65535
-  private int activeStream = -1
-  private int streamWindow = 65535
-  private int recvStreamWindow = 65535
+
+  private List<Http2StreamState> streams = new ArrayList<Http2StreamState>()
+
+  // How long a sender waits on a shut window, and a PING waits on its ack,
+  // before failing by name. The client sets it from its connect timeout;
+  // the server's default matches its socket timeout.
+  public int sendTimeoutMs = 30000
+
+  // The serial of the last PING ack the reader loop recorded, so ping()
+  // can wait for its own ack while the reader owns the socket.
+  private int pingAckSerial = -1
+  private int pingSerial = 0
 
   private boolean goaway = false
   private int goawayLastStream = 0
   private int nextStreamId = 1
-  private int pingSerial = 0
 
   // How large a HEADERS fragment may be before the rest goes out as
   // CONTINUATION frames. The peer's maximum frame size caps it from above;
@@ -532,7 +623,11 @@ class Http2Connection {
     return ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16) | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255)
   }
 
-  public void writeFrame(int type, int flags, int streamId, byte[] payload) {
+  // One frame at a time on the wire, from whichever thread holds a stream:
+  // the lock is the connection monitor (reentrant for the thread already
+  // inside sendHeaders), and a reader handing back a WINDOW_UPDATE never
+  // has to wait behind a whole body, only behind one frame.
+  public synchronized void writeFrame(int type, int flags, int streamId, byte[] payload) {
     byte[] head = new byte[9]
     head[0] = (byte) ((payload.length >> 16) & 255)
     head[1] = (byte) ((payload.length >> 8) & 255)
@@ -567,6 +662,14 @@ class Http2Connection {
     f.type = head[3] & 255
     f.flags = head[4] & 255
     f.streamId = readU32(head, 5) & 2147483647
+    // This endpoint only ever advertises the RFC default MAX_FRAME_SIZE
+    // (its SETTINGS are empty), so a frame claiming more than that is a
+    // PROTOCOL_ERROR connection error (RFC 7540 section 4.2). The check
+    // runs before the payload is allocated, so a nine-byte header alone
+    // cannot force a 16 MiB allocation.
+    if (len > 16384) {
+      throw new Http2ProtocolException(1, "frame length " + len + " exceeds the advertised maximum frame size 16384");
+    }
     f.payload = new byte[len]
     if (len > 0) {
       in.readFully(f.payload, 0, len)
@@ -603,9 +706,15 @@ class Http2Connection {
         if (value > 2147483647) {
           throw new Http2ProtocolException(1, "SETTINGS INITIAL_WINDOW_SIZE above 2^31-1")
         }
-        // The delta applies to the stream in flight, if there is one; future
-        // streams start from the new initial value.
-        streamWindow = streamWindow + (value - peerInitialWindow)
+        // The delta applies to every open stream (RFC 7540 section 6.9.2);
+        // future streams start from the new initial value.
+        int delta = value - peerInitialWindow
+        synchronized (this) {
+          for (int i = 0 : i < streams.size() : i++) {
+            streams.get(i).sendWindow = streams.get(i).sendWindow + delta
+          }
+          this.notifyAll()
+        }
         peerInitialWindow = value
       } else if (id == 5) {
         if (value < 16384 || value > 16777215) {
@@ -620,7 +729,11 @@ class Http2Connection {
     writeFrame(4, 1, 0, new byte[0])
   }
 
-  public void applyWindowUpdate(Http2Frame f) {
+  // A WINDOW_UPDATE grows the window it names -- the connection's for
+  // stream 0, one stream's otherwise -- and wakes whoever is sending into
+  // the reopened window. An update for a stream this connection has no
+  // state for (already reset and answered past caring) is dropped.
+  public synchronized void applyWindowUpdate(Http2Frame f) {
     if (f.payload.length != 4) {
       throw new Http2ProtocolException(1, "WINDOW_UPDATE length " + f.payload.length + " is not 4")
     }
@@ -630,16 +743,26 @@ class Http2Connection {
     }
     if (f.streamId == 0) {
       connWindow = connWindow + increment
-    } else if (f.streamId == activeStream) {
-      streamWindow = streamWindow + increment
+    } else {
+      Http2StreamState st = findStream(f.streamId)
+      if (st != null) {
+        st.sendWindow = st.sendWindow + increment
+      }
     }
+    notifyAll()
   }
 
   public void applyPing(Http2Frame f) {
     if (f.streamId != 0 || f.payload.length != 8) {
       throw new Http2ProtocolException(1, "PING must be 8 bytes on stream 0")
     }
-    if (f.flag(1) == false) {
+    if (f.flag(1)) {
+      int serial = readU32(f.payload, 0)
+      synchronized (this) {
+        pingAckSerial = serial
+        notifyAll()
+      }
+    } else {
       writeFrame(6, 1, 0, f.payload)
     }
   }
@@ -680,24 +803,71 @@ class Http2Connection {
     return slice
   }
 
-  // beginStream arms the flow-control bookkeeping for the one stream in
-  // flight. A stream that starts after the peer lowered its initial window
-  // starts at the lowered value, which is peerInitialWindow at this moment.
-  public void beginStream(int streamId) {
-    activeStream = streamId
-    streamWindow = peerInitialWindow
-    recvStreamWindow = 65535
+  // registerStream arms the bookkeeping for one stream and answers its
+  // state. A stream that starts after the peer lowered its initial window
+  // starts at the lowered value, which is peerInitialWindow at this moment;
+  // opening the same id twice answers the state already there.
+  public synchronized Http2StreamState registerStream(int streamId) {
+    Http2StreamState st = findStream(streamId)
+    if (st != null) {
+      return st
+    }
+    st = new Http2StreamState()
+    st.id = streamId
+    st.sendWindow = peerInitialWindow
+    streams.add(st)
+    return st
   }
 
-  public void endStream() {
-    activeStream = -1
+  // beginStream is registerStream under the name the sending half already
+  // used; a stream's send window follows peerInitialWindow at this moment.
+  public Http2StreamState beginStream(int streamId) {
+    return registerStream(streamId)
+  }
+
+  public synchronized Http2StreamState findStream(int streamId) {
+    for (int i = 0 : i < streams.size() : i++) {
+      if (streams.get(i).id == streamId) {
+        return streams.get(i)
+      }
+    }
+    return null
+  }
+
+  public synchronized int streamCount() {
+    return streams.size()
+  }
+
+  public synchronized Http2StreamState streamAt(int i) {
+    return streams.get(i)
+  }
+
+  // writeWindowUpdate hands `increment` back to a receiving window: the
+  // connection's for stream 0, one stream's otherwise.
+  public void writeWindowUpdate(int streamId, int increment) {
+    byte[] payload = new byte[4]
+    writeU32(payload, 0, increment)
+    writeFrame(8, 0, streamId, payload)
+  }
+
+  // sendRstStream resets one stream with an RFC 7540 error code. The
+  // stream's own state is the caller's to mark; this only puts the frame
+  // on the wire and wakes anyone sending into the stream.
+  public void sendRstStream(int streamId, int code) {
+    byte[] payload = new byte[4]
+    writeU32(payload, 0, code)
+    writeFrame(3, 0, streamId, payload)
+    synchronized (this) {
+      notifyAll()
+    }
   }
 
   // sendHeaders fragments a header block across HEADERS and CONTINUATION
   // frames. Fragment boundaries fall anywhere in the block, mid-field
-  // included, which is what CONTINUATION is for.
-  public void sendHeaders(int streamId, byte[] block, boolean endStream) {
-    beginStream(streamId)
+  // included, which is what CONTINUATION is for. The whole run is one
+  // synchronized method, so no other stream's frame can land between this
+  // HEADERS and its CONTINUATIONs, which RFC 7540 section 6.10 forbids.
+  public synchronized void sendHeaders(int streamId, byte[] block, boolean endStream) {
     int frag = headerFragmentSize
     if (frag > peerMaxFrameSize) {
       frag = peerMaxFrameSize
@@ -731,50 +901,96 @@ class Http2Connection {
     return out
   }
 
-  // sendData refuses a body the open window cannot carry, then chunks it at
-  // the peer's maximum frame size. The refusal is checked against the whole
-  // body up front, so a refused body sends nothing and leaves the stream
-  // exactly where the HEADERS left it.
+  // sendData carries a body in peer-sized pieces, respecting both windows:
+  // a piece is only put on the wire when the connection window and the
+  // stream window both cover it, and a shut window is waited on (the
+  // reader's WINDOW_UPDATE notifies this monitor) up to sendTimeoutMs,
+  // after which the send fails with Http2FlowControlException having sent
+  // only what earlier windows already paid for. `endStream` puts END_STREAM
+  // on the last piece; trailers after a body call with it false. An empty
+  // body is one empty DATA frame, which is how a stream with trailers and
+  // no body still says so before its trailers HEADERS.
   public void sendData(int streamId, byte[] body) {
-    requireSendWindow(body.length)
-    connWindow = connWindow - body.length
-    streamWindow = streamWindow - body.length
+    sendData(streamId, body, true)
+  }
+
+  public void sendData(int streamId, byte[] body, boolean endStream) {
+    Http2StreamState st = registerStream(streamId)
     if (body.length == 0) {
-      writeFrame(0, 1, streamId, new byte[0])
+      writeFrame(0, endStream ? 1 : 0, streamId, new byte[0])
       return
     }
+    long deadline = System.currentTimeMillis() + sendTimeoutMs
     int at = 0
     while (at < body.length) {
-      int n = body.length - at < peerMaxFrameSize ? body.length - at : peerMaxFrameSize
-      int flags = at + n >= body.length ? 1 : 0
-      writeFrame(0, flags, streamId, slice(body, at, n))
-      at = at + n
+      int chunk = 0
+      synchronized (this) {
+        while (true) {
+          if (st.done && st.reset) {
+            throw new Http2ProtocolException(st.resetCode, "stream " + streamId + " was reset while sending");
+          }
+          if (closed) {
+            throw new Http2FlowControlException("connection closed while sending on stream " + streamId);
+          }
+          int open = connWindow < st.sendWindow ? connWindow : st.sendWindow
+          if (open > 0) {
+            int remain = body.length - at
+            chunk = remain < peerMaxFrameSize ? remain : peerMaxFrameSize
+            if (chunk > open) {
+              chunk = open
+            }
+            connWindow = connWindow - chunk
+            st.sendWindow = st.sendWindow - chunk
+            break
+          }
+          if (System.currentTimeMillis() >= deadline) {
+            throw new Http2FlowControlException("body of " + body.length + " bytes on stream " + streamId +
+              " exceeds the flow-control window (connection " + connWindow + ", stream " + st.sendWindow +
+              ") and no WINDOW_UPDATE arrived within " + sendTimeoutMs + " ms");
+          }
+          this.wait(50L)
+        }
+      }
+      int flags = at + chunk >= body.length && endStream ? 1 : 0
+      writeFrame(0, flags, streamId, slice(body, at, chunk))
+      at = at + chunk
     }
   }
 
-  // requireSendWindow is the up-front half of sendData, split out so a
-  // caller can refuse a body before its HEADERS have gone out and left a
-  // half-open stream behind.
-  public void requireSendWindow(int bytes) {
-    if (bytes > connWindow || bytes > streamWindow) {
-      throw new Http2FlowControlException("body of " + bytes + " bytes exceeds the flow-control window (connection " +
-        connWindow + ", stream " + streamWindow + ")");
-    }
-  }
-
+  // receiveData accounts one DATA frame against both receiving windows --
+  // the whole frame payload counts, padding included (RFC 7540 section
+  // 6.9) -- appends its fragment to the caller's buffer, and hands the
+  // frame's bytes straight back to both windows with WINDOW_UPDATE, so a
+  // peer sending a long body is never left staring at a drained window.
   public void receiveData(Http2Frame f, ByteArrayOutputStream body) {
     byte[] data = fragmentSlice(f, false)
-    recvConnWindow = recvConnWindow - data.length
-    recvStreamWindow = recvStreamWindow - data.length
-    if (recvConnWindow < 0 || recvStreamWindow < 0) {
-      throw new Http2FlowControlException("DATA of " + data.length + " bytes on stream " + f.streamId +
-        " exceeds the receiving window");
+    int counted = f.payload.length
+    Http2StreamState st = findStream(f.streamId)
+    synchronized (this) {
+      recvConnWindow = recvConnWindow - counted
+      if (st != null) {
+        st.recvWindow = st.recvWindow - counted
+      }
+      if (recvConnWindow < 0 || (st != null && st.recvWindow < 0)) {
+        throw new Http2FlowControlException("DATA of " + counted + " bytes on stream " + f.streamId +
+          " exceeds the receiving window");
+      }
+      if (counted > 0) {
+        recvConnWindow = recvConnWindow + counted
+        if (st != null) {
+          st.recvWindow = st.recvWindow + counted
+        }
+      }
     }
     body.write(data, 0, data.length)
+    if (counted > 0) {
+      writeWindowUpdate(f.streamId, counted)
+      writeWindowUpdate(0, counted)
+    }
   }
 
-  // nextStreamIdFor allocates the next client-initiated (odd) stream id.
-  public int allocateStreamId() {
+  // allocateStreamId allocates the next client-initiated (odd) stream id.
+  public synchronized int allocateStreamId() {
     int id = nextStreamId
     nextStreamId = nextStreamId + 2
     if (id > highestClientStream) {
@@ -801,37 +1017,32 @@ class Http2Connection {
     }
   }
 
-  // ping sends one PING and reads until its ACK comes back, handling the
-  // connection frames that may arrive on the way. Between requests there is
-  // no stream in flight, so anything else is a peer talking out of turn.
+  // ping sends one PING and waits for its ACK. The reader loop owns the
+  // socket while the connection is multiplexed, so the ack is recorded by
+  // applyPing (pingAckSerial) and this only waits -- streams in flight keep
+  // flowing, and a shut connection fails the wait by name.
   public void ping() {
     if (closed) {
       throw new Http2ProtocolException(1, "PING on a closed connection");
     }
-    pingSerial = pingSerial + 1
+    int serial = 0
+    synchronized (this) {
+      pingSerial = pingSerial + 1
+      serial = pingSerial
+    }
     byte[] payload = new byte[8]
-    writeU32(payload, 0, pingSerial)
+    writeU32(payload, 0, serial)
     writeFrame(6, 0, 0, payload)
-    while (true) {
-      Http2Frame f = readFrame()
-      if (f == null) {
-        throw new EOFException("connection closed awaiting a PING ack");
-      }
-      if (f.type == 6 && f.flag(1) && sameBytes(f.payload, payload)) {
-        return
-      }
-      if (f.type == 4) {
-        applySettings(f)
-      } else if (f.type == 6) {
-        applyPing(f)
-      } else if (f.type == 8) {
-        applyWindowUpdate(f)
-      } else if (f.type == 7) {
-        applyGoaway(f)
-      } else if (f.type == 2) {
-        // PRIORITY carries no state this endpoint keeps.
-      } else {
-        throw new Http2ProtocolException(1, "frame type " + f.type + " while awaiting a PING ack");
+    long deadline = System.currentTimeMillis() + sendTimeoutMs
+    synchronized (this) {
+      while (pingAckSerial != serial) {
+        if (closed) {
+          throw new EOFException("connection closed awaiting a PING ack");
+        }
+        if (System.currentTimeMillis() >= deadline) {
+          throw new SocketTimeoutException("no PING ack within " + sendTimeoutMs + " ms");
+        }
+        this.wait(50L)
       }
     }
   }
@@ -841,18 +1052,6 @@ class Http2Connection {
     b[off + 1] = (byte) ((v >> 16) & 255)
     b[off + 2] = (byte) ((v >> 8) & 255)
     b[off + 3] = (byte) v
-  }
-
-  private static boolean sameBytes(byte[] a, byte[] b) {
-    if (a.length != b.length) {
-      return false
-    }
-    for (int i = 0 : i < a.length : i++) {
-      if (a[i] != b[i]) {
-        return false
-      }
-    }
-    return true
   }
 }
 
@@ -868,6 +1067,8 @@ class Http2Request {
   public String body = ""
   private List<String> headerNames = new ArrayList<String>()
   private List<String> headerValues = new ArrayList<String>()
+  private List<String> trailerNames = new ArrayList<String>()
+  private List<String> trailerValues = new ArrayList<String>()
 
   public String header(String name) {
     for (int i = 0 : i < headerNames.size() : i++) {
@@ -894,6 +1095,34 @@ class Http2Request {
     headerNames.add(name)
     headerValues.add(value)
   }
+
+  // trailer names a trailers field the client sent after the body; the
+  // empty answer is "no such trailer", as header's is.
+  public String trailer(String name) {
+    for (int i = 0 : i < trailerNames.size() : i++) {
+      if (trailerNames.get(i).equals(name.toLowerCase())) {
+        return trailerValues.get(i)
+      }
+    }
+    return ""
+  }
+
+  public int trailerCount() {
+    return trailerNames.size()
+  }
+
+  public String trailerName(int i) {
+    return trailerNames.get(i)
+  }
+
+  public String trailerValue(int i) {
+    return trailerValues.get(i)
+  }
+
+  public void addTrailer(String name, String value) {
+    trailerNames.add(name.toLowerCase())
+    trailerValues.add(value)
+  }
 }
 
 // Http2Response is what a handler answers with. header() returns this so a
@@ -903,10 +1132,21 @@ class Http2Response {
   public String body = ""
   private List<String> headerNames = new ArrayList<String>()
   private List<String> headerValues = new ArrayList<String>()
+  private List<String> trailerNames = new ArrayList<String>()
+  private List<String> trailerValues = new ArrayList<String>()
 
   public Http2Response header(String name, String value) {
     headerNames.add(name.toLowerCase())
     headerValues.add(value)
+    return this
+  }
+
+  // trailer adds a field sent after the body, in its own HEADERS block --
+  // the place for a value only known once the body is done (a checksum,
+  // say). Chainable like header().
+  public Http2Response trailer(String name, String value) {
+    trailerNames.add(name.toLowerCase())
+    trailerValues.add(value)
     return this
   }
 
@@ -926,18 +1166,144 @@ class Http2Response {
   public String headerValue(int i) {
     return headerValues.get(i)
   }
+
+  public int trailerCount() {
+    return trailerNames.size()
+  }
+
+  public String trailerName(int i) {
+    return trailerNames.get(i)
+  }
+
+  public String trailerValue(int i) {
+    return trailerValues.get(i)
+  }
 }
 
 // Http2Handler answers one request stream. The server calls it once the
-// stream's HEADERS and DATA are complete, on the connection's own thread.
+// stream's HEADERS, DATA and any trailers are complete, on a thread of its
+// own per stream: handlers run concurrently and must be thread-safe.
 interface Http2Handler {
   Http2Response handle(Http2Request request)
 }
 
-// Http2Client is the blocking, sequential client: lib/32's request/response
-// types over one HTTP/2 connection, reused for the same authority until the
-// peer says GOAWAY or drops the socket, at which point the next send dials
-// again.
+// Http2MuxResponse is a multiplexed client's answer: lib/32's response plus
+// the trailers that arrived after its body, kept apart from the headers
+// because a trailer is not a header that happened to be late. The
+// sequential send() returns this same type under its HttpClientResponse
+// signature; a caller that wants the trailers asks in this type, which
+// openStream/awaitStream answer directly.
+class Http2MuxResponse extends HttpClientResponse {
+  private List<String> trailerNames = new ArrayList<String>()
+  private List<String> trailerValues = new ArrayList<String>()
+
+  public String trailer(String name) {
+    for (int i = 0 : i < trailerNames.size() : i++) {
+      if (trailerNames.get(i).equals(name.toLowerCase())) {
+        return trailerValues.get(i)
+      }
+    }
+    return ""
+  }
+
+  public int trailerCount() {
+    return trailerNames.size()
+  }
+
+  public String trailerName(int i) {
+    return trailerNames.get(i)
+  }
+
+  public String trailerValue(int i) {
+    return trailerValues.get(i)
+  }
+
+  public void addTrailer(String name, String value) {
+    trailerNames.add(name.toLowerCase())
+    trailerValues.add(value)
+  }
+}
+
+// Http2Stream is the caller's handle on one open multiplexed stream: its
+// id, whether its answer has landed, and the wait for that answer. It
+// names the connection it was opened on, which is what keeps a handle
+// honest after the client has moved on to a fresh connection.
+class Http2Stream {
+  public int id = 0
+  private Http2Client client = null
+  private Http2Connection conn = null
+  private Http2StreamState state = null
+
+  Http2Stream(Http2Client client, Http2Connection conn, Http2StreamState state) {
+    this.client = client
+    this.conn = conn
+    this.state = state
+    this.id = state.id
+  }
+
+  public int streamId() {
+    return id
+  }
+
+  public boolean isDone() {
+    synchronized (conn) {
+      return state.done
+    }
+  }
+
+  public boolean isReset() {
+    synchronized (conn) {
+      return state.reset
+    }
+  }
+
+  // await blocks until this stream's answer is complete (or it is reset,
+  // which throws Http2ProtocolException naming the wire error code).
+  public Http2MuxResponse await() {
+    return client.awaitStream(this)
+  }
+
+  // reset sends RST_STREAM(CANCEL) for this stream. Only this stream
+  // fails; the connection and its other streams carry on.
+  public void reset() {
+    client.resetStream(this)
+  }
+
+  Http2Connection connection() {
+    return conn
+  }
+
+  Http2StreamState streamState() {
+    return state
+  }
+}
+
+// Http2ReaderTask is the client connection's reader loop on its own
+// thread: it owns every read on the socket from the moment the connection
+// opens, so senders and awaiters never race it for a frame.
+class Http2ReaderTask implements Runnable {
+  private Http2Client client = null
+  private Http2Connection conn = null
+
+  public Http2ReaderTask(Http2Client client, Http2Connection conn) {
+    this.client = client
+    this.conn = conn
+  }
+
+  public void run() {
+    client.readerLoop(conn)
+  }
+}
+
+// Http2Client is lib/32's client over one multiplexed HTTP/2 connection,
+// reused for the same authority until the peer says GOAWAY or drops the
+// socket, at which point the next open dials again. send() is the
+// sequential shape -- open one stream, await it, answer it -- and
+// openStream/awaitStream are the same machinery with the await left to the
+// caller, so several streams can be in flight at once on the one
+// connection. A reader thread owns the socket from the moment the
+// connection opens and demultiplexes every frame to its stream; senders
+// and awaiters only ever talk to stream state, never to the socket.
 class Http2Client {
   private Http2Connection conn = null
   private String connectedTo = ""
@@ -979,13 +1345,37 @@ class Http2Client {
 
   private int headerFragmentSizeValue = 16384
 
+  // send is one stream opened and awaited: request body and all (a body
+  // larger than the peer's window crosses as WINDOW_UPDATEs reopen it,
+  // carried by the reader thread while this waits). The answer's trailers,
+  // if the peer sent any, ride along on the returned object; ask in
+  // Http2MuxResponse to read them.
   public HttpClientResponse send(HttpClientRequest request) {
+    Http2Stream stream = openStream(request)
+    Http2MuxResponse res = stream.await()
+    res.uri = request.url
+    leaveIfGoaway()
+    return res
+  }
+
+  public Http2Stream openStream(HttpClientRequest request) {
+    return openStream(request, null)
+  }
+
+  // openStream starts one stream -- HEADERS, body as the peer's windows
+  // allow, and trailers HEADERS if `trailers` (flat name/value pairs) is
+  // given -- and answers its handle without waiting for the answer. The
+  // body's DATA carries END_STREAM only when no trailers follow it.
+  public Http2Stream openStream(HttpClientRequest request, List<String> trailers) {
     HttpUrl u = HttpUrl.of(request.url)
     if (u.scheme.length() > 0 && u.scheme.equals("http") == false && u.scheme.equals("https") == false) {
       throw new IllegalStateException("unsupported scheme: " + u.scheme)
     }
     ensureConnected(u)
-    int streamId = conn.allocateStreamId()
+    Http2Connection c = conn
+    int streamId = c.allocateStreamId()
+    Http2StreamState st = c.registerStream(streamId)
+    st.response = new Http2MuxResponse()
     List<String> pairs = new ArrayList<String>()
     pairs.add(":method")
     pairs.add(request.method.toUpperCase())
@@ -1000,20 +1390,102 @@ class Http2Client {
       pairs.add(request.headerValue(i))
     }
     byte[] body = request.body.getBytes()
-    if (body.length > 0) {
-      conn.beginStream(streamId)
-      conn.requireSendWindow(body.length)
+    boolean hasTrailers = trailers != null && trailers.size() > 0
+    boolean endWithHeaders = body.length == 0 && hasTrailers == false
+    // A stream-scoped refusal (the peer reset this stream while its body
+    // was going out) fails only this open; a connection-fatal failure
+    // here -- a flow-control timeout, a broken socket -- goaways and
+    // closes the connection and forgets it, so the next open dials a
+    // fresh one instead of writing onto a connection whose state (its
+    // windows, a half-sent body) can no longer be trusted.
+    boolean streamReset = false
+    try {
+      c.sendHeaders(streamId, Hpack.encode(pairs), endWithHeaders)
+      if (body.length > 0) {
+        c.sendData(streamId, body, hasTrailers == false)
+      }
+      if (hasTrailers) {
+        List<String> tpairs = new ArrayList<String>()
+        for (int i = 0 : i + 1 < trailers.size() : i = i + 2) {
+          tpairs.add(trailers.get(i).toLowerCase())
+          tpairs.add(trailers.get(i + 1))
+        }
+        c.sendHeaders(streamId, Hpack.encode(tpairs), true)
+      }
+    } catch (Http2FlowControlException e) {
+      killConnection(c, 3, e.getMessage());
+      throw e;
+    } catch (Http2ProtocolException e) {
+      synchronized (c) {
+        streamReset = st.reset
+      }
+      if (streamReset == false) {
+        killConnection(c, e.code, e.getMessage());
+      }
+      throw e;
+    } catch (IOException e) {
+      killConnection(c, 2, e.getMessage());
+      throw e;
     }
-    conn.sendHeaders(streamId, Hpack.encode(pairs), body.length == 0)
-    if (body.length > 0) {
-      conn.sendData(streamId, body)
-    }
-    HttpClientResponse res = readResponse(streamId)
-    res.uri = request.url
-    return res
+    return new Http2Stream(this, c, st)
   }
 
-  private void ensureConnected(HttpUrl u) {
+  // awaitStream blocks until the stream's answer is complete. A reset
+  // stream throws Http2ProtocolException carrying the wire error code;
+  // a stream the connection died under throws the error that killed it.
+  // Other streams are untouched either way.
+  public Http2MuxResponse awaitStream(Http2Stream stream) {
+    Http2Connection c = stream.connection()
+    Http2StreamState st = stream.streamState()
+    boolean wasReset = false
+    int resetCode = 0
+    String error = ""
+    int errorCode = 1
+    synchronized (c) {
+      while (st.done == false) {
+        c.wait(50L)
+      }
+      wasReset = st.reset
+      resetCode = st.resetCode
+      error = st.error
+      errorCode = st.errorCode
+    }
+    if (wasReset) {
+      // RST_STREAM is stream-scoped: the connection carries on.
+      throw new Http2ProtocolException(resetCode, "stream " + st.id + " reset (error " + resetCode + ")");
+    }
+    if (error.length() > 0) {
+      // An error the reader recorded as it closed (or goaway'd) the
+      // connection is connection-fatal: forget that connection now, so
+      // no later open mistakes it for a live one. A stream-scoped error
+      // on a still-open connection leaves the connection in place.
+      if (c.isClosed() || c.isGoaway()) {
+        forgetConnection(c);
+      }
+      throw new Http2ProtocolException(errorCode, error);
+    }
+    return st.response
+  }
+
+  // resetStream resets one stream with RST_STREAM(CANCEL). Its awaiting
+  // caller (if any) gets the Http2ProtocolException above; the connection
+  // and every other stream carry on.
+  public void resetStream(Http2Stream stream) {
+    Http2Connection c = stream.connection()
+    Http2StreamState st = stream.streamState()
+    synchronized (c) {
+      if (st.done) {
+        return
+      }
+      st.reset = true
+      st.resetCode = 8
+      st.done = true
+      c.notifyAll()
+    }
+    c.sendRstStream(st.id, 8)
+  }
+
+  private synchronized void ensureConnected(HttpUrl u) {
     String key = u.host + ":" + u.port + ":" + (u.scheme.equals("https") ? "tls" : "plain")
     if (conn != null && connectedTo.equals(key) && conn.isGoaway() == false && conn.isClosed() == false) {
       return
@@ -1033,128 +1505,295 @@ class Http2Client {
     }
     conn = new Http2Connection(socket)
     conn.headerFragmentSize = headerFragmentSizeValue
+    conn.sendTimeoutMs = timeoutMs
     // The client preface, immediately followed by the empty SETTINGS every
     // connection opens with (RFC 7540 section 3.5). The peer's SETTINGS are
-    // read -- and acked -- inside readResponse.
+    // read -- and acked -- by the reader loop started here, which owns
+    // every read on this socket from now on.
     socket.getOutputStream().write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
     socket.getOutputStream().flush()
     conn.writeSettings()
     connectedTo = key
+    Thread reader = new Thread(new Http2ReaderTask(this, conn), "h2-reader")
+    reader.start()
   }
 
-  // readResponse consumes frames until the active stream ends. Connection
-  // frames are handled on the way; a GOAWAY is remembered and, if the stream
-  // never ended, tolerated once its headers have landed -- a peer going away
-  // mid-answer has still answered what it answered.
-  private HttpClientResponse readResponse(int streamId) {
-    HttpClientResponse res = new HttpClientResponse()
-    ByteArrayOutputStream body = new ByteArrayOutputStream()
-    ByteArrayOutputStream block = null
-    boolean blockEndStream = false
-    boolean headersDone = false
-    while (true) {
-      Http2Frame f = conn.readFrame()
-      if (f == null) {
-        conn.close()
-        if (headersDone) {
-          res.bodyBytes = body.toByteArray()
-          res.body = new String(res.bodyBytes)
-          return res
+  // readerLoop is the connection's one reader: it demultiplexes every
+  // frame to the stream it names for the connection's whole life. A frame
+  // for a stream that is done (answered, reset here, reset there) is
+  // dropped, which is what a server finishing a stream we already reset
+  // looks like. Connection frames are handled as they land; a GOAWAY is
+  // remembered and the streams it strands are failed by the EOF that
+  // follows it, as a stream that never answered was before. The loop ends
+  // only with the connection: clean EOF at a frame boundary, an IO error,
+  // or a protocol error, each of which fails every stream still open with
+  // that error named, so no awaiter waits forever on a dead socket.
+  void readerLoop(Http2Connection c) {
+    String failure = ""
+    int failureCode = 1
+    try {
+      while (true) {
+        Http2Frame f = c.readFrame()
+        if (f == null) {
+          failure = "connection closed by the peer"
+          break
         }
-        throw new EOFException("connection closed before stream " + streamId + " answered");
-      }
-      if (f.type == 4) {
-        conn.applySettings(f)
-      } else if (f.type == 6) {
-        conn.applyPing(f)
-      } else if (f.type == 8) {
-        conn.applyWindowUpdate(f)
-      } else if (f.type == 7) {
-        conn.applyGoaway(f)
-      } else if (f.type == 1 && f.streamId == streamId) {
-        if (block != null) {
-          throw new Http2ProtocolException(1, "HEADERS inside an unfinished header block");
-        }
-        block = new ByteArrayOutputStream()
-        byte[] slice = Http2Connection.fragmentSlice(f, true)
-        block.write(slice, 0, slice.length)
-        blockEndStream = f.flag(1)
-        if (f.flag(4)) {
-          finishHeaders(block, res)
-          headersDone = true
-          block = null
-          if (blockEndStream) {
-            res.bodyBytes = body.toByteArray()
-            res.body = new String(res.bodyBytes)
-            conn.endStream()
-            leaveIfGoaway()
-            return res
+        if (f.type == 4) {
+          c.applySettings(f)
+        } else if (f.type == 6) {
+          c.applyPing(f)
+        } else if (f.type == 8) {
+          c.applyWindowUpdate(f)
+        } else if (f.type == 7) {
+          c.applyGoaway(f)
+        } else if (f.type == 5) {
+          // PUSH_PROMISE: never asked for (push stays disabled), so it is
+          // a connection error -- the stream it rode on fails and the
+          // connection is goaway'd, rather than a push being honoured or
+          // silently dropped.
+          failStream(c, f.streamId, 1, "PUSH_PROMISE from a server that was never asked; push is refused");
+          c.sendGoaway(c.highestClientStream(), 1, "PUSH_PROMISE refused");
+          failure = "connection closed after a refused PUSH_PROMISE"
+          break
+        } else if (f.type == 2) {
+          // PRIORITY carries no state this endpoint keeps.
+        } else if (f.type == 1) {
+          onClientHeaders(c, f)
+        } else if (f.type == 9) {
+          onClientContinuation(c, f)
+        } else if (f.type == 0) {
+          Http2StreamState st = responseStream(c, f, "DATA")
+          synchronized (c) {
+            if (st.block != null && st.done == false) {
+              failStreamLocked(c, st, 1, "DATA inside an unfinished header block on stream " + f.streamId);
+            }
+          }
+          if (isOpen(c, st)) {
+            if (st.headersSeen == false) {
+              throw new Http2ProtocolException(1, "DATA before HEADERS on stream " + f.streamId);
+            }
+            c.receiveData(f, st.body)
+            if (f.flag(1)) {
+              completeStream(c, st)
+            }
+          }
+        } else if (f.type == 3) {
+          int code = 0
+          if (f.payload.length >= 4) {
+            code = ((f.payload[0] & 255) << 24) | ((f.payload[1] & 255) << 16) | ((f.payload[2] & 255) << 8) | (f.payload[3] & 255)
+          }
+          Http2StreamState st = c.findStream(f.streamId)
+          if (st != null) {
+            synchronized (c) {
+              if (st.done == false) {
+                st.reset = true
+                st.resetCode = code
+                st.done = true
+                c.notifyAll()
+              }
+            }
           }
         }
-      } else if (f.type == 9 && f.streamId == streamId) {
-        if (block == null) {
-          throw new Http2ProtocolException(1, "CONTINUATION with no header block to continue");
-        }
-        block.write(f.payload, 0, f.payload.length)
-        if (f.flag(4)) {
-          finishHeaders(block, res)
-          headersDone = true
-          block = null
-          if (blockEndStream) {
-            res.bodyBytes = body.toByteArray()
-            res.body = new String(res.bodyBytes)
-            conn.endStream()
-            leaveIfGoaway()
-            return res
-          }
-        }
-      } else if (f.type == 0 && f.streamId == streamId) {
-        if (block != null) {
-          throw new Http2ProtocolException(1, "DATA inside an unfinished header block");
-        }
-        conn.receiveData(f, body)
-        if (f.flag(1)) {
-          res.bodyBytes = body.toByteArray()
-          res.body = new String(res.bodyBytes)
-          conn.endStream()
-          leaveIfGoaway()
-          return res
-        }
-      } else if (f.type == 3 && f.streamId == streamId) {
-        int code = 0
-        if (f.payload.length >= 4) {
-          code = ((f.payload[0] & 255) << 24) | ((f.payload[1] & 255) << 16) | ((f.payload[2] & 255) << 8) | (f.payload[3] & 255)
-        }
-        throw new Http2ProtocolException(code, "stream " + streamId + " reset by the peer (error " + code + ")");
-      } else if (f.type == 2 || f.type == 5) {
-        // A server must not push to a client that never enabled it, and a
-        // PRIORITY is advisory. Push promise gets its own refusal below in
-        // the server loop's mirror; here an unsolicited one ends the stream
-        // of trust, so it is named rather than swallowed silently.
-        if (f.type == 5) {
-          throw new Http2ProtocolException(1, "PUSH_PROMISE from a server that was never asked");
-        }
+        // Unknown frame types are ignored, as RFC 7540 section 4.1 requires.
       }
-      // Frames for other streams cannot occur under the sequential rule; if
-      // one arrives it is ignored rather than allowed to corrupt this answer.
+    } catch (Http2ProtocolException e) {
+      failure = e.getMessage()
+      failureCode = e.code
+      // A connection error (RFC 7540 section 5.4.1): GOAWAY naming the
+      // last stream this client opened, then close. sendGoaway closes
+      // the socket itself and swallows a dead peer's write failure.
+      c.sendGoaway(c.highestClientStream(), e.code, failure == null ? "" : failure);
+    } catch (Http2FlowControlException e) {
+      failure = e.getMessage()
+      if (failure == null || failure.length() == 0) {
+        failure = "flow-control error"
+      }
+      failureCode = 3
+      c.sendGoaway(c.highestClientStream(), 3, failure);
+    } catch (IOException e) {
+      failure = e.getMessage()
+      if (failure == null || failure.length() == 0) {
+        failure = "connection failed while reading"
+      }
+    } catch (RuntimeException e) {
+      // A runtime failure while reading (a peer-triggered parse failure
+      // must never strand the connection half-open with its awaiters
+      // hung): report it as the connection's fatal error and close.
+      failure = e.getMessage()
+      if (failure == null || failure.length() == 0) {
+        failure = "connection failed while reading"
+      }
+      failureCode = 2
+      c.sendGoaway(c.highestClientStream(), 2, failure);
+    }
+    c.close()
+    failOpenStreams(c, failureCode, failure)
+  }
+
+  private boolean isOpen(Http2Connection c, Http2StreamState st) {
+    synchronized (c) {
+      return st.done == false
     }
   }
 
-  private void finishHeaders(ByteArrayOutputStream block, HttpClientResponse res) {
-    List<String> pairs = conn.decoder().decode(block.toByteArray())
+  // responseStream validates the stream a HEADERS, DATA or CONTINUATION
+  // frame names before dispatch. Responses ride client-initiated streams,
+  // so the id must be non-zero, odd, and one this client actually opened
+  // (an allocated id is registered at open, so an unregistered id is an
+  // idle stream -- at or below the highest allocated just as much as one
+  // above it). Any of those on stream 0, an even stream or an idle stream
+  // is a PROTOCOL_ERROR connection error, not a frame to drop while the
+  // stream's awaiter hangs. A registered stream that is already done
+  // (reset here or answered) still resolves, so its late frames can be
+  // reassembled and decoded for the HPACK table's sake and then dropped.
+  private Http2StreamState responseStream(Http2Connection c, Http2Frame f, String kind) {
+    if (f.streamId == 0) {
+      throw new Http2ProtocolException(1, kind + " on stream 0");
+    }
+    if ((f.streamId & 1) == 0) {
+      throw new Http2ProtocolException(1, kind + " on even stream " + f.streamId + " (server-initiated streams are refused)");
+    }
+    Http2StreamState st = c.findStream(f.streamId)
+    if (st == null) {
+      throw new Http2ProtocolException(1, kind + " on idle stream " + f.streamId);
+    }
+    return st
+  }
+
+  private void onClientHeaders(Http2Connection c, Http2Frame f) {
+    // A done stream's block is still reassembled and decoded below: the
+    // HPACK dynamic table is connection-wide, so skipping a reset stream's
+    // HEADERS would desync every later block on the connection. The
+    // decoded fields are then dropped (see finishClientBlock) because the
+    // stream nobody awaits any more must not have its answer mutated.
+    Http2StreamState st = responseStream(c, f, "HEADERS")
+    synchronized (c) {
+      if (st.block != null) {
+        failStreamLocked(c, st, 1, "HEADERS inside an unfinished header block on stream " + f.streamId);
+        return
+      }
+      st.block = new ByteArrayOutputStream()
+      st.blockEndStream = f.flag(1)
+      st.blockIsTrailers = st.headersSeen
+    }
+    byte[] slice = Http2Connection.fragmentSlice(f, true)
+    st.block.write(slice, 0, slice.length)
+    if (f.flag(4)) {
+      finishClientBlock(c, st)
+    }
+  }
+
+  private void onClientContinuation(Http2Connection c, Http2Frame f) {
+    Http2StreamState st = responseStream(c, f, "CONTINUATION")
+    if (st.block == null) {
+      failStream(c, f.streamId, 1, "CONTINUATION with no header block to continue on stream " + f.streamId);
+      return
+    }
+    st.block.write(f.payload, 0, f.payload.length)
+    if (f.flag(4)) {
+      finishClientBlock(c, st)
+    }
+  }
+
+  // finishClientBlock decodes one whole header block onto its stream: the
+  // opening HEADERS become status and headers, a later HEADERS becomes
+  // trailers, and END_STREAM on either completes the stream.
+  private void finishClientBlock(Http2Connection c, Http2StreamState st) {
+    ByteArrayOutputStream block = st.block
+    boolean endStream = st.blockEndStream
+    boolean trailers = st.blockIsTrailers
+    synchronized (c) {
+      st.block = null
+    }
+    // An HPACK decode failure is a connection error, not a stream error:
+    // the dynamic table may now disagree with the peer's, so every later
+    // block on this connection would decode garbage. It propagates to
+    // the reader loop, which goaways, closes, and fails every open
+    // stream (this one included) with the decode code.
+    List<String> pairs = c.decoder().decode(block.toByteArray())
     if (pairs.size() % 2 != 0) {
-      throw new Http2ProtocolException(9, "header block with an odd field count");
+      failStream(c, st.id, 9, "header block with an odd field count on stream " + st.id);
+      return
     }
+    if (isOpen(c, st) == false) {
+      // Decoded above to keep the connection-wide table in step; a done
+      // stream (reset or already answered) takes none of it.
+      return
+    }
+    Http2MuxResponse res = st.response
     for (int i = 0 : i < pairs.size() : i = i + 2) {
       String name = pairs.get(i)
       String value = pairs.get(i + 1)
-      if (name.equals(":status")) {
-        res.status = Integer.parseInt(value)
+      if (trailers) {
+        if (name.startsWith(":")) {
+          failStream(c, st.id, 1, "pseudo-header " + name + " in trailers on stream " + st.id);
+          return
+        }
+        res.addTrailer(name, value)
+      } else if (name.equals(":status")) {
+        try {
+          res.status = Integer.parseInt(value)
+        } catch (NumberFormatException e) {
+          throw new Http2ProtocolException(1, "non-numeric :status \"" + value + "\" on stream " + st.id);
+        }
       } else if (name.startsWith(":")) {
         // Other pseudo-headers (:status aside) have no place in a response.
       } else {
         res.addHeader(name, value)
       }
+    }
+    synchronized (c) {
+      st.headersSeen = true
+    }
+    if (endStream) {
+      completeStream(c, st)
+    }
+  }
+
+  private void completeStream(Http2Connection c, Http2StreamState st) {
+    // The body is materialised before `done` is set, so an awaiter woken
+    // by the notify below always reads a finished body.
+    st.response.bodyBytes = st.body.toByteArray()
+    st.response.body = new String(st.response.bodyBytes)
+    synchronized (c) {
+      if (st.done) {
+        return
+      }
+      st.done = true
+      c.notifyAll()
+    }
+  }
+
+  private void failStream(Http2Connection c, int streamId, int code, String message) {
+    Http2StreamState st = c.findStream(streamId)
+    if (st == null) {
+      return
+    }
+    synchronized (c) {
+      failStreamLocked(c, st, code, message)
+    }
+  }
+
+  private void failStreamLocked(Http2Connection c, Http2StreamState st, int code, String message) {
+    if (st.done == false) {
+      st.errorCode = code
+      st.error = message
+      st.done = true
+    }
+    c.notifyAll()
+  }
+
+  private void failOpenStreams(Http2Connection c, int code, String message) {
+    synchronized (c) {
+      for (int i = 0 : i < c.streamCount() : i++) {
+        Http2StreamState st = c.streamAt(i)
+        if (st.done == false) {
+          st.errorCode = code
+          st.error = message
+          st.done = true
+        }
+      }
+      c.notifyAll()
     }
   }
 
@@ -1163,6 +1802,25 @@ class Http2Client {
       conn.close()
       conn = null
       connectedTo = ""
+    }
+  }
+
+  // killConnection ends a connection whose next message can no longer be
+  // trusted: GOAWAY on the wire (best effort -- sendGoaway swallows a
+  // dead peer's write failure), close, and forget, so the next open
+  // dials again. Streams already open on it are failed by the reader
+  // loop as the socket closes under it.
+  private void killConnection(Http2Connection c, int code, String message) {
+    c.sendGoaway(c.highestClientStream(), code, message == null ? "" : message);
+    forgetConnection(c);
+  }
+
+  private void forgetConnection(Http2Connection c) {
+    synchronized (this) {
+      if (conn == c) {
+        conn = null
+        connectedTo = ""
+      }
     }
   }
 
@@ -1180,9 +1838,12 @@ class Http2Client {
 }
 
 // Http2Server is the h2c prior-knowledge listener (and, with a certificate,
-// h2 over TLS by ALPN). Connections are served one at a time on the calling
-// thread; a caller that wants concurrency runs serve() on its own thread, as
-// the HTTP/1.1 server's users already do.
+// h2 over TLS by ALPN). One connection is served at a time on the calling
+// thread, but its streams are read interleaved on that thread and each
+// completed request is handed to a fresh answer thread, so concurrent
+// streams answer concurrently and out of order. A caller that wants
+// several connections runs serve() on its own thread, as the HTTP/1.1
+// server's users already do.
 class Http2Server {
   private ServerSocket listener
   private Http2Handler handler
@@ -1250,6 +1911,15 @@ class Http2Server {
         try {
           socket.close()
         } catch (IOException ignored) {}
+      } catch (RuntimeException e) {
+        // The same for a connection a runtime failure tears down (a
+        // handler's unchecked exception reaches this loop only off its
+        // answer thread, but a peer-triggered parse failure does not):
+        // close that socket and go back to accepting, never leak the
+        // listener to a dead serve thread.
+        try {
+          socket.close()
+        } catch (IOException ignored) {}
       }
     }
   }
@@ -1272,136 +1942,232 @@ class Http2Server {
     }
     conn.writeSettings()
 
-    ByteArrayOutputStream block = null
-    boolean blockEndStream = false
-    int blockStream = -1
-    Http2Request request = null
-    ByteArrayOutputStream body = new ByteArrayOutputStream()
-
-    while (true) {
-      Http2Frame f = conn.readFrame()
-      if (f == null) {
-        conn.close()
-        return
-      }
-      if (f.type == 4) {
-        conn.applySettings(f)
-      } else if (f.type == 6) {
-        conn.applyPing(f)
-      } else if (f.type == 8) {
-        conn.applyWindowUpdate(f)
-      } else if (f.type == 7) {
-        conn.applyGoaway(f)
-        conn.close()
-        return
-      } else if (f.type == 1) {
-        if (block != null) {
-          throw new Http2ProtocolException(1, "HEADERS inside an unfinished header block");
+    // One reader loop per connection, demultiplexing to per-stream state
+    // exactly as the client's reader does: HEADERS/DATA/CONTINUATION for
+    // several streams may interleave here, trailers are a second HEADERS
+    // on a stream whose headers already landed, and a completed request
+    // (END_STREAM anywhere it belongs) is handed to its own answer thread
+    // while this loop goes straight back to reading.
+    // A connection error raised anywhere in the loop (a bad stream id, an
+    // HPACK failure, a frame-size or flow-control violation) is answered
+    // with GOAWAY carrying its code, then the socket closes; that
+    // connection is over, the listener is not.
+    try {
+      while (true) {
+        Http2Frame f = conn.readFrame()
+        if (f == null) {
+          conn.close()
+          return
         }
-        if (request != null) {
-          // A second HEADERS on a stream already being read is trailers,
-          // which this subset does not take: the body already has its shape.
-          throw new Http2ProtocolException(1, "trailers on stream " + f.streamId + " are not supported");
-        }
-        conn.beginStream(f.streamId)
-        currentRequestStream = f.streamId
-        conn.noteClientStream(f.streamId)
-        block = new ByteArrayOutputStream()
-        byte[] slice = Http2Connection.fragmentSlice(f, true)
-        block.write(slice, 0, slice.length)
-        blockStream = f.streamId
-        blockEndStream = f.flag(1)
-        if (f.flag(4)) {
-          request = finishRequest(conn, block, body)
-          block = null
-          if (blockEndStream) {
-            answer(conn, f.streamId, request)
-            request = null
-            body = new ByteArrayOutputStream()
+        if (f.type == 4) {
+          conn.applySettings(f)
+        } else if (f.type == 6) {
+          conn.applyPing(f)
+        } else if (f.type == 8) {
+          conn.applyWindowUpdate(f)
+        } else if (f.type == 7) {
+          conn.applyGoaway(f)
+          conn.close()
+          return
+        } else if (f.type == 1) {
+          // Client-initiated streams are odd, non-zero, and ever-increasing.
+          // Stream 0 or an even id is a PROTOCOL_ERROR; a never-opened id at
+          // or below the highest client stream seen is an idle stream being
+          // opened out of order (also PROTOCOL_ERROR); and a HEADERS on a
+          // stream this server already completed cannot be a trailers block
+          // (trailers are what completes it) nor a fresh request reusing
+          // the id -- closed streams stay closed. A cancelled (reset)
+          // stream still resolves so its in-flight block is decoded for
+          // the HPACK table's sake and discarded, as below.
+          if (f.streamId == 0 || (f.streamId & 1) == 0) {
+            throw new Http2ProtocolException(1, "HEADERS on stream " + f.streamId + " (client streams are odd and non-zero)");
           }
-        }
-      } else if (f.type == 9) {
-        if (block == null || f.streamId != blockStream) {
-          throw new Http2ProtocolException(1, "CONTINUATION with no header block to continue");
-        }
-        block.write(f.payload, 0, f.payload.length)
-        if (f.flag(4)) {
-          request = finishRequest(conn, block, body)
-          block = null
-          if (blockEndStream) {
-            answer(conn, blockStream, request)
-            request = null
-            body = new ByteArrayOutputStream()
+          Http2StreamState existing = conn.findStream(f.streamId)
+          if (existing == null) {
+            if (f.streamId <= conn.highestClientStream()) {
+              throw new Http2ProtocolException(1, "HEADERS on idle stream " + f.streamId + " at or below the highest client stream " + conn.highestClientStream());
+            }
+          } else if (existing.done && isCancelled(conn, existing) == false) {
+            throw new Http2ProtocolException(1, "HEADERS on closed stream " + f.streamId);
           }
+          Http2StreamState st = conn.registerStream(f.streamId)
+          conn.noteClientStream(f.streamId)
+          if (st.block != null) {
+            throw new Http2ProtocolException(1, "HEADERS inside an unfinished header block");
+          }
+          st.block = new ByteArrayOutputStream()
+          st.blockEndStream = f.flag(1)
+          st.blockIsTrailers = st.headersSeen
+          byte[] slice = Http2Connection.fragmentSlice(f, true)
+          st.block.write(slice, 0, slice.length)
+          if (f.flag(4)) {
+            finishServerBlock(conn, st)
+          }
+        } else if (f.type == 9) {
+          Http2StreamState st = conn.findStream(f.streamId)
+          if (st == null || st.block == null) {
+            throw new Http2ProtocolException(1, "CONTINUATION with no header block to continue");
+          }
+          if (isCancelled(conn, st)) {
+            if (f.flag(4)) {
+              st.block = null
+            }
+            continue
+          }
+          st.block.write(f.payload, 0, f.payload.length)
+          if (f.flag(4)) {
+            finishServerBlock(conn, st)
+          }
+        } else if (f.type == 0) {
+          if (f.streamId == 0 || (f.streamId & 1) == 0) {
+            throw new Http2ProtocolException(1, "DATA on stream " + f.streamId + " (client streams are odd and non-zero)");
+          }
+          Http2StreamState st = conn.findStream(f.streamId)
+          if (st == null) {
+            throw new Http2ProtocolException(1, "DATA on idle stream " + f.streamId);
+          }
+          if (isCancelled(conn, st)) {
+            continue
+          }
+          if (st.done) {
+            throw new Http2ProtocolException(1, "DATA on closed stream " + f.streamId);
+          }
+          if (st.block != null) {
+            throw new Http2ProtocolException(1, "DATA inside an unfinished header block");
+          }
+          if (st.headersSeen == false || st.request == null) {
+            throw new Http2ProtocolException(1, "DATA with no stream awaiting a body");
+          }
+          conn.receiveData(f, st.body)
+          if (f.flag(1)) {
+            completeServerRequest(conn, st)
+          }
+        } else if (f.type == 3) {
+          Http2StreamState st = conn.findStream(f.streamId)
+          if (st != null) {
+            int code = 0
+            if (f.payload.length >= 4) {
+              code = ((f.payload[0] & 255) << 24) | ((f.payload[1] & 255) << 16) | ((f.payload[2] & 255) << 8) | (f.payload[3] & 255)
+            }
+            synchronized (conn) {
+              st.reset = true
+              st.resetCode = code
+              st.done = true
+              conn.notifyAll()
+            }
+          }
+        } else if (f.type == 5) {
+          throw new Http2ProtocolException(1, "PUSH_PROMISE from a client; push is refused");
+        } else if (f.type == 2) {
+          // PRIORITY: advisory, stateless here.
         }
-      } else if (f.type == 0) {
-        if (block != null) {
-          throw new Http2ProtocolException(1, "DATA inside an unfinished header block");
-        }
-        if (request == null) {
-          throw new Http2ProtocolException(1, "DATA with no stream awaiting a body");
-        }
-        if (f.streamId != currentRequestStream) {
-          throw new Http2ProtocolException(1, "DATA for stream " + f.streamId + " inside stream " + currentRequestStream);
-        }
-        conn.receiveData(f, body)
-        if (f.flag(1)) {
-          request.bodyBytes = body.toByteArray()
-          request.body = new String(request.bodyBytes)
-          answer(conn, f.streamId, request)
-          request = null
-          body = new ByteArrayOutputStream()
-        }
-      } else if (f.type == 3) {
-        if (request != null && f.streamId == currentRequestStream) {
-          request = null
-          body = new ByteArrayOutputStream()
-        }
-      } else if (f.type == 5) {
-        throw new Http2ProtocolException(1, "PUSH_PROMISE from a client");
-      } else if (f.type == 2) {
-        // PRIORITY: advisory, stateless here.
+        // Unknown frame types are ignored, as RFC 7540 section 4.1 requires.
       }
-      // Unknown frame types are ignored, as RFC 7540 section 4.1 requires.
+    } catch (Http2ProtocolException e) {
+      conn.sendGoaway(conn.highestClientStream(), e.code, e.getMessage() == null ? "" : e.getMessage());
+      return
+    } catch (Http2FlowControlException e) {
+      conn.sendGoaway(conn.highestClientStream(), 3, e.getMessage() == null ? "" : e.getMessage());
+      return
     }
   }
 
-  private int currentRequestStream = -1
+  private boolean isCancelled(Http2Connection conn, Http2StreamState st) {
+    synchronized (conn) {
+      return st.reset && st.done
+    }
+  }
 
-  private Http2Request finishRequest(Http2Connection conn, ByteArrayOutputStream blockData, ByteArrayOutputStream bodyData) {
-    List<String> pairs = conn.decoder().decode(blockData.toByteArray())
+  // finishServerBlock decodes one whole header block onto its stream: the
+  // opening HEADERS build the request, a later HEADERS adds its trailers,
+  // and END_STREAM on either completes the request.
+  private void finishServerBlock(Http2Connection conn, Http2StreamState st) {
+    ByteArrayOutputStream block = st.block
+    boolean endStream = st.blockEndStream
+    boolean trailers = st.blockIsTrailers
+    st.block = null
+    List<String> pairs = conn.decoder().decode(block.toByteArray())
     if (pairs.size() % 2 != 0) {
       throw new Http2ProtocolException(9, "header block with an odd field count");
     }
-    Http2Request req = new Http2Request()
-    for (int i = 0 : i < pairs.size() : i = i + 2) {
-      String name = pairs.get(i)
-      String value = pairs.get(i + 1)
-      if (name.equals(":method")) {
-        req.method = value
-      } else if (name.equals(":path")) {
-        req.path = value
-      } else if (name.equals(":scheme")) {
-        req.scheme = value
-      } else if (name.equals(":authority")) {
-        req.authority = value
-      } else if (name.startsWith(":")) {
-        throw new Http2ProtocolException(1, "unknown pseudo-header " + name);
-      } else {
-        req.addHeader(name, value)
+    // Decoded above even for a cancelled stream, to keep the connection-wide
+    // HPACK table in step; a cancelled stream's fields then go nowhere.
+    if (isCancelled(conn, st)) {
+      return
+    }
+    if (trailers) {
+      if (st.request == null) {
+        throw new Http2ProtocolException(1, "trailers with no request on stream " + st.id);
+      }
+      for (int i = 0 : i < pairs.size() : i = i + 2) {
+        String name = pairs.get(i)
+        if (name.startsWith(":")) {
+          throw new Http2ProtocolException(1, "pseudo-header " + name + " in trailers on stream " + st.id);
+        }
+        st.request.addTrailer(name, pairs.get(i + 1))
+      }
+    } else {
+      Http2Request req = new Http2Request()
+      for (int i = 0 : i < pairs.size() : i = i + 2) {
+        String name = pairs.get(i)
+        String value = pairs.get(i + 1)
+        if (name.equals(":method")) {
+          req.method = value
+        } else if (name.equals(":path")) {
+          req.path = value
+        } else if (name.equals(":scheme")) {
+          req.scheme = value
+        } else if (name.equals(":authority")) {
+          req.authority = value
+        } else if (name.startsWith(":")) {
+          throw new Http2ProtocolException(1, "unknown pseudo-header " + name);
+        } else {
+          req.addHeader(name, value)
+        }
+      }
+      st.request = req
+      synchronized (conn) {
+        st.headersSeen = true
       }
     }
-    req.bodyBytes = bodyData.toByteArray()
-    req.body = new String(req.bodyBytes)
-    return req
+    if (endStream) {
+      completeServerRequest(conn, st)
+    }
   }
 
-  private void answer(Http2Connection conn, int streamId, Http2Request request) {
+  // completeServerRequest materialises the body and starts this stream's
+  // answer on its own thread. The stream is marked done here (reader side)
+  // so a late frame finds it finished; the answer thread checks the reset
+  // flag before it writes anything.
+  private void completeServerRequest(Http2Connection conn, Http2StreamState st) {
+    Http2Request request = st.request
+    request.bodyBytes = st.body.toByteArray()
+    request.body = new String(request.bodyBytes)
+    synchronized (conn) {
+      st.done = true
+      conn.notifyAll()
+    }
+    Thread answerThread = new Thread(new Http2AnswerTask(this, conn, st, request), "h2-answer")
+    answerThread.start()
+  }
+
+  // answer runs the handler and puts its response on the stream: HEADERS,
+  // body in window-sized pieces, then a trailers HEADERS if the handler
+  // set any trailers. A stream reset while the handler ran (or while its
+  // body was still going out) ends the answer quietly -- the peer has
+  // already said it does not want the rest.
+  void answer(Http2Connection conn, Http2StreamState st, Http2Request request) {
+    if (isCancelled(conn, st)) {
+      return
+    }
     Http2Response res = handler.handle(request)
     if (res == null) {
       res = new Http2Response()
       res.status = 500
       res.body = "handler returned no response"
+    }
+    if (isCancelled(conn, st)) {
+      return
     }
     List<String> pairs = new ArrayList<String>()
     pairs.add(":status")
@@ -1411,10 +2177,52 @@ class Http2Server {
       pairs.add(res.headerValue(i))
     }
     byte[] body = res.body.getBytes()
-    conn.sendHeaders(streamId, Hpack.encode(pairs), body.length == 0)
+    boolean hasTrailers = res.trailerCount() > 0
+    conn.sendHeaders(st.id, Hpack.encode(pairs), body.length == 0 && hasTrailers == false)
     if (body.length > 0) {
-      conn.sendData(streamId, body)
+      conn.sendData(st.id, body, hasTrailers == false)
     }
-    conn.endStream()
+    if (hasTrailers && isCancelled(conn, st) == false) {
+      List<String> tpairs = new ArrayList<String>()
+      for (int i = 0 : i < res.trailerCount() : i++) {
+        tpairs.add(res.trailerName(i))
+        tpairs.add(res.trailerValue(i))
+      }
+      conn.sendHeaders(st.id, Hpack.encode(tpairs), true)
+    }
+  }
+}
+
+// Http2AnswerTask runs one stream's handler and answer off the server's
+// reader thread, so a slow handler delays only its own stream. A write
+// failure here ends this answer, not the connection: the reader loop owns
+// the socket's fate and will notice the peer is gone itself.
+class Http2AnswerTask implements Runnable {
+  private Http2Server server = null
+  private Http2Connection conn = null
+  private Http2StreamState state = null
+  private Http2Request request = null
+
+  public Http2AnswerTask(Http2Server server, Http2Connection conn, Http2StreamState state, Http2Request request) {
+    this.server = server
+    this.conn = conn
+    this.state = state
+    this.request = request
+  }
+
+  public void run() {
+    try {
+      server.answer(conn, state, request)
+    } catch (IOException e) {
+      // The peer is gone or the stream was reset under the answer; the
+      // reader loop records the connection's fate, this thread is done.
+    } catch (RuntimeException e) {
+      // A handler's unchecked exception fails its own stream (RST_STREAM
+      // INTERNAL_ERROR, best effort) and nothing else: its neighbours on
+      // the connection and the listener carry on.
+      try {
+        conn.sendRstStream(state.id, 2)
+      } catch (IOException ignored) {}
+    }
   }
 }

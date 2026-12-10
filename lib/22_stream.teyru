@@ -870,6 +870,9 @@ class StreamImpl<T> implements Stream<T> {
    source into. A range of at most 32 elements is a leaf; larger ranges fork
    the left half, fold the right half on the calling thread and join the
    left (RecursiveTask's own idiom, and what lets a joining worker help).
+   The join sits in a finally at every fork site: when the right half
+   throws, the forked left half is still joined before the failure
+   escapes, never orphaned on the pool after the terminal has thrown.
    Combining is always left-then-right, i.e. encounter order, so an ordered
    result matches the sequential stream's for associative operations. */
 class ParallelForEachTask<T> extends RecursiveAction {
@@ -895,8 +898,11 @@ class ParallelForEachTask<T> extends RecursiveAction {
     int mid = (lo + hi) / 2
     ParallelForEachTask<T> left = new ParallelForEachTask<T>(xs, lo, mid, action)
     left.fork()
-    new ParallelForEachTask<T>(xs, mid, hi, action).compute()
-    left.join()
+    try {
+      new ParallelForEachTask<T>(xs, mid, hi, action).compute()
+    } finally {
+      left.join()
+    }
   }
 }
 
@@ -930,8 +936,12 @@ class ParallelReduceTask<T> extends RecursiveTask<T> {
     int mid = (lo + hi) / 2
     ParallelReduceTask<T> left = new ParallelReduceTask<T>(xs, lo, mid, op, identity, useIdentity)
     left.fork()
-    T right = new ParallelReduceTask<T>(xs, mid, hi, op, identity, useIdentity).compute()
-    return op.apply(left.join(), right)
+    try {
+      T right = new ParallelReduceTask<T>(xs, mid, hi, op, identity, useIdentity).compute()
+      return op.apply(left.join(), right)
+    } finally {
+      left.join()
+    }
   }
 }
 
@@ -963,8 +973,12 @@ class ParallelReduce3Task<T, U> extends RecursiveTask<U> {
     int mid = (lo + hi) / 2
     ParallelReduce3Task<T, U> left = new ParallelReduce3Task<T, U>(xs, lo, mid, acc, combiner, identity)
     left.fork()
-    U right = new ParallelReduce3Task<T, U>(xs, mid, hi, acc, combiner, identity).compute()
-    return combiner.apply(left.join(), right)
+    try {
+      U right = new ParallelReduce3Task<T, U>(xs, mid, hi, acc, combiner, identity).compute()
+      return combiner.apply(left.join(), right)
+    } finally {
+      left.join()
+    }
   }
 }
 
@@ -984,8 +998,12 @@ class ParallelCountTask extends RecursiveTask<Long> {
     int mid = (lo + hi) / 2
     ParallelCountTask left = new ParallelCountTask(lo, mid)
     left.fork()
-    long right = new ParallelCountTask(mid, hi).compute().longValue()
-    return Long.valueOf(left.join().longValue() + right)
+    try {
+      long right = new ParallelCountTask(mid, hi).compute().longValue()
+      return Long.valueOf(left.join().longValue() + right)
+    } finally {
+      left.join()
+    }
   }
 }
 
@@ -1017,10 +1035,14 @@ class ParallelCollectTask<T, A> extends RecursiveTask<A> {
     int mid = (lo + hi) / 2
     ParallelCollectTask<T, A> left = new ParallelCollectTask<T, A>(xs, lo, mid, supplier, acc, combiner)
     left.fork()
-    A right = new ParallelCollectTask<T, A>(xs, mid, hi, supplier, acc, combiner).compute()
-    A merged = left.join()
-    combiner.accept(merged, right)
-    return merged
+    try {
+      A right = new ParallelCollectTask<T, A>(xs, mid, hi, supplier, acc, combiner).compute()
+      A merged = left.join()
+      combiner.accept(merged, right)
+      return merged
+    } finally {
+      left.join()
+    }
   }
 }
 

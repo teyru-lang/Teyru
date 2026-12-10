@@ -104,16 +104,19 @@ package teyru
      answer a name the files do not carry; the second is a table of three-letter
      aliases that no part of this reader needs.
 
-   * java.util.TimeZone is not implemented. It is the pre-java.time class for the
-     same thing, and this library's whole date and time layer is java.time's:
-     there is no Date and no Calendar for it to be handed to, its getOffset(int,
-     int, int, int, int, int) is the Calendar-era signature that needs era rules
-     this library has no other use for, and its surface is otherwise a subset of
-     ZoneId's and ZoneRules'. The shapes that fit this library are the java.time
-     ones, so ZoneId.getAvailableZoneIds() is the list of ids,
+   * java.util.TimeZone is implemented only as the subset lib/78_datecalendar.teyru
+     needs for Date and Calendar: getTimeZone(String) (unknown ids fall back to
+     GMT, as in Java), getDefault and setDefault, getID, getRawOffset,
+     getOffset(long), inDaylightTime(Date), equals and hashCode, plus the bridge
+     TimeZone(ZoneId) constructor and getZoneId methods. There is no
+     getDSTSavings, no display name and none of the customizable-TimeZone
+     machinery, and its toString is the zone id where Java prints a ZoneInfo
+     debug string; its getOffset(int, int, int, int, int, int) Calendar-era
+     signature is likewise absent. The rest of this library's date and time
+     layer is java.time's, so ZoneId.getAvailableZoneIds() is the list of ids,
      ZoneId.systemDefault() is the default zone, and ZoneRules.getOffset is the
-     offset for an instant -- the three things TimeZone would have been asked
-     for. ZoneId.getAvailableIDs() answers the same list as a sorted String[],
+     offset for an instant -- the three things TimeZone would otherwise have
+     been asked for. ZoneId.getAvailableIDs() answers the same list as a sorted String[],
      which is the shape java.util.TimeZone.getAvailableIDs has, because a sorted
      array is what a script wants and a stable thing for a test to print.
      ZoneId.setSystemDefault and ZoneId.setZoneInfoDir are this library's own
@@ -508,7 +511,6 @@ class ZoneId implements Comparable<ZoneId> {
   }
 
   // ---- the list of ids ----
-
   private static boolean isTzif(String path) {
     try {
       byte[] b = Files.readAllBytes(path)
@@ -1187,7 +1189,6 @@ final class PosixTz {
   }
 
   // ---- the parser ----
-
   private static ZoneRulesException bad(String where, String why) {
     return new ZoneRulesException("cannot read the TZ string in " + where + ": " + why)
   }
@@ -1414,7 +1415,6 @@ final class PosixTz {
   }
 
   // ---- what the callers use ----
-
   public String toString() {
     return text
   }
@@ -1808,7 +1808,6 @@ class ZoneRules {
   private List<ZoneOffsetTransition> history
 
   // ---- construction ----
-
   ZoneRules(TzifData data) {
     int n = data.transitions.length
     this.transitions = data.transitions
@@ -1853,7 +1852,7 @@ class ZoneRules {
       previous = type
     }
     this.ruleStd = data.rule == null ? null : ZoneOffset.ofTotalSeconds(data.rule.getStdOffset())
-    this.ruleDst = data.rule == null || !data.rule.hasDst() ? null : ZoneOffset.ofTotalSeconds(data.rule.getDstOffset())
+    this.ruleDst = data.rule == null ||!data.rule.hasDst() ? null : ZoneOffset.ofTotalSeconds(data.rule.getDstOffset())
     this.distinct = distinctOffsets(data)
     this.cache = new ZoneOffset[4]
     this.cacheCount = 0
@@ -1927,7 +1926,6 @@ class ZoneRules {
   }
 
   // ---- the small pieces ----
-
   private ZoneOffset zone(int totalSeconds) {
     for (int i = 0 : i < cacheCount : i++) {
       if (cache[i].getTotalSeconds() == totalSeconds) {
@@ -2035,7 +2033,7 @@ class ZoneRules {
   private ZoneOffsetTransition ruleTransitionFor(long local) {
     // A rule with no DST half (CST-8, <+01>-1) makes no transitions at all, so
     // no local time can be in a gap or an overlap that one of them left.
-    if (rule == null || !rule.hasDst()) {
+    if (rule == null ||!rule.hasDst()) {
       return null
     }
     int year = TzMath.yearOf(local, -rule.getStdOffset())
@@ -2101,7 +2099,6 @@ class ZoneRules {
   }
 
   // ---- what an instant asks ----
-
   public ZoneOffset getOffset(Instant instant) {
     return offsetAt(instant.getEpochSecond())
   }
@@ -2149,7 +2146,7 @@ class ZoneRules {
 
   public boolean isFixedOffset() {
     if (transitions.length == 0) {
-      return rule == null || !rule.hasDst()
+      return rule == null ||!rule.hasDst()
     }
     return false
   }
@@ -2243,7 +2240,7 @@ class ZoneRules {
       int i = firstAbove(transitions, t)
       return i < 0 ? null : transitionAt(i)
     }
-    if (rule == null || !rule.hasDst()) {
+    if (rule == null ||!rule.hasDst()) {
       return null
     }
     return firstRuleTransitionAfter(t)
@@ -2258,11 +2255,11 @@ class ZoneRules {
       t = t + 1
     }
     int n = transitions.length
-    if (n > 0 && (t <= transitions[n - 1] || rule == null || !rule.hasDst())) {
+    if (n > 0 && (t <= transitions[n - 1] || rule == null ||!rule.hasDst())) {
       int i = lastBelow(transitions, t)
       return i < 0 ? null : transitionAt(i)
     }
-    if (rule == null || !rule.hasDst()) {
+    if (rule == null ||!rule.hasDst()) {
       return null
     }
     return lastRuleTransitionBefore(t)
@@ -2368,7 +2365,6 @@ class ZonedDateTime implements Comparable<ZonedDateTime> {
   }
 
   // ---- the factories ----
-
   public static ZonedDateTime of(LocalDateTime dateTime, ZoneId zone) {
     if (zone == null) {
       throw new NullPointerException("zone")
@@ -2406,7 +2402,6 @@ class ZonedDateTime implements Comparable<ZonedDateTime> {
   }
 
   // ---- the parts ----
-
   public LocalDateTime toLocalDateTime() {
     return dateTime
   }
@@ -2473,7 +2468,6 @@ class ZonedDateTime implements Comparable<ZonedDateTime> {
   }
 
   // ---- the arithmetic ----
-
   public ZonedDateTime plusDays(long days) {
     return resolveLocal(dateTime.plusDays(days))
   }
@@ -2549,7 +2543,7 @@ class ZonedDateTime implements Comparable<ZonedDateTime> {
      do nothing at all when the local time is not in an overlap. */
   public ZonedDateTime withEarlierOffsetAtOverlap() {
     ZoneOffsetTransition trans = zone.getRules().getTransition(dateTime)
-    if (trans != null && trans.isOverlap() && !trans.getOffsetBefore().equals(offset)) {
+    if (trans != null && trans.isOverlap() &&!trans.getOffsetBefore().equals(offset)) {
       return new ZonedDateTime(dateTime, trans.getOffsetBefore(), zone)
     }
     return this
@@ -2557,7 +2551,7 @@ class ZonedDateTime implements Comparable<ZonedDateTime> {
 
   public ZonedDateTime withLaterOffsetAtOverlap() {
     ZoneOffsetTransition trans = zone.getRules().getTransition(dateTime)
-    if (trans != null && trans.isOverlap() && !trans.getOffsetAfter().equals(offset)) {
+    if (trans != null && trans.isOverlap() &&!trans.getOffsetAfter().equals(offset)) {
       return new ZonedDateTime(dateTime, trans.getOffsetAfter(), zone)
     }
     return this

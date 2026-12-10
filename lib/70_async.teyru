@@ -45,6 +45,13 @@ package teyru
 //     answers such a read with ClosedChannelException. Closing a file channel
 //     with work queued is answered (ClosedChannelException from each queued
 //     task), because the queued work has not entered the kernel yet.
+//   - Initiating an operation on a closed channel answers through the
+//     Future/handler with ClosedChannelException, never with a synchronous
+//     RejectedExecutionException from the channel's own shut-down executor:
+//     when no pool thread is left to deliver that answer on, the failing
+//     task runs on the calling thread instead. A second socket read/write
+//     while one is pending is refused synchronously with
+//     ReadPendingException/WritePendingException, as in the JDK.
 
 /* The channel exceptions, with the JDK's parents: each is an
    IllegalStateException there, because in every case the channel's own state
@@ -81,6 +88,23 @@ class NotYetConnectedException extends IllegalStateException {
 class AlreadyConnectedException extends IllegalStateException {
   public AlreadyConnectedException() {}
   public AlreadyConnectedException(String message) {
+    super(message)
+  }
+}
+
+/* A read (write) initiated while another read (write) is still pending on
+   the same channel: the JDK's answer to the overlapping initiation that
+   would otherwise race the caller's buffer between two pool threads. */
+class ReadPendingException extends IllegalStateException {
+  public ReadPendingException() {}
+  public ReadPendingException(String message) {
+    super(message)
+  }
+}
+
+class WritePendingException extends IllegalStateException {
+  public WritePendingException() {}
+  public WritePendingException(String message) {
     super(message)
   }
 }
@@ -296,7 +320,18 @@ class AsynchronousFileChannel {
   public Future<Integer> read(ByteBuffer dst, long position) {
     checkReadable(dst, position)
     FutureTask<Integer> task = new FutureTask<Integer>(new AsyncFileTask(this, dst, position, true))
-    executor.execute(task)
+    try {
+      executor.execute(task)
+    } catch (RejectedExecutionException e) {
+      if (channel.isOpen()) {
+        throw e
+      }
+      /* A closed channel has shut its own executor down, so the pool
+         refused the task: run it here so the ClosedChannelException
+         reaches the Future/handler instead of escaping synchronously
+         as RejectedExecutionException. */
+      task.run()
+    }
     return task
   }
 
@@ -305,13 +340,36 @@ class AsynchronousFileChannel {
     if (handler == null) {
       throw new NullPointerException("'handler' is null")
     }
-    executor.execute(new AsyncHandlerTask<Integer>(new AsyncFileTask(this, dst, position, true), handler, attachment))
+    AsyncHandlerTask<Integer> handlerTask = new AsyncHandlerTask<Integer>(new AsyncFileTask(this, dst, position, true), handler, attachment)
+    try {
+      executor.execute(handlerTask)
+    } catch (RejectedExecutionException e) {
+      if (channel.isOpen()) {
+        throw e
+      }
+      /* A closed channel has shut its own executor down, so the pool
+         refused the task: run it here so the ClosedChannelException
+         reaches the Future/handler instead of escaping synchronously
+         as RejectedExecutionException. */
+      handlerTask.run()
+    }
   }
 
   public Future<Integer> write(ByteBuffer src, long position) {
     checkWritable(src, position)
     FutureTask<Integer> task = new FutureTask<Integer>(new AsyncFileTask(this, src, position, false))
-    executor.execute(task)
+    try {
+      executor.execute(task)
+    } catch (RejectedExecutionException e) {
+      if (channel.isOpen()) {
+        throw e
+      }
+      /* A closed channel has shut its own executor down, so the pool
+         refused the task: run it here so the ClosedChannelException
+         reaches the Future/handler instead of escaping synchronously
+         as RejectedExecutionException. */
+      task.run()
+    }
     return task
   }
 
@@ -320,7 +378,19 @@ class AsynchronousFileChannel {
     if (handler == null) {
       throw new NullPointerException("'handler' is null")
     }
-    executor.execute(new AsyncHandlerTask<Integer>(new AsyncFileTask(this, src, position, false), handler, attachment))
+    AsyncHandlerTask<Integer> handlerTask = new AsyncHandlerTask<Integer>(new AsyncFileTask(this, src, position, false), handler, attachment)
+    try {
+      executor.execute(handlerTask)
+    } catch (RejectedExecutionException e) {
+      if (channel.isOpen()) {
+        throw e
+      }
+      /* A closed channel has shut its own executor down, so the pool
+         refused the task: run it here so the ClosedChannelException
+         reaches the Future/handler instead of escaping synchronously
+         as RejectedExecutionException. */
+      handlerTask.run()
+    }
   }
 }
 
@@ -360,6 +430,12 @@ class AsynchronousSocketChannel {
   private boolean connected = false
   private boolean connecting = false
   private boolean closed = false
+  /* One read and one write may be in flight at a time, as in the JDK:
+     these flags are set at initiation (enterIo, under this monitor) and
+     cleared by the task that ran the operation (ioFinished), which is
+     before the Future settles or the handler is dispatched. */
+  private boolean readPending = false
+  private boolean writePending = false
 
   private AsynchronousSocketChannel(SocketChannel channel, ExecutorService executor, boolean ownExecutor) {
     this.channel = channel
@@ -425,19 +501,67 @@ class AsynchronousSocketChannel {
     }
   }
 
+  /* Mark one read or write in flight, refusing a second of the same kind
+     synchronously with ReadPendingException/WritePendingException: two
+     pool tasks reading into one buffer at once would race its position
+     and interleave silently, which is exactly what the JDK refuses. Set
+     under this monitor at initiation, after checkIo and any handler-null
+     check, so a refused initiation never leaves the flag set. */
+  private void enterIo(boolean reading) {
+    synchronized (this) {
+      if (!closed &&!connected &&!connecting) {
+        throw new NotYetConnectedException()
+      }
+      if (reading) {
+        if (readPending) {
+          throw new ReadPendingException()
+        }
+        readPending = true
+      } else {
+        if (writePending) {
+          throw new WritePendingException()
+        }
+        writePending = true
+      }
+    }
+  }
+
+  /* Clear the in-flight flag. Called by the operation task as it finishes
+     (in a finally, so a failed operation clears it too) -- before the
+     FutureTask settles and before AsyncHandlerTask dispatches to the
+     handler, both of which happen only after the Callable returns -- and
+     by the initiating thread when submission itself is refused and the
+     task will never run. Package-visible for AsyncSocketIoTask. */
+  void ioFinished(boolean reading) {
+    synchronized (this) {
+      if (reading) {
+        readPending = false
+      } else {
+        writePending = false
+      }
+    }
+  }
+
   public Future<Void> connect(InetSocketAddress addr) {
     beginConnect(addr)
     FutureTask<Void> task = new FutureTask<Void>(new AsyncSocketConnectTask(this, addr))
     try {
       executor.execute(task)
-    } catch (Throwable t) {
-      /* A refused submission must not leave the channel believing a connect
-         is in flight forever. */
-      synchronized (this) {
-        connecting = false
-        this.notifyAll()
+    } catch (RejectedExecutionException e) {
+      if (isClosedNow()) {
+        /* Closed channel, shut-down own executor: run the task here so
+           the ClosedChannelException reaches the Future instead of
+           escaping synchronously as RejectedExecutionException. */
+        task.run()
+      } else {
+        /* A refused submission must not leave the channel believing a
+           connect is in flight forever. */
+        synchronized (this) {
+          connecting = false
+          this.notifyAll()
+        }
+        throw e
       }
-      throw t
     }
     return task
   }
@@ -447,14 +571,19 @@ class AsynchronousSocketChannel {
       throw new NullPointerException("'handler' is null")
     }
     beginConnect(addr)
+    AsyncHandlerTask<Void> handlerTask = new AsyncHandlerTask<Void>(new AsyncSocketConnectTask(this, addr), handler, attachment)
     try {
-      executor.execute(new AsyncHandlerTask<Void>(new AsyncSocketConnectTask(this, addr), handler, attachment))
-    } catch (Throwable t) {
-      synchronized (this) {
-        connecting = false
-        this.notifyAll()
+      executor.execute(handlerTask)
+    } catch (RejectedExecutionException e) {
+      if (isClosedNow()) {
+        handlerTask.run()
+      } else {
+        synchronized (this) {
+          connecting = false
+          this.notifyAll()
+        }
+        throw e
       }
-      throw t
     }
   }
 
@@ -587,8 +716,22 @@ class AsynchronousSocketChannel {
 
   public Future<Integer> read(ByteBuffer dst) {
     checkIo(dst)
+    enterIo(true)
     FutureTask<Integer> task = new FutureTask<Integer>(new AsyncSocketIoTask(this, dst, true))
-    executor.execute(task)
+    try {
+      executor.execute(task)
+    } catch (RejectedExecutionException e) {
+      if (isClosedNow()) {
+        /* A closed channel has shut its own executor down, so the pool
+           refused the task: run it here so the ClosedChannelException
+           reaches the Future/handler instead of escaping synchronously
+           as RejectedExecutionException. */
+        task.run()
+      } else {
+        ioFinished(true)
+        throw e
+      }
+    }
     return task
   }
 
@@ -597,13 +740,42 @@ class AsynchronousSocketChannel {
     if (handler == null) {
       throw new NullPointerException("'handler' is null")
     }
-    executor.execute(new AsyncHandlerTask<Integer>(new AsyncSocketIoTask(this, dst, true), handler, attachment))
+    enterIo(true)
+    AsyncHandlerTask<Integer> handlerTask = new AsyncHandlerTask<Integer>(new AsyncSocketIoTask(this, dst, true), handler, attachment)
+    try {
+      executor.execute(handlerTask)
+    } catch (RejectedExecutionException e) {
+      if (isClosedNow()) {
+        /* A closed channel has shut its own executor down, so the pool
+           refused the task: run it here so the ClosedChannelException
+           reaches the Future/handler instead of escaping synchronously
+           as RejectedExecutionException. */
+        handlerTask.run()
+      } else {
+        ioFinished(true)
+        throw e
+      }
+    }
   }
 
   public Future<Integer> write(ByteBuffer src) {
     checkIo(src)
+    enterIo(false)
     FutureTask<Integer> task = new FutureTask<Integer>(new AsyncSocketIoTask(this, src, false))
-    executor.execute(task)
+    try {
+      executor.execute(task)
+    } catch (RejectedExecutionException e) {
+      if (isClosedNow()) {
+        /* A closed channel has shut its own executor down, so the pool
+           refused the task: run it here so the ClosedChannelException
+           reaches the Future/handler instead of escaping synchronously
+           as RejectedExecutionException. */
+        task.run()
+      } else {
+        ioFinished(false)
+        throw e
+      }
+    }
     return task
   }
 
@@ -612,7 +784,22 @@ class AsynchronousSocketChannel {
     if (handler == null) {
       throw new NullPointerException("'handler' is null")
     }
-    executor.execute(new AsyncHandlerTask<Integer>(new AsyncSocketIoTask(this, src, false), handler, attachment))
+    enterIo(false)
+    AsyncHandlerTask<Integer> handlerTask = new AsyncHandlerTask<Integer>(new AsyncSocketIoTask(this, src, false), handler, attachment)
+    try {
+      executor.execute(handlerTask)
+    } catch (RejectedExecutionException e) {
+      if (isClosedNow()) {
+        /* A closed channel has shut its own executor down, so the pool
+           refused the task: run it here so the ClosedChannelException
+           reaches the Future/handler instead of escaping synchronously
+           as RejectedExecutionException. */
+        handlerTask.run()
+      } else {
+        ioFinished(false)
+        throw e
+      }
+    }
   }
 
   public void shutdownOutput() {
@@ -657,9 +844,13 @@ final class AsyncSocketIoTask implements Callable<Integer> {
   }
 
   public Integer call() {
-    if (reading) {
-      return channel.readNow(buffer)
+    try {
+      if (reading) {
+        return channel.readNow(buffer)
+      }
+      return channel.writeNow(buffer)
+    } finally {
+      channel.ioFinished(reading)
     }
-    return channel.writeNow(buffer)
   }
 }

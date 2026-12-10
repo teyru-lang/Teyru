@@ -23,10 +23,20 @@ package teyru
 //     forwards to the first would be API surface without an answer.
 //   - Asynchronous channels were left out of this file only until their
 //     executor existed; they are in lib/70_async.teyru now, over the channels
-//     below. FileChannel is here (below, over a plain descriptor), but file
-//     locking is not: tryLock answers null, which is Java's "not acquired"
-//     answer, and lock() refuses rather than pretend a lock is held. A caller
-//     that must have exclusivity has to get it somewhere else.
+//     below. FileChannel is here (below, over a plain descriptor), with real
+//     advisory locking: flock LOCK_EX/LOCK_SH on the descriptor, LOCK_NB
+//     behind tryLock, so a lock another process holds makes tryLock answer
+//     null and lock() wait. flock has no byte ranges, so the lock is
+//     whole-file whatever position and size the caller named -- those are
+//     recorded on the FileLock object, and two disjoint ranges of one file
+//     conflict exactly as two overlapping ones do, where the JDK's ranged
+//     locks would grant both. In this process that whole-file fact is also
+//     what the overlapping check compares: any lock this process already
+//     holds on the same file makes a second lock() or tryLock() here throw
+//     OverlappingFileLockException, as the JDK throws for a genuinely
+//     overlapping region. On Windows there is no flock in the CRT, so both
+//     refuse by name with an IOException rather than hand out a lock over
+//     nothing.
 //   - SelectionKey.attach and the attachment object are here; channel
 //     registration with more than one selector at a time is not, because a
 //     channel is one descriptor and this implementation keeps the registration
@@ -127,6 +137,12 @@ final class Nio {
   public static int fileClose0(int fd) {
     throw new IllegalStateException("Nio.fileClose0 is implemented in C")
   }
+  public static int fileLock0(int fd, boolean shared, boolean blocking) {
+    throw new IllegalStateException("Nio.fileLock0 is implemented in C")
+  }
+  public static int fileUnlock0(int fd) {
+    throw new IllegalStateException("Nio.fileUnlock0 is implemented in C")
+  }
   public static String strerror0(int code) {
     throw new IllegalStateException("Nio.strerror0 is implemented in C")
   }
@@ -145,6 +161,16 @@ final class Nio {
   /* A connect that is running rather than one that failed. */
   public static boolean inProgress(int code) {
     return code == -EINPROGRESS
+  }
+
+  /* The C file-lock entry's Windows answer: -ENOSYS, whose number is the
+     platform's own (38 on Linux and in the Windows CRT, 78 on BSD/macOS
+     where ENOSYS is spelled differently, 99 in the mingw headers that spell
+     it EOPNOTSUPP's neighbour -- the three spellings this runtime is built
+     under). Teyru asks instead of comparing numbers, for the same reason
+     wouldBlock does: the numbering stays in the C layer. */
+  public static boolean unsupported(int code) {
+    return code == -38 || code == -78 || code == -99
   }
 
   public static int ok(int code, String what) {
@@ -1031,21 +1057,52 @@ enum StandardOpenOption {
     DELETE_ON_CLOSE, SPARSE, SYNC, DSYNC
 }
 
-/* A lock on a file region, shaped like java.nio.channels.FileLock. No lock
-   this library hands out exists: tryLock answers null, so a FileLock can
-   only be built by a caller, and release() refuses rather than report a
-   release of a lock that was never taken. */
+/* A second lock() or tryLock() in this process over a region this process
+   already locks throws this, as java.nio.channels.OverlappingFileLockException
+   does -- an IllegalStateException there, because the caller's own locks are
+   what it ran into, not the file's. Here the comparison is whole-file (any
+   lock held on the same file, flock being whole-file), where the JDK
+   compares the named ranges; see the header. */
+class OverlappingFileLockException extends IllegalStateException {
+  public OverlappingFileLockException() {}
+  public OverlappingFileLockException(String message) {
+    super(message)
+  }
+}
+
+/* A lock on a file region, shaped like java.nio.channels.FileLock. The
+   position and size are the ones the caller named (a size of 0 named is
+   recorded as the JDK records it, to the end of the file), and the lock
+   behind them is whole-file: flock knows no ranges. isValid is true only
+   while the lock is held and its channel is open -- releasing it, or
+   closing the channel, ends it, as in Java. A FileLock built by the
+   four-argument constructor holds nothing, so it is never valid and
+   releasing it is a no-op; the locks FileChannel hands out come from the
+   held form below. */
 final class FileLock {
   private final FileChannel channel
   private final long position
   private final long size
   private final boolean shared
+  private boolean held
 
   public FileLock(FileChannel channel, long position, long size, boolean shared) {
     this.channel = channel
     this.position = position
     this.size = size
     this.shared = shared
+    this.held = false
+  }
+
+  /* The held form: FileChannel builds it once flock has taken the lock (or
+     is taking it, in the blocking case, so a racing tryLock in this process
+     meets the overlapping check below rather than the kernel). */
+  FileLock(FileChannel channel, long position, long size, boolean shared, boolean held) {
+    this.channel = channel
+    this.position = position
+    this.size = size
+    this.shared = shared
+    this.held = held
   }
 
   public FileChannel channel() {
@@ -1065,11 +1122,30 @@ final class FileLock {
   }
 
   public boolean isValid() {
-    return channel.isOpen()
+    return held && channel != null && channel.isOpen()
   }
 
   public void release() {
-    throw new IOException("file locking is not implemented")
+    if (!held) {
+      return
+    }
+    held = false
+    if (channel == null) {
+      return
+    }
+    channel.forgetHeldLock(this)
+    if (channel.isOpen()) {
+      int r = Nio.fileUnlock0(channel.descriptor())
+      if (r < 0) {
+        if (Nio.unsupported(r)) {
+          throw new IOException("file locking is not supported on Windows")
+        }
+        throw new IOException("release file lock: " + Nio.strerror0(r))
+      }
+    }
+    /* A closed channel has already dropped its flock with the descriptor,
+       so there is nothing to unlock -- and still no second release to
+       report, this one being a no-op as Java's is. */
   }
 
   public String toString() {
@@ -1094,11 +1170,35 @@ class FileChannel implements SeekableByteChannel {
   private int fd
   private String path
   private boolean deleteOnClose
+  /* The open mode, kept because locking asks it: an exclusive lock needs a
+     channel open for writing and a shared one a channel open for reading,
+     which is NonWritableChannelException and NonReadableChannelException in
+     Java when the mode is wrong. lockKey is the file's absolute path with
+     "." segments folded out, the key the in-process lock registry compares
+     on: two channels this process opened by that spelling of one path are
+     one file to the registry. A differently-spelled path (through ".." or
+     a symlink) can miss the registry, and then flock itself is the only
+     arbiter -- a tryLock there answers null, as a lock held by another
+     process does. */
+  private boolean readable
+  private boolean writable
+  private String lockKey
 
-  private FileChannel(int fd, String path, boolean deleteOnClose) {
+  /* Every lock this process currently holds, placeholders for blocking
+     attempts included, so the overlapping check is a list scan and a second
+     lock() or tryLock() here throws OverlappingFileLockException before it
+     ever reaches flock -- which, on a second descriptor of the same file in
+     the same process, would otherwise make lock() wait on a lock this
+     process itself holds, forever. */
+  private static ArrayList<FileLock> heldLocks = new ArrayList<FileLock>()
+
+  private FileChannel(int fd, String path, boolean deleteOnClose, boolean readable, boolean writable, String lockKey) {
     this.fd = fd
     this.path = path
     this.deleteOnClose = deleteOnClose
+    this.readable = readable
+    this.writable = writable
+    this.lockKey = lockKey
   }
 
   public static FileChannel open(Path path, StandardOpenOption...options) {
@@ -1137,16 +1237,49 @@ class FileChannel implements SeekableByteChannel {
     if ((mode & (MODE_TRUNCATE | MODE_APPEND)) != 0 && (mode & MODE_WRITE) == 0) {
       throw new IllegalArgumentException("TRUNCATE_EXISTING and APPEND require WRITE")
     }
+    boolean readable = (mode & MODE_READ) != 0
+    boolean writable = (mode & MODE_WRITE) != 0
     /* No READ and no WRITE is a read-only open, which is what the JDK does
        with an empty option set. */
     if ((mode & (MODE_READ | MODE_WRITE)) == 0) {
       mode |= MODE_READ
+      readable = true
     }
     int fd = Nio.fileOpen0(path, mode)
     if (fd < 0) {
       throw new ProcessException("cannot open " + path + ": " + Nio.strerror0(fd))
     }
-    return new FileChannel(fd, path, deleteOnClose)
+    return new FileChannel(fd, path, deleteOnClose, readable, writable, lockKeyOf(path))
+  }
+
+  private static String lockKeyOf(String path) {
+    String out = new File(path).getAbsolutePath()
+    int i = out.indexOf("/./")
+    while (i >= 0) {
+      out = out.substring(0, i) + "/" + out.substring(i + 3)
+      i = out.indexOf("/./")
+    }
+    if (out.endsWith("/.")) {
+      out = out.substring(0, out.length() - 2)
+    }
+    if (out.endsWith("/")) {
+      out = out.substring(0, out.length() - 1)
+    }
+    return out
+  }
+
+  /* Drop a lock from the in-process registry. FileLock.release is the only
+     caller, and it has already marked the lock unheld before asking, so a
+     lock that is not in the list is just absent. */
+  void forgetHeldLock(FileLock lock) {
+    synchronized (heldLocks) {
+      for (int i = 0 : i < heldLocks.size() : i++) {
+        if (heldLocks.get(i) == lock) {
+          heldLocks.remove(i)
+          return
+        }
+      }
+    }
   }
 
   private void ensureOpen() {
@@ -1172,6 +1305,22 @@ class FileChannel implements SeekableByteChannel {
   public void close() {
     if (fd < 0) {
       return
+    }
+    /* Closing the descriptor would drop its flock anyway; releasing first
+       also takes this channel's locks out of the registry, so a later
+       channel on the same file in this process is not told it overlaps a
+       lock nobody holds. The locks are collected first because release
+       edits the list being walked. */
+    ArrayList<FileLock> mine = new ArrayList<FileLock>()
+    synchronized (heldLocks) {
+      for (int i = 0 : i < heldLocks.size() : i++) {
+        if (heldLocks.get(i).channel() == this) {
+          mine.add(heldLocks.get(i))
+        }
+      }
+    }
+    for (int i = 0 : i < mine.size() : i++) {
+      mine.get(i).release()
     }
     int f = fd
     fd = -1
@@ -1394,25 +1543,76 @@ class FileChannel implements SeekableByteChannel {
     return done
   }
 
-  /* There are no advisory file locks behind this channel, so there is no
-     lock to hand out. null is Java's answer for "the lock could not be
-     taken now", and a caller that treats null as "proceed unlocked" gets
-     exactly the program it wrote; a caller that assumed exclusivity from a
-     non-null answer never gets one here. */
+  /* Advisory locking over flock, whole-file as the header lays out. The
+     checks are Java's and in Java's order of consequence: a negative
+     position or size is an IllegalArgumentException naming it, a closed
+     channel is a ClosedChannelException, an exclusive lock on a channel
+     not open for writing (or a shared one on a channel not open for
+     reading) is the NonWritable/NonReadable answer, and any lock this
+     process already holds on this file -- through this channel or another
+     one opened on the same path -- is OverlappingFileLockException. Only
+     then does flock arbitrate against other processes: tryLock answers
+     null when they hold it, lock() waits until they let go, and on
+     Windows both refuse with the IOException the header names. A size of
+     0 names the rest of the file and is recorded that way, Long.MAX_VALUE
+     minus the position, exactly as the JDK records it. */
   public FileLock tryLock() {
     return tryLock(0L, 0L, false)
   }
 
   public FileLock tryLock(long position, long size, boolean shared) {
-    ensureOpen()
-    return null
+    return acquireLock(position, size, shared, false)
   }
 
   public FileLock lock() {
-    throw new IOException("file locking is not implemented")
+    return lock(0L, 0L, false)
   }
 
   public FileLock lock(long position, long size, boolean shared) {
-    throw new IOException("file locking is not implemented")
+    return acquireLock(position, size, shared, true)
+  }
+
+  private FileLock acquireLock(long position, long size, boolean shared, boolean blocking) {
+    if (position < 0) {
+      throw new IllegalArgumentException("Negative position")
+    }
+    if (size < 0) {
+      throw new IllegalArgumentException("Negative size")
+    }
+    if (fd < 0) {
+      throw new ClosedChannelException()
+    }
+    if (shared &&!readable) {
+      throw new NonReadableChannelException()
+    }
+    if (!shared &&!writable) {
+      throw new NonWritableChannelException()
+    }
+    long recordedSize = size == 0 ? Long.MAX_VALUE - position : size
+    FileLock lock = new FileLock(this, position, recordedSize, shared, true)
+    synchronized (heldLocks) {
+      for (int i = 0 : i < heldLocks.size() : i++) {
+        FileChannel other = heldLocks.get(i).channel()
+        if (other != null && other.lockKey.equals(lockKey)) {
+          throw new OverlappingFileLockException()
+        }
+      }
+      heldLocks.add(lock)
+    }
+    /* Registered before flock is asked, so a blocking attempt already reads
+       as held to a racing second lock here; every failure below takes that
+       registration back before it answers. */
+    int r = Nio.fileLock0(fd, shared, blocking)
+    if (r == 0) {
+      return lock
+    }
+    forgetHeldLock(lock)
+    if (Nio.wouldBlock(r)) {
+      return null
+    }
+    if (Nio.unsupported(r)) {
+      throw new IOException("file locking is not supported on Windows")
+    }
+    throw new IOException("file lock: " + Nio.strerror0(r))
   }
 }

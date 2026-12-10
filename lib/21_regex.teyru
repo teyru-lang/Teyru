@@ -16,16 +16,27 @@ package teyru
 // lookbehind (both directions, each possibly negative), backreferences, the
 // inline flags (?i) (?s) (?m) (?x) (?u) (?d) and their scoped form (?i:...), and
 // the escapes \n \t \r \f \a \e \0 \xHH \x{...} \uHHHH \Q...\E.
+// \R, \X and \G are implemented too (see their nodes below), as are the POSIX
+// bracket classes [[:alpha:]] and friends inside a class, the \p{...} script
+// names for a named set of scripts, and octal escapes \0nnn.
 // tests/programs/t325_regex_advanced.teyru is the same program as its .java.ref
 // and its expectation is what OpenJDK 21 printed, so every answer here is
 // checked against the reference implementation rather than against itself.
 //
 // What is still refused, by name, because guessing would be worse:
 //
-//   - \G (the end of the previous match), \R, \X, \h, \v and the POSIX
-//     bracket classes [[:alpha:]]: each is a syntax with its own semantics.
-//   - The \p{...} classes beyond the Java subset listed in CharSet: script
-//     names, blocks and the binary properties this file does not implement.
+//   - \h, \H, \v and \V: Java 21 accepts them (\h is horizontal whitespace,
+//     \v vertical whitespace) and they are still refused by name.
+//   - The \p{...} classes beyond the Java subset listed in RegexSyntax:
+//     scripts outside the named set in RegexSyntax.scriptName, blocks
+//     (\p{InGreek}, \p{Block=Greek}) and the binary properties this file does
+//     not implement. The script tables are Unicode block ranges derived at
+//     authoring time, so a code point in a script but outside its usual blocks
+//     can be missed.
+//   - \X is one code point (or the pair \r\n) plus the combining marks that
+//     follow it, not the full UAX #29 extended grapheme cluster: a ZWJ emoji
+//     sequence or a pair of regional indicators is split where the JDK keeps
+//     it together.
 //   - Unicode case folding for anything above ASCII when (?i) is on and the
 //     pair is not a simple pair the Character methods answer for.
 //
@@ -59,6 +70,13 @@ class MatchState {
   public int[] starts
   public int[] ends
   public boolean[] set
+  /* The end of the previous match, which is what \G asserts: zero before any
+     match and after Matcher.reset(), and the end of the last successful
+     matches/lookingAt/find otherwise. It is fixed for the duration of one
+     attempt -- Matcher writes it only once an attempt has succeeded -- so a
+     \G in the middle of a pattern compares against the previous match, not
+     against the one being made. */
+  public int lastEnd = 0
   /* Flags are per node, captured where the node was parsed (see LitNode.ci and
      AnyNode.dotAll): that is what makes "(?i)" apply to the rest of the pattern
      and "(?i:...)" to one group, with no state threaded through the match. */
@@ -191,7 +209,7 @@ class CharSet {
   /* The \p{...} properties this file implements. Each is a name the JDK accepts
      and a predicate over a code point; anything not in this list is refused by
      the parser rather than matched as some other class. */
-  public String prop = ""
+  public List<String> props = new ArrayList<String>()
 
   public void addRange(int a, int z) {
     if (ranges == rangeFrom.length) {
@@ -242,8 +260,10 @@ class CharSet {
     if (space && RegexSyntax.isSpace(cp)) {
       return true
     }
-    if (prop.length() > 0 && RegexSyntax.property(prop, cp)) {
-      return true
+    for (int i = 0 : i < props.size() : i++) {
+      if (RegexSyntax.property(props.get(i), cp)) {
+        return true
+      }
     }
     return false
   }
@@ -682,6 +702,86 @@ class AnchorEnd extends Node {
   }
 }
 
+/* \G: the end of the previous match. MatchState.lastEnd is that position and
+   is written by Matcher only after a successful matches, lookingAt or find,
+   so this node is a plain assertion against it -- zero on a fresh matcher,
+   which is why "\Gabc" matches at the start of the input. */
+class AnchorG extends Node {
+  boolean run(MatchState st, int pos, Cont k) {
+    return pos == st.lastEnd ? k.at(pos) : false
+  }
+  void dump(StringBuilder b) {
+    b.append("\\G")
+  }
+}
+
+/* \R: any line break, which in Java is the pair \r\n or one of the single
+   terminators \n, \r, U+0085, U+2028 and U+2029. The pair is tried first and
+   the single character second, so "\R\n" on "\r\n" can still fall back to
+   \R taking the \r alone -- the backtracking the alternation form has. */
+class LineBreakNode extends Node {
+  boolean run(MatchState st, int pos, Cont k) {
+    if (pos >= st.text.length()) {
+      return false
+    }
+    char c = st.text.charAt(pos)
+    if (c == '\r' && pos + 1 < st.text.length() && st.text.charAt(pos + 1) == '\n') {
+      if (k.at(pos + 2)) {
+        return true
+      }
+      return k.at(pos + 1)
+    }
+    if (c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029) {
+      return k.at(pos + 1)
+    }
+    return false
+  }
+  void dump(StringBuilder b) {
+    b.append("\\R")
+  }
+}
+
+/* \X: one grapheme cluster, approximated as one code point (the pair \r\n
+   counts as one) plus the combining marks that follow it -- the three mark
+   categories Mn, Mc and Me, and the emoji modifiers, which grapheme rules
+   also treat as extending the cluster. The approximation is documented in
+   the file header: ZWJ sequences and regional-indicator pairs are not kept
+   together. The cluster is atomic, like Java's: the continuation is called
+   once, with the whole cluster consumed, and giving characters back inside
+   it is not offered. */
+class GraphemeNode extends Node {
+  boolean run(MatchState st, int pos, Cont k) {
+    if (pos >= st.text.length()) {
+      return false
+    }
+    int end
+    if (st.text.charAt(pos) == '\r' && pos + 1 < st.text.length() && st.text.charAt(pos + 1) == '\n') {
+      end = pos + 2
+    } else {
+      end = pos + Character.charCount(st.text.codePointAt(pos))
+    }
+    while (end < st.text.length()) {
+      int cp = st.text.codePointAt(end)
+      if (!isExtend(cp)) {
+        break
+      }
+      end += Character.charCount(cp)
+    }
+    return k.at(end)
+  }
+  private boolean isExtend(int cp) {
+    if (cp >= 0x1F3FB && cp <= 0x1F3FF) {
+      return true
+    }
+    int t = Character.getType(cp)
+    return t == Character.NON_SPACING_MARK || t == Character.COMBINING_SPACING_MARK ||
+      t == Character.ENCLOSING_MARK
+  }
+  void dump(StringBuilder b) {
+    b.append("\\X")
+  }
+}
+
 // ---------------------------------------------------------------- syntax
 final class RegexSyntax {
   /* The three classifiers take a code point, not a code unit: they are asked
@@ -716,6 +816,13 @@ final class RegexSyntax {
      the Unicode 15 table rather than an ASCII guess. Comparisons go through
      equals, not ==: these strings come from parsing and are not all interned. */
   public static boolean property(String raw, int cp) {
+    /* Script names first: \p{Script=Greek}, \p{sc=Greek} and \p{IsGreek}
+       reach the block tables in inScript, and a bare \p{Greek} does not --
+       the JDK rejects that spelling, so scriptName returns null for it. */
+    String script = scriptName(raw)
+    if (script != null) {
+      return inScript(script, cp)
+    }
     /* The same normalisation knownProperty() does, so a name that was accepted
        is a name the predicate can answer: "IsUpper"/"javaLowerCase" reach the
        predicate with their prefix still on. */
@@ -765,6 +872,18 @@ final class RegexSyntax {
     }
     if (eq(p, "IsDefined")) {
       return Character.isDefined(cp)
+    }
+    if (eq(p, "XDigit")) {
+      /* \p{XDigit} is the ASCII hex digits; \p{IsXDigit} is the Unicode
+         property, which also admits the fullwidth forms. */
+      if (startsWithIgnoreCase(raw, "Is")) {
+        return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'F') || (cp >= 'a' && cp <= 'f') ||
+          (cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF26) || (cp >= 0xFF41 && cp <= 0xFF46)
+      }
+      return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'F') || (cp >= 'a' && cp <= 'f')
+    }
+    if (eq(p, "Blank")) {
+      return cp == ' ' || cp == '\t'
     }
     return false
   }
@@ -823,6 +942,17 @@ final class RegexSyntax {
     }
     if (n instanceof BoundaryNode || n instanceof AnchorStart || n instanceof AnchorEnd || n instanceof AnchorAbs) {
       return 0
+    }
+    if (n instanceof AnchorG) {
+      return 0
+    }
+    if (n instanceof LineBreakNode) {
+      return 2
+    }
+    if (n instanceof GraphemeNode) {
+      /* A cluster is a code point plus marks, which is not bounded by any
+         fixed width, so a lookbehind over one gets the parser's window. */
+      return -1
     }
     if (n instanceof GroupNode) {
       return width(((GroupNode) n).inner)
@@ -903,6 +1033,9 @@ final class RegexSyntax {
   }
 
   public static boolean knownProperty(String p) {
+    if (scriptName(p) != null) {
+      return true
+    }
     String n = normalizeProperty(p)
     return eq(n, "L") || eq(n, "Letter") || eq(n, "Alphabetic") || eq(n, "Alpha") ||
       eq(n, "Lu") || eq(n, "Uppercase") || eq(n, "Upper") || eq(n, "UpperCase") ||
@@ -914,12 +1047,200 @@ final class RegexSyntax {
       eq(n, "Z") || eq(n, "Zs") || eq(n, "SpaceChar") ||
       eq(n, "Punct") || eq(n, "P") ||
       eq(n, "ASCII") || eq(n, "Graph") || eq(n, "Print") ||
+      eq(n, "XDigit") || eq(n, "Blank") ||
       eq(n, "C") || eq(n, "Cntrl") || eq(n, "Control") ||
       eq(n, "Defined")
   }
 
   static boolean startsWithIgnoreCase(String s, String prefix) {
     return s.length() >= prefix.length() && s.substring(0, prefix.length()).equalsIgnoreCase(prefix)
+  }
+
+  /* The canonical name of a script named by \p{...}, or null when the text
+     names no script this file implements. Three spellings reach a script, as
+     they do in the JDK: \p{IsLatin} (and the four-letter code \p{IsLatn}),
+     \p{Script=Latin} and \p{sc=Latin}. A bare \p{Latin} is none of them and
+     stays unknown, as the JDK leaves it. Separators are stripped from the
+     key and the value, as normalizeProperty strips them elsewhere. */
+  public static String scriptName(String raw) {
+    int eqAt = raw.indexOf('=')
+    if (eqAt >= 0) {
+      String key = stripSeparators(raw.substring(0, eqAt))
+      if (eq(key, "Script") || eq(key, "sc")) {
+        return canonicalScript(stripSeparators(raw.substring(eqAt + 1)))
+      }
+      return null
+    }
+    if (startsWithIgnoreCase(raw, "Is")) {
+      return canonicalScript(normalizeProperty(raw))
+    }
+    return null
+  }
+
+  private static String stripSeparators(String s) {
+    StringBuilder b = new StringBuilder()
+    for (int i = 0 : i < s.length() : i++) {
+      char c = s.charAt(i)
+      if (c != '_' && c != '-' && c != ' ') {
+        b.append(c)
+      }
+    }
+    return b.toString()
+  }
+
+  private static String canonicalScript(String n) {
+    if (eq(n, "Latin") || eq(n, "Latn")) {
+      return "Latin"
+    }
+    if (eq(n, "Greek") || eq(n, "Grek")) {
+      return "Greek"
+    }
+    if (eq(n, "Cyrillic") || eq(n, "Cyrl")) {
+      return "Cyrillic"
+    }
+    if (eq(n, "Hebrew") || eq(n, "Hebr")) {
+      return "Hebrew"
+    }
+    if (eq(n, "Arabic") || eq(n, "Arab")) {
+      return "Arabic"
+    }
+    if (eq(n, "Han") || eq(n, "Hani")) {
+      return "Han"
+    }
+    if (eq(n, "Hiragana") || eq(n, "Hira")) {
+      return "Hiragana"
+    }
+    if (eq(n, "Katakana") || eq(n, "Kana")) {
+      return "Katakana"
+    }
+    return null
+  }
+
+  private static boolean between(int cp, int a, int z) {
+    return cp >= a && cp <= z
+  }
+
+  /* Script membership by Unicode block ranges, the usual blocks of each
+     script and nothing finer: scripts share blocks (digits and marks are
+     Common, not Latin) and a letter can sit outside its script's main block,
+     so this is the documented approximation in the header rather than the
+     full Script property, which this file does not carry. The ranges are
+     the blocks as of Unicode 15, the JDK 21 table. */
+  public static boolean inScript(String script, int cp) {
+    if (eq(script, "Latin")) {
+      return between(cp, 0x41, 0x5A) || between(cp, 0x61, 0x7A) ||
+        cp == 0xAA || cp == 0xBA ||
+        between(cp, 0xC0, 0xD6) || between(cp, 0xD8, 0xF6) || between(cp, 0xF8, 0xFF) ||
+        between(cp, 0x100, 0x24F) || between(cp, 0x1E00, 0x1EFF) ||
+        between(cp, 0x2C60, 0x2C7F) || between(cp, 0xA720, 0xA7FF) ||
+        between(cp, 0xAB30, 0xAB6F) ||
+        between(cp, 0xFF21, 0xFF3A) || between(cp, 0xFF41, 0xFF5A)
+    }
+    if (eq(script, "Greek")) {
+      return between(cp, 0x370, 0x3FF) || between(cp, 0x1F00, 0x1FFF)
+    }
+    if (eq(script, "Cyrillic")) {
+      return between(cp, 0x400, 0x4FF) || between(cp, 0x500, 0x52F) ||
+        between(cp, 0x1C80, 0x1C8F) || between(cp, 0x2DE0, 0x2DFF) ||
+        between(cp, 0xA640, 0xA69F)
+    }
+    if (eq(script, "Hebrew")) {
+      return between(cp, 0x590, 0x5FF) || between(cp, 0xFB1D, 0xFB4F)
+    }
+    if (eq(script, "Arabic")) {
+      return between(cp, 0x600, 0x6FF) || between(cp, 0x750, 0x77F) ||
+        between(cp, 0x8A0, 0x8FF) || between(cp, 0xFB50, 0xFDFF) ||
+        between(cp, 0xFE70, 0xFEFC)
+    }
+    if (eq(script, "Han")) {
+      return between(cp, 0x3400, 0x4DBF) || between(cp, 0x4E00, 0x9FFF) ||
+        between(cp, 0xF900, 0xFAFF) || between(cp, 0x20000, 0x2A6DF) ||
+        between(cp, 0x2A700, 0x2B73F) || between(cp, 0x2B740, 0x2B81F) ||
+        between(cp, 0x2B820, 0x2CEAF) || between(cp, 0x2CEB0, 0x2EBEF) ||
+        between(cp, 0x2F800, 0x2FA1F) || between(cp, 0x30000, 0x3134F)
+    }
+    if (eq(script, "Hiragana")) {
+      return between(cp, 0x3040, 0x309F) || between(cp, 0x1B001, 0x1B11F)
+    }
+    if (eq(script, "Katakana")) {
+      return between(cp, 0x30A0, 0x30FF) || between(cp, 0x31F0, 0x31FF) ||
+        between(cp, 0xFF66, 0xFF9D)
+    }
+    return false
+  }
+
+  /* The POSIX bracket class names. Java reaches these through \p{...}; the
+     bracket spelling [[:alpha:]] is read as POSIX by the parser in
+     classUnion, so unknown names there are refused by name. */
+  public static boolean posixName(String n) {
+    return eq(n, "alpha") || eq(n, "alnum") || eq(n, "digit") || eq(n, "space") ||
+      eq(n, "upper") || eq(n, "lower") || eq(n, "punct") || eq(n, "cntrl") ||
+      eq(n, "xdigit") || eq(n, "graph") || eq(n, "print") || eq(n, "blank")
+  }
+
+  /* The ASCII (C locale) membership of a POSIX class, as ranges on the set:
+     graph is the visible characters, print adds the space, and punct is the
+     ASCII punctuation runs. Because they are ranges, (?i) and an outer
+     negation in the enclosing class apply to them as they do to [a-z]. */
+  public static void addPosix(CharSet set, String name) {
+    if (eq(name, "upper")) {
+      set.addRange('A', 'Z')
+      return
+    }
+    if (eq(name, "lower")) {
+      set.addRange('a', 'z')
+      return
+    }
+    if (eq(name, "alpha")) {
+      set.addRange('A', 'Z')
+      set.addRange('a', 'z')
+      return
+    }
+    if (eq(name, "digit")) {
+      set.addRange('0', '9')
+      return
+    }
+    if (eq(name, "alnum")) {
+      set.addRange('0', '9')
+      set.addRange('A', 'Z')
+      set.addRange('a', 'z')
+      return
+    }
+    if (eq(name, "space")) {
+      set.addRange(0x09, 0x0D)
+      set.addRange(0x20, 0x20)
+      return
+    }
+    if (eq(name, "xdigit")) {
+      set.addRange('0', '9')
+      set.addRange('A', 'F')
+      set.addRange('a', 'f')
+      return
+    }
+    if (eq(name, "punct")) {
+      set.addRange(0x21, 0x2F)
+      set.addRange(0x3A, 0x40)
+      set.addRange(0x5B, 0x60)
+      set.addRange(0x7B, 0x7E)
+      return
+    }
+    if (eq(name, "cntrl")) {
+      set.addRange(0x00, 0x1F)
+      set.addRange(0x7F, 0x7F)
+      return
+    }
+    if (eq(name, "graph")) {
+      set.addRange(0x21, 0x7E)
+      return
+    }
+    if (eq(name, "print")) {
+      set.addRange(0x20, 0x7E)
+      return
+    }
+    if (eq(name, "blank")) {
+      set.addRange(0x09, 0x09)
+      set.addRange(0x20, 0x20)
+    }
   }
 }
 
@@ -1386,10 +1707,21 @@ class PatternParser {
     String name = src.substring(start, pos)
     pos++
     if (!RegexSyntax.knownProperty(name)) {
-      throw new PatternSyntaxException("Unknown character property name {" + name + "}", src, start)
+      /* The JDK points at the closing brace, and a script named with an
+         unknown value gets its own message shape; both are matched here so a
+         refused pattern reports where javac's regex reports it. */
+      int close = pos - 1
+      int eqAt = name.indexOf('=')
+      if (eqAt >= 0) {
+        String key = name.substring(0, eqAt)
+        if (key.equalsIgnoreCase("Script") || key.equalsIgnoreCase("sc")) {
+          throw new PatternSyntaxException("Unknown Unicode property {name=<script>, value=<" + name.substring(eqAt + 1) + ">}", src, close)
+        }
+      }
+      throw new PatternSyntaxException("Unknown character property name {" + name + "}", src, close)
     }
     CharSet set = new CharSet()
-    set.prop = name
+    set.props.add(name)
     set.negated = negated
     return new ClassNode(set)
   }
@@ -1434,23 +1766,23 @@ class PatternParser {
 
   private Node escapeNode(int e) {
     /* The constructs this engine does not implement are refused here rather
-       than falling through to "a literal letter": a pattern that spelled \R
-       and was answered with the letter R would be the silent wrong answer the
+       than falling through to "a literal letter": a pattern that spelled \h
+       and was answered with the letter h would be the silent wrong answer the
        file's header promises never happens. */
     if (e == 'G') {
-      throw new PatternSyntaxException("\\G is not supported", src, pos - 2)
+      return new AnchorG()
     }
     if (e == 'R') {
-      throw new PatternSyntaxException("\\R is not supported", src, pos - 2)
+      return new LineBreakNode()
     }
     if (e == 'X') {
-      throw new PatternSyntaxException("\\X is not supported", src, pos - 2)
+      return new GraphemeNode()
     }
     if (e == 'h' || e == 'H' || e == 'v' || e == 'V') {
       throw new PatternSyntaxException("\\" + (char) e + " is not supported", src, pos - 2)
     }
     if (e == '0') {
-      throw new PatternSyntaxException("octal escapes are not supported", src, pos - 2)
+      return octalEscape()
     }
     if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
       CharSet set = new CharSet()
@@ -1494,9 +1826,6 @@ class PatternParser {
     }
     if (e == 'e') {
       return literal(27)
-    }
-    if (e == '0') {
-      return literal(0)
     }
     if (e == 'A') {
       return new AnchorAbs(0)
@@ -1561,6 +1890,26 @@ class PatternParser {
     return literal(e)
   }
 
+  /* An octal escape: \0 must be followed by an octal digit, and how many
+     more digits belong to it depends on that first one -- three in all
+     (after the 0) when it is 0-3, two when it is 4-7, which keeps the value
+     inside a byte the way the JDK's reading does. The error index is the
+     character after the 0, which may be the end of the pattern. */
+  private Node octalEscape() {
+    if (pos >= src.length() || src.charAt(pos) < '0' || src.charAt(pos) > '7') {
+      throw new PatternSyntaxException("Illegal octal escape sequence", src, pos)
+    }
+    int maxDigits = src.charAt(pos) <= '3' ? 3 : 2
+    int v = 0
+    int n = 0
+    while (n < maxDigits && pos < src.length() && src.charAt(pos) >= '0' && src.charAt(pos) <= '7') {
+      v = v * 8 + (src.charAt(pos) - '0')
+      pos++
+      n++
+    }
+    return literal(v)
+  }
+
   private Node charClass() {
     pos++
     CharSet set = classUnion()
@@ -1589,11 +1938,40 @@ class PatternParser {
         break
       }
       if (c == '[') {
-        /* [[:alpha:]] is a POSIX bracket class, not a nested class. Java accepts
-           it; this engine does not implement the POSIX set, so it is refused by
-           name instead of being read as a class of ':' and the letters. */
+        /* [[:alpha:]] is a POSIX bracket class, read here as the POSIX set
+           rather than as a nested class of ':' and the letters in the name.
+           A leading ^ negates just this member, as a nested negated class
+           would; an unknown name is refused by name. */
         if (pos + 1 < src.length() && src.charAt(pos + 1) == ':') {
-          throw new PatternSyntaxException("POSIX bracket classes are not supported", src, pos)
+          int open = pos
+          pos += 2
+          boolean posixNegated = false
+          if (pos < src.length() && src.charAt(pos) == '^') {
+            posixNegated = true
+            pos++
+          }
+          int nameStart = pos
+          while (pos < src.length() && src.charAt(pos) != ':') {
+            pos++
+          }
+          if (pos + 1 >= src.length() || src.charAt(pos + 1) != ']') {
+            throw new PatternSyntaxException("Unclosed POSIX bracket class", src, open)
+          }
+          String posixName = src.substring(nameStart, pos)
+          pos += 2
+          if (!RegexSyntax.posixName(posixName)) {
+            throw new PatternSyntaxException("Unknown POSIX bracket class [[" + ":" + posixName + ":]]", src, open)
+          }
+          if (posixNegated) {
+            CharSet sub = new CharSet()
+            sub.ci = caseInsensitive
+            sub.negated = true
+            RegexSyntax.addPosix(sub, posixName)
+            set.ors.add(sub)
+          } else {
+            RegexSyntax.addPosix(set, posixName)
+          }
+          continue
         }
         pos++
         /* The nested parse moves pendingClass onto its own set; a \d written
@@ -1702,7 +2080,9 @@ class PatternParser {
     Node n = escapeNode(e)
     if (n instanceof ClassNode) {
       /* \p{...} inside a class: the property is folded into the set. */
-      pendingClass.prop = ((ClassNode) n).set.prop
+      for (int i = 0 : i < ((ClassNode) n).set.props.size() : i++) {
+        pendingClass.props.add(((ClassNode) n).set.props.get(i))
+      }
       if (((ClassNode) n).set.negated) {
         throw new PatternSyntaxException("\\P{...} inside a class is not supported", src, pos - 2)
       }
@@ -1895,6 +2275,12 @@ class Pattern {
     }
     return false
   }
+
+  /* A match anchored at the start but not required to reach the end, which
+     is Matcher.lookingAt's attempt. */
+  private boolean matchPrefix(MatchState st, int from) {
+    return root.run(st, from, (p) -> true)
+  }
 }
 
 class Matcher {
@@ -1911,15 +2297,42 @@ class Matcher {
     this.st = new MatchState(input, pat.groupCount() + 1)
   }
 
+  /* Clearing the captured groups without touching searchFrom or lastEnd:
+     matches() and lookingAt() start from clean groups, but a failed attempt
+     leaves the search position and \G exactly as they were -- the JDK does
+     the same, which is why a find() after a failed matches() continues from
+     where the previous match ended rather than from the start. Only a
+     successful attempt moves either. */
+  private void clearGroups() {
+    matched = false
+    for (int i = 0 : i < st.set.length : i++) {
+      st.set[i] = false
+      st.starts[i] = -1
+      st.ends[i] = -1
+    }
+  }
+
+  private void afterSuccess() {
+    st.lastEnd = st.ends[0]
+    searchFrom = st.ends[0]
+    exhausted = false
+  }
+
   public boolean matches() {
-    reset()
+    clearGroups()
     matched = pat.matchAt(st, 0, true)
+    if (matched) {
+      afterSuccess()
+    }
     return matched
   }
 
   public boolean lookingAt() {
-    reset()
-    matched = pat.matchAt(st, 0, false)
+    clearGroups()
+    matched = pat.matchPrefix(st, 0)
+    if (matched) {
+      afterSuccess()
+    }
     return matched
   }
 
@@ -1934,6 +2347,7 @@ class Matcher {
       exhausted = true
       return false
     }
+    st.lastEnd = st.ends[0]
     searchFrom = st.ends[0] == st.starts[0] ? st.ends[0] + 1 : st.ends[0]
     if (st.ends[0] == input.length() && st.starts[0] == input.length()) {
       exhausted = true
@@ -1942,14 +2356,10 @@ class Matcher {
   }
 
   public void reset() {
-    matched = false
+    clearGroups()
     exhausted = false
     searchFrom = 0
-    for (int i = 0 : i < st.set.length : i++) {
-      st.set[i] = false
-      st.starts[i] = -1
-      st.ends[i] = -1
-    }
+    st.lastEnd = 0
   }
 
   public int start() {

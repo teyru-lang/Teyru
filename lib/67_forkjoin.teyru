@@ -333,23 +333,31 @@ abstract class ForkJoinTask<V> implements Future<V>, Runnable {
      in Java, this overwrites an earlier answer or failure: a second
      complete() replaces the first. (A run still in flight when complete()
      is called does not overwrite it back: execTask() leaves a done task
-     alone.) */
+     alone.) A cancelled task stays cancelled, though: complete() stores
+     the value but does not clear the cancelled flag, so join()/get()
+     still answer CancellationException -- a cancelled task cannot be
+     resurrected by completing it. */
   public void complete(V value) {
     synchronized (this) {
       this.fjResult = value
       this.failure = null
-      this.cancelled = false
       this.done = true
       this.notifyAll()
     }
   }
 
-  /* Finish this task with a failure, as if it had thrown it. */
+  /* Finish this task with a failure, as if it had thrown it. A null
+     failure is refused with NullPointerException, as in Java: storing it
+     would leave failure null, which join()/get() read as a successful
+     null result -- the opposite of what the caller said. Like complete(),
+     this does not clear a cancelled task's cancelled flag. */
   public void completeExceptionally(Throwable ex) {
+    if (ex == null) {
+      throw new NullPointerException("ex")
+    }
     synchronized (this) {
       this.fjResult = null
       this.failure = ex
-      this.cancelled = false
       this.done = true
       this.notifyAll()
     }

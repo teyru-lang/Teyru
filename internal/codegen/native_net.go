@@ -391,6 +391,18 @@ var nativeNioTable = registerNativeNet(map[string]nativeFn{
 		proto: "int32_t ty_nio_file_force(int32_t, int32_t)",
 	},
 	"Nio.fileClose0(I)": {fn: "ty_nio_file_close", proto: "int32_t ty_nio_file_close(int32_t)"},
+	// The flock pair behind FileChannel.lock/tryLock and FileLock.release:
+	// (shared, blocking) is LOCK_SH|LOCK_EX with LOCK_NB added for a
+	// non-blocking attempt, so -EWOULDBLOCK is tryLock's "someone else holds
+	// it" answer, and -ENOSYS is the Windows refusal the Teyru half names.
+	"Nio.fileLock0(I,Z,Z)": {
+		fn:    "ty_nio_file_lock",
+		proto: "int32_t ty_nio_file_lock(int32_t, int32_t, int32_t)",
+	},
+	"Nio.fileUnlock0(I)": {
+		fn:    "ty_nio_file_unlock",
+		proto: "int32_t ty_nio_file_unlock(int32_t)",
+	},
 	"Nio.strerror0(I)": {
 		fn:    "ty_nio_strerror",
 		proto: "tystr *ty_nio_strerror(int32_t)",

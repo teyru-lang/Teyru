@@ -152,7 +152,10 @@ class StandardCharsets {
     if (cs == UTF_16LE || cs.name().equals("UTF-16LE")) {
       return K_UTF16LE
     }
-    return K_UTF16
+    if (cs == UTF_16 || cs.name().equals("UTF-16")) {
+      return K_UTF16
+    }
+    throw new UnsupportedCharsetException(cs.name())
   }
 
   public static byte[] encode(String s, Charset cs) {

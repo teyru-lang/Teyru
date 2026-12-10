@@ -39,6 +39,13 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <string.h>
+#if !defined(_WIN32)
+/* flock(2): the whole-file advisory lock FileChannel.lock is written on.
+   <sys/file.h> is where POSIX and BSD systems declare it; the Windows CRT
+   has no flock at all, which is why the lock entry below answers -ENOSYS
+   there instead of pretending. */
+#include <sys/file.h>
+#endif
 
 /* The socket declarations, from the one header that names an operating system:
    tyrt_plat.h includes Winsock on Windows and the BSD headers on POSIX behind
@@ -531,5 +538,68 @@ int32_t ty_nio_file_close(int32_t fd) {
   return _close(fd) < 0 ? -errno : 0;
 #else
   return close(fd) < 0 ? -errno : 0;
+#endif
+}
+
+/* An advisory lock on the whole file behind fd, flock-style: LOCK_EX for an
+   exclusive lock, LOCK_SH for a shared one, and LOCK_NB added when the
+   caller asked not to wait (tryLock), so a lock held through another open
+   description -- another process, or this process's second channel --
+   answers -EWOULDBLOCK there rather than waiting. A blocking flock is a
+   wait like the transfers above, behind the same stopped brackets, and an
+   EINTR is retried inside them rather than handed up as a failure the
+   caller did not ask for.
+
+   The lock is whole-file because flock has no ranges: the position and
+   size a FileChannel.lock call names are recorded on the FileLock object
+   the Teyru layer builds, and two disjoint ranges of one file conflict
+   here exactly as two overlapping ones do. The reply is 0 when the lock
+   is taken, -EWOULDBLOCK when a non-blocking attempt found it taken, and
+   -errno otherwise. On Windows there is no flock to take, so the answer
+   is -ENOSYS and the Teyru layer refuses by name (an IOException saying
+   file locking is not supported there) rather than handing out a lock
+   object over nothing. */
+int32_t ty_nio_file_lock(int32_t fd, int32_t shared, int32_t blocking) {
+#if defined(_WIN32)
+  (void)fd;
+  (void)shared;
+  (void)blocking;
+  return -ENOSYS;
+#else
+  int op = shared ? LOCK_SH : LOCK_EX;
+  if (fd < 0) return -EINVAL;
+  if (!blocking) op |= LOCK_NB;
+  for (;;) {
+    int r;
+    int e;
+    ty_thread_stopped_begin();
+    r = flock(fd, op);
+    e = errno;
+    ty_thread_stopped_end();
+    if (r == 0) return 0;
+    if (e == EINTR) continue;
+    return -e;
+  }
+#endif
+}
+
+/* Drop whatever flock this descriptor holds: LOCK_UN releases the lock of
+   the open file description, whole-file and all, which is also what
+   closing the descriptor does. The same -ENOSYS answer on Windows, for
+   the reason the lock entry above gives. */
+int32_t ty_nio_file_unlock(int32_t fd) {
+#if defined(_WIN32)
+  (void)fd;
+  return -ENOSYS;
+#else
+  int r;
+  int e;
+  if (fd < 0) return -EINVAL;
+  ty_thread_stopped_begin();
+  r = flock(fd, LOCK_UN);
+  e = errno;
+  ty_thread_stopped_end();
+  if (r == 0) return 0;
+  return -e;
 #endif
 }

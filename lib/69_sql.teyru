@@ -181,6 +181,17 @@ class Connection {
     }
   }
 
+  /* The lock a statement holds across one native call, so that a pooled
+     connection's return (lib/72, which holds its pool's monitor while it
+     marks the wrapper returned and resets the physical connection) cannot
+     land between the open check and the native call and leave a stale
+     statement running on the next borrower's connection. A plain
+     connection gates on itself; PooledConnection overrides this to its
+     pool, whose monitor close() already holds. */
+  Object executionGate() {
+    return this
+  }
+
   public Statement createStatement() {
     ensureOpen()
     return new Statement(this)
@@ -214,7 +225,10 @@ class Connection {
     return closedFlag
   }
 
+  /* A closed connection has no auto-commit state to report: as in JDBC,
+     getAutoCommit after close is a SQLException, not the last value. */
   public boolean getAutoCommit() {
+    ensureOpen()
     return autoCommit
   }
 
@@ -336,27 +350,37 @@ class Statement {
   }
 
   public ResultSet executeQuery(String sql) {
-    ensureStmtOpen()
-    prepareFresh(sql)
-    return runQuery()
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      prepareFresh(sql)
+      return runQuery()
+    }
   }
 
   public int executeUpdate(String sql) {
-    ensureStmtOpen()
-    prepareFresh(sql)
-    return runUpdate()
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      prepareFresh(sql)
+      return runUpdate()
+    }
   }
 
   public boolean execute(String sql) {
-    ensureStmtOpen()
-    prepareFresh(sql)
-    return runExecute()
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      prepareFresh(sql)
+      return runExecute()
+    }
   }
 
+  /* The last result set, or null when the last execution produced none.
+     A statement whose connection has closed hands back nothing: as in
+     JDBC, that is a SQLException, not the stale result set. */
   public ResultSet getResultSet() {
     if (closedFlag) {
       throw new SQLException("statement is closed")
     }
+    conn.ensureOpen()
     return lastRs
   }
 
@@ -396,28 +420,38 @@ class PreparedStatement extends Statement {
   }
 
   public void setString(int index, String v) {
-    ensureStmtOpen()
-    bindOrThrow(Sql.bindText0(stmtId, index, v))
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      bindOrThrow(Sql.bindText0(stmtId, index, v))
+    }
   }
 
   public void setInt(int index, int v) {
-    ensureStmtOpen()
-    bindOrThrow(Sql.bindLong0(stmtId, index, v))
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      bindOrThrow(Sql.bindLong0(stmtId, index, v))
+    }
   }
 
   public void setLong(int index, long v) {
-    ensureStmtOpen()
-    bindOrThrow(Sql.bindLong0(stmtId, index, v))
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      bindOrThrow(Sql.bindLong0(stmtId, index, v))
+    }
   }
 
   public void setDouble(int index, double v) {
-    ensureStmtOpen()
-    bindOrThrow(Sql.bindDouble0(stmtId, index, v))
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      bindOrThrow(Sql.bindDouble0(stmtId, index, v))
+    }
   }
 
   public void setNull(int index) {
-    ensureStmtOpen()
-    bindOrThrow(Sql.bindNull0(stmtId, index))
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      bindOrThrow(Sql.bindNull0(stmtId, index))
+    }
   }
 
   /* Binds by the boxed type -- String, Integer, Long, Double, Float,
@@ -425,23 +459,31 @@ class PreparedStatement extends Statement {
      Anything else is refused in C by name; stringifying an arbitrary object
      into the database would be a silent type change. */
   public void setObject(int index, Object v) {
-    ensureStmtOpen()
-    bindOrThrow(Sql.bindObject0(stmtId, index, v))
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      bindOrThrow(Sql.bindObject0(stmtId, index, v))
+    }
   }
 
   public ResultSet executeQuery() {
-    ensureStmtOpen()
-    return runQuery()
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      return runQuery()
+    }
   }
 
   public int executeUpdate() {
-    ensureStmtOpen()
-    return runUpdate()
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      return runUpdate()
+    }
   }
 
   public boolean execute() {
-    ensureStmtOpen()
-    return runExecute()
+    synchronized (conn.executionGate()) {
+      ensureStmtOpen()
+      return runExecute()
+    }
   }
 
   /* The String forms this class inherits would re-prepare SQL the caller
@@ -553,8 +595,13 @@ class ResultSet {
   }
 
   /* True when the value the last getter read was SQL NULL. The C side sets
-     it inside every getter, so a getter here never has to reason about it. */
+     it inside every getter, so a getter here never has to reason about it.
+     A closed result set has no last getter: as in JDBC, wasNull after
+     close is a SQLException, not a stale false. */
   public boolean wasNull() {
+    if (closedFlag) {
+      throw new SQLException("result set is closed")
+    }
     return Sql.rsWasNull0(id)
   }
 
