@@ -579,7 +579,7 @@ func (e *Emitter) stackNew(vd *ast.VarDeclarator, nw *ast.New, ct, name string) 
 	e.line("memset(&%s, 0, sizeof(%s));\n", slot, slot)
 	e.line("%s.obj.cls = &cls_%s;\n", slot, mangle(cl.Full))
 	if cl.Inner && cl.OuterField != nil {
-		e.line("%s.f_%s = (%s*)%s;\n", slot, mangle(cl.OuterField.Name), cname(cl.Outer), e.outerArg(nw, cl.Outer))
+		e.line("%s.%s = (%s*)%s;\n", slot, fieldMember(cl.OuterField), cname(cl.Outer), e.outerArg(nw, cl.Outer))
 	}
 	e.line("%s", e.clinitStmt(cl))
 	e.line("%s;\n", e.callTo(e.argsWithCaptures("&"+slot, nw, cl), e.cfunc(nw.Ctor)+"(", ")"))
@@ -599,7 +599,7 @@ func (e *Emitter) stackFieldWords(slot string, cl *ast.Class) string {
 	var fields []string
 	for _, f := range cl.InstFields {
 		if ast.IsRef(f.Type) {
-			fields = append(fields, slot+".f_"+mangle(f.Name))
+			fields = append(fields, slot+"."+fieldMember(f))
 		}
 	}
 	return frameFieldsMarkFor(fields)
@@ -1207,7 +1207,7 @@ func (e *Emitter) planComponents(p *ast.Param, recv string) []compBind {
 				break
 			}
 			comp := p.Comps[i]
-			accessor := fmt.Sprintf("(%s)->f_%s", recv, mangle(comp.Name))
+			accessor := fmt.Sprintf("(%s)->%s", recv, fieldMember(comp))
 			if len(sub.Decomp) > 0 {
 				inner := fmt.Sprintf("%s_n%d", recv, i)
 				out = append(out, compBind{

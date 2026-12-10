@@ -295,6 +295,14 @@ void ty_uncaught(void *e) __attribute__((noreturn));
 int64_t ty_trace_count(void *e);
 tystr *ty_trace_class(void *e, int64_t i);
 tystr *ty_trace_method(void *e, int64_t i);
+/* The source line and file name of one filtered frame, from the executable's
+   DWARF line program (tyrt.c's ty_line_lookup): a -g build's #line regions
+   name the .teyru file a statement was written in, so both answer for real
+   there. Without DWARF -- no -g, a stripped binary, another platform -- the
+   line is -2 and the file NULL, the JDK's answers for a frame it cannot
+   name, which is what getLineNumber and getFileName then report. */
+int64_t ty_trace_line(void *e, int64_t i);
+tystr *ty_trace_file(void *e, int64_t i);
 
 /* Preallocated exception classes (filled by generated code at startup). */
 extern tyclass *TY_NPE, *TY_AIOOBE, *TY_SIOOBE, *TY_ARITH, *TY_CCE, *TY_NEGARR, *TY_ASSERT,

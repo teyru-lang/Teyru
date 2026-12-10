@@ -31,7 +31,7 @@ class String extends Object implements Comparable<String>, CharSequence {
   /* The charset constructors delegate to the native char[] constructor with
      the decoded units: a delegating constructor whose whole body is that one
      call to a native constructor returns the native result (see
-     nativeDelegatingCtor in the C back end), which is what makes this shape
+     nativeDelegatingCtor), which is what makes this shape
      work without a second native entry point per charset. The named forms
      look the charset up first, so an unknown name is the
      UnsupportedEncodingException Java's String constructors throw. */

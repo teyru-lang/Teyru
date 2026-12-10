@@ -874,7 +874,12 @@ func (e *llvmEmitter) classStruct(cl *ast.Class) (string, map[*ast.Field]int) {
 	e.structText[cl] = decl
 	byName := map[string]int{}
 	for i, f := range cl.InstFields {
-		byName[f.Name] = byKey[fmt.Sprint(i)]
+		// Only a field declared by cl itself may be found by name here: a
+		// subclass layout carries an ancestor field and the hiding field
+		// under one name, in two slots, and a name alone cannot say which.
+		if f.Owner == cl {
+			byName[f.Name] = byKey[fmt.Sprint(i)]
+		}
 	}
 	for i := range caps {
 		fd := cl.CapFields[caps[i]]
@@ -911,10 +916,13 @@ func (e *llvmEmitter) fieldStructIndex(cl *ast.Class, fd *ast.Field) (int, bool)
 	// A field reached by name may arrive as a field object the checker built for
 	// that reference rather than the one the class holds -- a capture, or a
 	// field of a generic class the checker substituted -- so the name is the
-	// fallback: a name is what the body wrote, and one class cannot have two
-	// fields of one name.
-	if i, ok := e.capIdx[cl][fd.Name]; ok {
-		return i, true
+	// fallback, but only for a field cl itself declares: an ancestor field a
+	// subclass hides shares its name with the hiding field, and one class
+	// cannot have two fields of one name only within its own declarations.
+	if fd.Owner == cl {
+		if i, ok := e.capIdx[cl][fd.Name]; ok {
+			return i, true
+		}
 	}
 	return 0, false
 }
@@ -1070,6 +1078,9 @@ func (e *llvmEmitter) fnSig(m *ast.Method) (string, []string) {
 	ret := e.llvmType(m.Result)
 	if m.IsCtor {
 		ret = "void"
+		if _, _, ok := e.cEmitter().nativeDelegatingCtor(m); ok {
+			ret = "ptr"
+		}
 	}
 	var params []string
 	if !m.IsStatic() {

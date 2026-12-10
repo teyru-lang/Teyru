@@ -895,6 +895,21 @@ func (e *llvmEmitter) catchCond(f *fb, cat *ast.Catch, ex string) string {
 // ctorBody writes a constructor: the statements before an explicit this() or
 // super() call, the chained call, the instance field initializers, and the body.
 func (e *llvmEmitter) ctorBody(f *fb, cl *ast.Class, m *ast.Method, body *ast.Block) {
+	if call, nf, ok := e.cEmitter().nativeDelegatingCtor(m); ok {
+		args := make([]lval, 0, len(call.Args))
+		for i, a := range call.Args {
+			var want ast.Type
+			if i < len(call.Method.Params) {
+				want = call.Method.Params[i]
+			}
+			args = append(args, e.coerce(f, e.expr(f, a), want))
+		}
+		if nf.recv != "" && len(args) > 0 {
+			args[0] = e.coerce(f, args[0], e.refType())
+		}
+		f.retVal(e.rtNamed(f, nf.fn, call.Method, args).v)
+		return
+	}
 	idx := -1
 	if body != nil {
 		idx = ctorCallIndex(body)

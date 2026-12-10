@@ -1,6 +1,10 @@
 package util
 
-import "github.com/teyru-lang/Teyru/internal/ast"
+import (
+	"strconv"
+
+	"github.com/teyru-lang/Teyru/internal/ast"
+)
 
 // Primitive and reference sizes in the generated C, in bytes.
 const (
@@ -112,3 +116,39 @@ func IsRef(t ast.Type) bool { return ast.IsRef(t) }
 
 // IsPrim reports whether a value of this type is a primitive at run time.
 func IsPrim(t ast.Type) bool { return ast.IsPrimType(t) }
+
+// FieldMember is the C struct member name holding f in every struct layout
+// that contains it. A field's identity is its declaring class plus its name,
+// not its name alone: Java lets a subclass hide a superclass field, and the
+// subclass layout then carries both slots, so the hiding field cannot share
+// the hidden field's member name -- C rejects a duplicate member, and had it
+// accepted one, this-access and super-typed access would land in one slot.
+// Only a hiding field is distinguished, so every other field keeps the plain
+// f_<name> spelling native code and the box views are written against. The
+// distinguishing form length-prefixes the declaring class because that is
+// the only spelling no plain field name can produce: a plain member begins
+// f_ followed by a letter or underscore, this one by f_ followed by a digit,
+// and the length fixes where the class name ends and the field name begins.
+func FieldMember(f *ast.Field) string {
+	if f == nil {
+		return "f_"
+	}
+	if f.Owner == nil || !hidesAncestorField(f) {
+		return "f_" + Mangle(f.Name)
+	}
+	owner := Mangle(f.Owner.Full)
+	return "f_" + strconv.Itoa(len(owner)) + "_" + owner + "_" + Mangle(f.Name)
+}
+
+// hidesAncestorField reports whether an ancestor of f's declaring class
+// holds a storage instance field of the same name. A static or storage-less
+// ancestor field occupies no member of the struct, so it cannot collide and
+// does not force the longer spelling.
+func hidesAncestorField(f *ast.Field) bool {
+	for sup := f.Owner.Super; sup != nil && sup.Class != nil; sup = sup.Class.Super {
+		if af := sup.Class.FieldMap[f.Name]; af != nil && af.Storage && !af.Mods.Has(ast.ModStatic) {
+			return true
+		}
+	}
+	return false
+}

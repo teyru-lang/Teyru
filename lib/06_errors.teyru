@@ -26,11 +26,13 @@ class Throwable extends Object {
   private native int traceCount0()
   private native String traceClass0(int i)
   private native String traceMethod0(int i)
+  private native int traceLine0(int i)
+  private native String traceFile0(int i)
   public StackTraceElement[] getStackTrace() {
     int n = traceCount0()
     StackTraceElement[] out = new StackTraceElement[n]
     for (int i = 0 : i < n : i++) {
-      out[i] = new StackTraceElement(traceClass0(i), traceMethod0(i))
+      out[i] = new StackTraceElement(traceClass0(i), traceMethod0(i), traceFile0(i), traceLine0(i))
     }
     return out
   }

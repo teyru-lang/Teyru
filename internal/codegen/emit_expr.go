@@ -928,7 +928,7 @@ func (e *Emitter) storageOf(f *ast.Field) string {
 	if f.Mods.Has(ast.ModStatic) {
 		return staticName(f.Owner, f)
 	}
-	return "this->f_" + mangle(f.Name)
+	return "this->" + fieldMember(f)
 }
 
 // thisExpr is the C expression for the instance the code being emitted runs
@@ -981,14 +981,14 @@ func (e *Emitter) outerAccess(target *ast.Class) string {
 		if cl.OuterField == nil || cl.Outer == nil {
 			return "((void*)" + e.thisExpr() + ")"
 		}
-		recv = "((" + cname(cl.Outer) + "*)" + recv + "->f_" + mangle(cl.OuterField.Name) + ")"
+		recv = "((" + cname(cl.Outer) + "*)" + recv + "->" + fieldMember(cl.OuterField) + ")"
 	}
 	return recv
 }
 
 // outerFieldAccess reads a field that belongs to an enclosing class.
 func (e *Emitter) outerFieldAccess(f *ast.Field) string {
-	return "((" + cname(f.Owner) + "*)" + e.outerAccess(f.Owner) + ")->f_" + mangle(f.Name)
+	return "((" + cname(f.Owner) + "*)" + e.outerAccess(f.Owner) + ")->" + fieldMember(f)
 }
 
 // nativeIsFinal reports whether the runtime helper a native method maps to is
@@ -1076,7 +1076,7 @@ func (e *Emitter) fieldRead(f *ast.Field, recv ast.Expr) string {
 	ct := cname(f.Owner)
 	return "({ " + ct + "* " + n + " = (" + ct + "*)" + e.expr(recv) + ";" +
 		" if (!" + n + ") " + e.npeCall(npeField("read", f.Name), e.npeCauseOf(recv)) + "; " +
-		n + "->f_" + mangle(f.Name) + "; })"
+		n + "->" + fieldMember(f) + "; })"
 }
 
 // fieldStore renders an assignable field through a receiver expression.
@@ -1097,7 +1097,7 @@ func (e *Emitter) fieldStore(f *ast.Field, recv string, recvX ast.Expr) string {
 	ct := cname(f.Owner)
 	return "(*({ " + ct + "* " + n + " = (" + ct + "*)" + recv + ";" +
 		" if (!" + n + ") " + e.npeCall(npeField("assign", f.Name), e.npeCauseOf(recvX)) +
-		"; &" + n + "->f_" + mangle(f.Name) + "; }))"
+		"; &" + n + "->" + fieldMember(f) + "; }))"
 }
 
 // fieldAssign renders `recv.f = val` in Java's order: the receiver, then the
@@ -1115,7 +1115,7 @@ func (e *Emitter) fieldAssign(recv ast.Expr, f *ast.Field, t, val string) string
 	return "({ " + ct + "* " + p + " = (" + ct + "*)" + e.expr(recv) + "; " +
 		t + " " + v + " = (" + t + ")(" + val + ");" +
 		" if (!" + p + ") " + e.npeCall(npeField("assign", f.Name), e.npeCauseOf(recv)) + "; " +
-		p + "->f_" + mangle(f.Name) + " = " + v + "; " + v + "; })"
+		p + "->" + fieldMember(f) + " = " + v + "; " + v + "; })"
 }
 
 // fieldAccess renders a field read through a receiver expression.
@@ -1123,7 +1123,7 @@ func (e *Emitter) fieldAccess(f *ast.Field, recv string) string {
 	if f.Owner == nil {
 		return "0"
 	}
-	name := "f_" + mangle(f.Name)
+	name := fieldMember(f)
 	if f.Mods.Has(ast.ModStatic) {
 		return "(" + e.clinitCall(f.Owner) + "G_" + mangle(f.Owner.Full) + "_" + mangle(f.Name) + ")"
 	}
@@ -2828,7 +2828,7 @@ func (e *Emitter) newExpr(v *ast.New) string {
 	fmt.Fprintf(&b, "({ %s %s = (%s)ty_alloc(sizeof(%s)); %s->obj.cls = &cls_%s;",
 		cname(cl)+"*", n, cname(cl)+"*", cname(cl), n, mangle(cl.Full))
 	if cl.Inner && cl.OuterField != nil {
-		fmt.Fprintf(&b, " %s->f_%s = (%s*)%s;", n, mangle(cl.OuterField.Name), cname(cl.Outer), e.outerArg(v, cl.Outer))
+		fmt.Fprintf(&b, " %s->%s = (%s*)%s;", n, fieldMember(cl.OuterField), cname(cl.Outer), e.outerArg(v, cl.Outer))
 	}
 	if init := e.clinitStmt(cl); init != "" {
 		fmt.Fprintf(&b, " %s", strings.TrimSuffix(init, "\n"))

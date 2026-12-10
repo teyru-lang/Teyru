@@ -775,6 +775,12 @@ func (e *llvmEmitter) newExpr(f *fb, v *ast.New) lval {
 			}
 			return e.rtNamed(f, nf.fn, v.Ctor, args)
 		}
+		if _, _, ok := e.cEmitter().nativeDelegatingCtor(v.Ctor); ok {
+			args := e.callArgs(f, v.Ctor, nil, v.Args)
+			args = append(args, e.capturesForNew(f, cl)...)
+			res := e.directCall(f, v.Ctor, "null", args)
+			return value(res.v, v.GetType())
+		}
 	}
 	obj := e.allocInstance(f, cl)
 	f.ins(fmt.Sprintf("store ptr @cls_%s, ptr %s", util.Mangle(cl.Full), obj))

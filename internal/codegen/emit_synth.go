@@ -73,7 +73,7 @@ func (e *Emitter) emitSynthetic(cl *ast.Class, m *ast.Method) {
 	}
 	switch m.SynthKind {
 	case "record-get":
-		e.line("return this->f_%s;\n", mangle(m.Prop.Name))
+		e.line("return this->%s;\n", fieldMember(m.Prop))
 	case "record-ctor":
 		e.emitRecordAssign(cl, m)
 		e.line("ty_clinit(&cls_%s);\n", mangle(e.prog.Builtins.Record.Full))
@@ -151,28 +151,28 @@ func (e *Emitter) recordToString(cl *ast.Class) {
 
 func (e *Emitter) fieldString(f *ast.Field) string {
 	if e.isStringType(f.Type) {
-		return "((tystr*)this->f_" + mangle(f.Name) + ")"
+		return "((tystr*)this->" + fieldMember(f) + ")"
 	}
 	if p, ok := f.Type.(*ast.PrimType); ok {
 		switch p.Kind {
 		case ast.Boolean:
-			return "ty_str_of_bool(this->f_" + mangle(f.Name) + ")"
+			return "ty_str_of_bool(this->" + fieldMember(f) + ")"
 		case ast.Char:
-			return "ty_str_of_char(this->f_" + mangle(f.Name) + ")"
+			return "ty_str_of_char(this->" + fieldMember(f) + ")"
 		case ast.Double, ast.Float:
-			return "ty_str_of_double((double)this->f_" + mangle(f.Name) + ")"
+			return "ty_str_of_double((double)this->" + fieldMember(f) + ")"
 		default:
-			return "ty_str_of_long((int64_t)this->f_" + mangle(f.Name) + ")"
+			return "ty_str_of_long((int64_t)this->" + fieldMember(f) + ")"
 		}
 	}
-	return "ty_str_of_obj((tyobj*)this->f_" + mangle(f.Name) + ")"
+	return "ty_str_of_obj((tyobj*)this->" + fieldMember(f) + ")"
 }
 
 func (e *Emitter) recordHashCode(cl *ast.Class) {
 	e.line("int32_t _h = 1;\n")
 	for _, rc := range cl.Decl.RecordComps {
 		f := cl.FieldMap[rc.Name]
-		n := "this->f_" + mangle(f.Name)
+		n := "this->" + fieldMember(f)
 		if p, ok := f.Type.(*ast.PrimType); ok {
 			switch p.Kind {
 			case ast.Boolean:
@@ -203,8 +203,8 @@ func (e *Emitter) recordEquals(cl *ast.Class) {
 	e.line("%s* _o = (%s*)a0;\n", cname(cl), cname(cl))
 	for _, rc := range cl.Decl.RecordComps {
 		f := cl.FieldMap[rc.Name]
-		n := "this->f_" + mangle(f.Name)
-		on := "_o->f_" + mangle(f.Name)
+		n := "this->" + fieldMember(f)
+		on := "_o->" + fieldMember(f)
 		if _, ok := f.Type.(*ast.PrimType); ok {
 			e.line("if (%s != %s) return 0;\n", n, on)
 		} else if e.isStringType(f.Type) {

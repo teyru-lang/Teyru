@@ -2114,13 +2114,658 @@ static void ty_demangle(const char *sym, char *cls, size_t clcap, char *meth, si
    M_* names is the whole of the runtime-frame skip: ty_throw, the helpers
    that built the exception, libc and the C entry point never match, so
    the filtered trace starts at the throwing Teyru method. */
-static const char *ty_trace_frame(void **addrs, int32_t n, int64_t want) {
+static int32_t ty_trace_frame_index(void **addrs, int32_t n, int64_t want) {
   int64_t seen = 0;
   for (int32_t i = 0; i < n; i++) {
     const char *s = ty_frame_symbol(addrs[i]);
     if (!s || s[0] != 'M' || s[1] != '_') continue;
-    if (seen == want) return s;
+    if (seen == want) return i;
     seen++;
+  }
+  return -1;
+}
+
+static const char *ty_trace_frame(void **addrs, int32_t n, int64_t want) {
+  int32_t i = ty_trace_frame_index(addrs, n, want);
+  return i >= 0 ? ty_frame_symbol(addrs[i]) : NULL;
+}
+
+static void *ty_trace_frame_addr(void **addrs, int32_t n, int64_t want) {
+  int32_t i = ty_trace_frame_index(addrs, n, want);
+  return i >= 0 ? addrs[i] : NULL;
+}
+
+/* ------------------------------------------------------------------ DWARF
+   A -g build's generated C carries #line regions naming the .teyru file a
+   statement was written in (codegen/debug.go), so the C compiler's DWARF
+   line program maps a return address in a generated method back to that
+   file and line. This reader decodes .debug_line (versions 2 to 5, as clang
+   and gcc emit them here) from /proc/self/exe once, lazily, on the first
+   lookup -- never in the throw path. Every read is bounds-checked against
+   the section buffer and any malformation abandons the compilation unit
+   being decoded, so absent or broken DWARF degrades to "unknown" (line -2,
+   file null) rather than to a crash. Rows naming the generated C file are
+   filtered at lookup: a lib frame, whose sources carry no #line, or code
+   between two statements, names program.c -- information about the
+   compiler's output, not about the program -- so only .teyru/.java rows
+   answer here. */
+typedef struct tyline_row {
+  uintptr_t addr;
+  const char *file; /* owned joined path, or NULL when the row names none */
+  int32_t line;
+  int32_t endseq; /* the end_sequence delimiter of its sequence */
+} tyline_row;
+
+static tyline_row *ty_line_rows = NULL;
+static int32_t ty_nline_rows = 0;
+static int32_t ty_cap_line_rows = 0;
+static int ty_lines_tried = 0;
+static typlat_mutex ty_line_lock = TYPLAT_MUTEX_INITIALIZER;
+/* The section buffers rows point into (inline strings) or borrow offsets
+   from; kept for the process's life, like the symbol table's copies. */
+static uint8_t *ty_dw_line = NULL;
+static uint32_t ty_dw_line_len = 0;
+static uint8_t *ty_dw_line_str = NULL;
+static uint32_t ty_dw_line_str_len = 0;
+static uint8_t *ty_dw_debug_str = NULL;
+static uint32_t ty_dw_debug_str_len = 0;
+
+typedef struct tydw_cur {
+  const uint8_t *p;
+  const uint8_t *end;
+  int ok;
+} tydw_cur;
+
+static uint8_t tydw_u8(tydw_cur *c) {
+  if (c->p >= c->end) { c->ok = 0; return 0; }
+  return *c->p++;
+}
+
+/* Little-endian unsigned of nbytes, accumulated by place value -- the
+   reader only runs on ELFDATA2LSB executables (checked at load), and a
+   place multiplier keeps every width on one code path. */
+static uint64_t tydw_uint(tydw_cur *c, int32_t nbytes) {
+  uint64_t v = 0, place = 1;
+  for (int32_t i = 0; nbytes > i; i++) {
+    v += (uint64_t)tydw_u8(c) * place;
+    place *= 256;
+  }
+  return v;
+}
+
+static int tydw_skip(tydw_cur *c, uint64_t n) {
+  if ((uint64_t)(c->end - c->p) >= n) { c->p += (size_t)n; return 1; }
+  c->ok = 0;
+  return 0;
+}
+
+static uint64_t tydw_uleb(tydw_cur *c) {
+  uint64_t v = 0, place = 1;
+  int32_t count = 0;
+  for (;;) {
+    uint8_t b = tydw_u8(c);
+    if (!c->ok) return 0;
+    v += (uint64_t)(b & 0x7f) * place;
+    count++;
+    if (!(b & 0x80)) break;
+    if (count >= 10) { c->ok = 0; return 0; }
+    place *= 128;
+  }
+  return v;
+}
+
+static int64_t tydw_sleb(tydw_cur *c) {
+  uint64_t v = 0, place = 1;
+  int32_t count = 0;
+  uint8_t b = 0;
+  for (;;) {
+    b = tydw_u8(c);
+    if (!c->ok) return 0;
+    v += (uint64_t)(b & 0x7f) * place;
+    count++;
+    if (!(b & 0x80)) break;
+    if (count >= 10) { c->ok = 0; return 0; }
+    place *= 128;
+  }
+  if (b & 0x40) v |= ~(uint64_t)0 * (place * 128);
+  return (int64_t)v;
+}
+
+/* A NUL-terminated string inside the cursor's bounds, or "" with ok clear
+   when the bytes run out first. */
+static const char *tydw_cstr(tydw_cur *c) {
+  const uint8_t *s = c->p;
+  while (c->end > c->p) {
+    if (*c->p++ == '\0') return (const char *)s;
+  }
+  c->ok = 0;
+  return "";
+}
+
+/* The string at a section offset, required to be NUL-terminated within the
+   section: a truncated final string is malformed, not a reason to read
+   past the buffer the loader allocated. */
+static const char *tydw_str_at(const uint8_t *sec, uint32_t len, uint64_t off) {
+  if (!sec || off >= len) return NULL;
+  if (!memchr(sec + off, '\0', len - (size_t)off)) return NULL;
+  return (const char *)(sec + off);
+}
+
+static char *tydw_dup(const char *s) {
+  size_t n = strlen(s) + 1;
+  char *p = (char *)malloc(n);
+  if (p) memcpy(p, s, n);
+  return p;
+}
+
+static char *tydw_join(const char *dir, const char *name) {
+  if (!name) return NULL;
+  if (name[0] == '/') return tydw_dup(name);
+  if (!dir || !dir[0]) return tydw_dup(name);
+  size_t dl = strlen(dir), nl = strlen(name);
+  size_t slash = (dl > 0 && dir[dl - 1] != '/') ? 1 : 0;
+  char *p = (char *)malloc(dl + slash + nl + 1);
+  if (!p) return NULL;
+  memcpy(p, dir, dl);
+  p[dl] = '/';
+  memcpy(p + dl + slash, name, nl + 1);
+  return p;
+}
+
+static void ty_line_push(uintptr_t addr, const char *file, int32_t line, int32_t endseq) {
+  if (ty_nline_rows >= ty_cap_line_rows) {
+    int32_t cap = ty_cap_line_rows > 0 ? ty_cap_line_rows * 2 : 4096;
+    tyline_row *rows = (tyline_row *)realloc(ty_line_rows, (size_t)cap * sizeof(tyline_row));
+    if (!rows) return; /* a partial table still answers for what it holds */
+    ty_line_rows = rows;
+    ty_cap_line_rows = cap;
+  }
+  ty_line_rows[ty_nline_rows].addr = addr;
+  ty_line_rows[ty_nline_rows].file = file;
+  ty_line_rows[ty_nline_rows].line = line;
+  ty_line_rows[ty_nline_rows].endseq = endseq;
+  ty_nline_rows++;
+}
+
+/* One field of a version 5 directory or file entry. *str receives the
+   string for string forms (NULL for the strx family, whose strings live
+   behind a .debug_str_offsets base this reader does not chase -- a path in
+   such a form abandons its unit at the caller), *num the value for numeric
+   forms. Returns 0 on a form whose size cannot be determined, because a
+   wrong size would desynchronise every entry after it. */
+static int tydw_form(tydw_cur *c, uint64_t form, uint32_t addr_size, int dwarf64,
+                     const char **str, uint64_t *num) {
+  uint32_t offsize = dwarf64 ? 8 : 4;
+  *str = NULL;
+  *num = 0;
+  for (;;) {
+    switch (form) {
+    case 0x01: return tydw_skip(c, addr_size);
+    case 0x03: { uint64_t n = tydw_uint(c, 2); return c->ok && tydw_skip(c, n); }
+    case 0x04: { uint64_t n = tydw_uint(c, 4); return c->ok && tydw_skip(c, n); }
+    case 0x05: *num = tydw_uint(c, 2); break;
+    case 0x06: *num = tydw_uint(c, 4); break;
+    case 0x07: *num = tydw_uint(c, 8); break;
+    case 0x08: *str = tydw_cstr(c); break;
+    case 0x09: { uint64_t n = tydw_uleb(c); return c->ok && tydw_skip(c, n); }
+    case 0x0a: { uint64_t n = tydw_u8(c); return c->ok && tydw_skip(c, n); }
+    case 0x0b: case 0x0c: *num = tydw_u8(c); break;
+    case 0x0d: *num = (uint64_t)tydw_sleb(c); break;
+    case 0x0e: {
+      uint64_t o = tydw_uint(c, dwarf64 ? 8 : 4);
+      *str = c->ok ? tydw_str_at(ty_dw_debug_str, ty_dw_debug_str_len, o) : NULL;
+      break;
+    }
+    case 0x0f: *num = tydw_uleb(c); break;
+    case 0x10: return tydw_skip(c, offsize);
+    case 0x11: *num = tydw_u8(c); break;
+    case 0x12: *num = tydw_uint(c, 2); break;
+    case 0x13: *num = tydw_uint(c, 4); break;
+    case 0x14: *num = tydw_uint(c, 8); break;
+    case 0x15: *num = tydw_uleb(c); break;
+    case 0x16: form = tydw_uleb(c); if (!c->ok) return 0; continue;
+    case 0x17: return tydw_skip(c, offsize);
+    case 0x18: { uint64_t n = tydw_uleb(c); return c->ok && tydw_skip(c, n); }
+    case 0x19: break;
+    case 0x1a: *num = tydw_uleb(c); break;
+    case 0x1b: *num = tydw_uleb(c); break;
+    case 0x1c: return tydw_skip(c, 4);
+    case 0x1d: return tydw_skip(c, offsize);
+    case 0x1e: return tydw_skip(c, 16);
+    case 0x1f: {
+      uint64_t o = tydw_uint(c, dwarf64 ? 8 : 4);
+      *str = c->ok ? tydw_str_at(ty_dw_line_str, ty_dw_line_str_len, o) : NULL;
+      break;
+    }
+    case 0x20: return tydw_skip(c, 8);
+    case 0x22: *num = tydw_uleb(c); break;
+    case 0x23: *num = tydw_uleb(c); break;
+    case 0x24: return tydw_skip(c, 8);
+    case 0x25: *num = tydw_u8(c); break;
+    case 0x26: *num = tydw_uint(c, 2); break;
+    case 0x27: *num = tydw_uint(c, 2) + (uint64_t)tydw_u8(c) * 65536; break;
+    case 0x28: *num = tydw_uint(c, 4); break;
+    case 0x29: *num = tydw_u8(c); break;
+    case 0x2a: *num = tydw_uint(c, 2); break;
+    case 0x2b: *num = tydw_uint(c, 2) + (uint64_t)tydw_u8(c) * 65536; break;
+    case 0x2c: *num = tydw_uint(c, 4); break;
+    default: return 0;
+    }
+    return c->ok;
+  }
+}
+
+typedef struct tydw_ent {
+  const char *path;
+  uint64_t dir;
+} tydw_ent;
+
+/* One version 5 directory or file table: a format list, a count, then that
+   many entries. Only the path and directory-index content types are kept;
+   timestamp, size and MD5 entries are sized and skipped by tydw_form. A
+   path in a form this reader cannot resolve (the strx family, an
+   out-of-range string offset) abandons the table, and with it the unit. */
+static int tydw_table_v5(tydw_cur *c, uint32_t addr_size, int dwarf64,
+                         tydw_ent **out, int32_t *nout) {
+  uint64_t types[16], forms[16];
+  uint32_t nfmt = tydw_u8(c);
+  if (!c->ok || nfmt == 0 || nfmt > 16) return 0;
+  for (uint32_t i = 0; nfmt > i; i++) {
+    types[i] = tydw_uleb(c);
+    forms[i] = tydw_uleb(c);
+  }
+  uint64_t count = tydw_uleb(c);
+  if (!c->ok || count > 65536) return 0;
+  tydw_ent *ents = (tydw_ent *)malloc((size_t)(count > 0 ? count : 1) * sizeof(tydw_ent));
+  if (!ents) return 0;
+  for (uint64_t i = 0; count > i; i++) {
+    const char *path = NULL;
+    uint64_t dir = 0;
+    for (uint32_t j = 0; nfmt > j; j++) {
+      const char *str = NULL;
+      uint64_t num = 0;
+      if (!tydw_form(c, forms[j], addr_size, dwarf64, &str, &num)) { free(ents); return 0; }
+      if (types[j] == 1) {
+        if (!str) { free(ents); return 0; }
+        path = str;
+      } else if (types[j] == 2) {
+        dir = num;
+      }
+    }
+    ents[i].path = path;
+    ents[i].dir = dir;
+  }
+  if (!c->ok) { free(ents); return 0; }
+  *out = ents;
+  *nout = (int32_t)count;
+  return 1;
+}
+
+/* Appends one owned-or-borrowed string to a per-unit array. The joined file
+   paths pushed here are never freed: rows keep pointing at them for the
+   process's life, like the symbol names the symtab loader copies. */
+static int tydw_push_str(char ***arr, int32_t *n, int32_t *cap, char *s) {
+  if (*n >= *cap) {
+    int32_t ncap = *cap > 0 ? *cap * 2 : 16;
+    char **next = (char **)realloc(*arr, (size_t)ncap * sizeof(char *));
+    if (!next) return 0;
+    *arr = next;
+    *cap = ncap;
+  }
+  (*arr)[*n] = s;
+  (*n)++;
+  return 1;
+}
+
+/* The address a line-program advance operand moves to, with the op_index
+   bookkeeping the max_ops_per_inst above 1 case needs. Both compilers here
+   emit 1, where this is a plain multiply. */
+static void tydw_pc_advance(uintptr_t *addr, uint32_t *op_index, uint64_t operand,
+                            uint32_t min_inst, uint32_t max_ops) {
+  if (max_ops > 1) {
+    uint64_t total = (uint64_t)*op_index + operand;
+    *addr += (uintptr_t)((uint64_t)min_inst * (total / max_ops));
+    *op_index = (uint32_t)(total % max_ops);
+  } else {
+    *addr += (uintptr_t)(min_inst * operand);
+  }
+}
+
+/* Decodes one compilation unit: header (version 5's form-coded tables, or
+   the inline strings of versions 2 to 4), then the line program itself,
+   appending one row per copy or special opcode and one end_sequence
+   delimiter row per sequence. Any malformation truncates the unit's rows
+   back to the mark taken on entry, so a unit decoded badly contributes
+   nothing rather than wrong lines. c ends at cu_end whatever happens. */
+static void ty_dw_line_cu(tydw_cur *c, const uint8_t *cu_end, int dwarf64) {
+  int32_t mark = ty_nline_rows;
+  char **dirs = NULL, **files = NULL;
+  int32_t ndirs = 0, capdirs = 0, nfiles = 0, capfiles = 0;
+  uint32_t addr_size = 8, min_inst = 1, max_ops = 1, line_range = 0, opcode_base = 0;
+  int32_t line_base = 0;
+  const uint8_t *std_lens = NULL;
+  uint32_t version = (uint32_t)tydw_uint(c, 2);
+  int32_t file_base = 1;
+  int ok = c->ok && version >= 2 && 5 >= version;
+  if (ok && version >= 5) {
+    file_base = 0;
+    addr_size = tydw_u8(c);
+    uint32_t seg = tydw_u8(c);
+    uint64_t hlen = tydw_uint(c, dwarf64 ? 8 : 4);
+    const uint8_t *hdr_end = cu_end;
+    if (!c->ok || (uint64_t)(cu_end - c->p) >= hlen) hdr_end = c->p + hlen; else ok = 0;
+    min_inst = tydw_u8(c);
+    max_ops = tydw_u8(c);
+    (void)tydw_u8(c); /* default_is_stmt: rows are kept regardless */
+    line_base = (int8_t)tydw_u8(c);
+    line_range = tydw_u8(c);
+    opcode_base = tydw_u8(c);
+    if (!c->ok || seg != 0 || addr_size == 0 || addr_size > 8 ||
+        line_range == 0 || opcode_base == 0 || min_inst == 0)
+      ok = 0;
+    if (ok) {
+      if ((uint64_t)(hdr_end - c->p) >= (uint64_t)(opcode_base - 1)) {
+        std_lens = c->p;
+        tydw_skip(c, opcode_base - 1);
+      } else ok = 0;
+    }
+    if (ok && !c->ok) ok = 0;
+    if (ok) {
+      tydw_ent *dents = NULL;
+      int32_t nd = 0;
+      if (!tydw_table_v5(c, addr_size, dwarf64, &dents, &nd)) {
+        ok = 0;
+      } else {
+        if (nd == 0 && !tydw_push_str(&dirs, &ndirs, &capdirs, (char *)"")) ok = 0;
+        for (int32_t i = 0; ok && nd > i; i++) {
+          if (!tydw_push_str(&dirs, &ndirs, &capdirs, (char *)(dents[i].path ? dents[i].path : "")))
+            ok = 0;
+        }
+        free(dents);
+      }
+    }
+    if (ok) {
+      tydw_ent *fents = NULL;
+      int32_t nf = 0;
+      if (!tydw_table_v5(c, addr_size, dwarf64, &fents, &nf)) {
+        ok = 0;
+      } else {
+        for (int32_t i = 0; ok && nf > i; i++) {
+          const char *dp = (uint64_t)ndirs > fents[i].dir ? dirs[fents[i].dir] : NULL;
+          if (!tydw_push_str(&files, &nfiles, &capfiles, tydw_join(dp, fents[i].path)))
+            ok = 0;
+        }
+        free(fents);
+      }
+    }
+    if (ok && c->ok && hdr_end >= c->p) c->p = hdr_end; else if (ok) ok = 0;
+  } else if (ok) {
+    /* Versions 2 to 4: inline directory strings, then file entries of name,
+       directory index, time and size. Index 0 of each table is a placeholder
+       (an unknown compilation directory, no primary file), because entries
+       are numbered from 1 and the file register starts at 1. */
+    uint64_t hlen = tydw_uint(c, dwarf64 ? 8 : 4);
+    const uint8_t *hdr_end = cu_end;
+    if (!c->ok || (uint64_t)(cu_end - c->p) >= hlen) hdr_end = c->p + hlen; else ok = 0;
+    min_inst = tydw_u8(c);
+    max_ops = version >= 4 ? tydw_u8(c) : 1;
+    (void)tydw_u8(c);
+    line_base = (int8_t)tydw_u8(c);
+    line_range = tydw_u8(c);
+    opcode_base = tydw_u8(c);
+    if (!c->ok || line_range == 0 || opcode_base == 0 || min_inst == 0) ok = 0;
+    if (ok && (uint64_t)(hdr_end - c->p) >= (uint64_t)(opcode_base - 1)) {
+      std_lens = c->p;
+      tydw_skip(c, opcode_base - 1);
+    } else if (ok) ok = 0;
+    if (ok && !tydw_push_str(&dirs, &ndirs, &capdirs, (char *)"")) ok = 0;
+    while (ok) {
+      const char *d = tydw_cstr(c);
+      if (!c->ok) { ok = 0; break; }
+      if (d[0] == '\0') break;
+      if (!tydw_push_str(&dirs, &ndirs, &capdirs, (char *)d)) ok = 0;
+    }
+    if (ok && !tydw_push_str(&files, &nfiles, &capfiles, NULL)) ok = 0;
+    while (ok) {
+      const char *nm = tydw_cstr(c);
+      if (!c->ok) { ok = 0; break; }
+      if (nm[0] == '\0') break;
+      uint64_t di = tydw_uleb(c);
+      (void)tydw_uleb(c);
+      (void)tydw_uleb(c);
+      if (!c->ok) { ok = 0; break; }
+      const char *dp = (uint64_t)ndirs > di ? dirs[di] : NULL;
+      if (!tydw_push_str(&files, &nfiles, &capfiles, tydw_join(dp, nm))) ok = 0;
+    }
+    if (ok && c->ok && hdr_end >= c->p) c->p = hdr_end; else if (ok) ok = 0;
+  }
+  if (ok) {
+    uintptr_t addr = 0;
+    int64_t line = 1;
+    uint64_t file = file_base == 0 ? 0 : 1;
+    uint32_t op_index = 0;
+    while (cu_end > c->p && c->ok) {
+      uint32_t op = tydw_u8(c);
+      if (!c->ok) break;
+      if (op == 0) {
+        uint64_t len = tydw_uleb(c);
+        if (!c->ok || ((uint64_t)(cu_end - c->p) >= len) == 0) { c->ok = 0; break; }
+        const uint8_t *payload_end = c->p + len;
+        uint32_t sub = tydw_u8(c);
+        if (sub == 1) {
+          const char *f = (uint64_t)nfiles > file ? files[file] : NULL;
+          ty_line_push(addr, f, (int32_t)line, 1);
+          addr = 0;
+          line = 1;
+          file = file_base == 0 ? 0 : 1;
+          op_index = 0;
+        } else if (sub == 2) {
+          addr = (uintptr_t)tydw_uint(c, (int32_t)addr_size);
+        } else if (sub == 3) {
+          const char *nm = tydw_cstr(c);
+          uint64_t di = tydw_uleb(c);
+          (void)tydw_uleb(c);
+          (void)tydw_uleb(c);
+          if (c->ok) {
+            const char *dp = (uint64_t)ndirs > di ? dirs[di] : NULL;
+            if (!tydw_push_str(&files, &nfiles, &capfiles, tydw_join(dp, nm))) c->ok = 0;
+          }
+        }
+        if (c->p > payload_end) c->ok = 0; else c->p = payload_end;
+        continue;
+      }
+      if (op >= opcode_base) {
+        uint64_t adj = (uint64_t)(op - opcode_base);
+        /* A special opcode packs both advances: the quotient by line_range
+           moves the address, the remainder (added to line_base below)
+           moves the line. */
+        tydw_pc_advance(&addr, &op_index, adj / line_range, min_inst, max_ops);
+        line += (int64_t)line_base + (int64_t)(adj % line_range);
+        const char *f = (uint64_t)nfiles > file ? files[file] : NULL;
+        ty_line_push(addr, f, (int32_t)line, 0);
+        op_index = 0;
+      } else if (op == 1) {
+        const char *f = (uint64_t)nfiles > file ? files[file] : NULL;
+        ty_line_push(addr, f, (int32_t)line, 0);
+        op_index = 0;
+      } else if (op == 2) {
+        tydw_pc_advance(&addr, &op_index, tydw_uleb(c), min_inst, max_ops);
+      } else if (op == 3) {
+        line += tydw_sleb(c);
+      } else if (op == 4) {
+        file = tydw_uleb(c);
+      } else if (op == 5 || op == 12) {
+        (void)tydw_uleb(c);
+      } else if (op == 6 || op == 7 || op == 10 || op == 11) {
+        /* negate_stmt, set_basic_block, prologue_end, epilogue_begin */
+      } else if (op == 8) {
+        tydw_pc_advance(&addr, &op_index,
+                        (uint64_t)((255 - opcode_base) / line_range), min_inst, max_ops);
+      } else if (op == 9) {
+        addr += (uintptr_t)tydw_uint(c, 2);
+      } else {
+        /* A standard opcode past the ones above: skip the operand count the
+         header declares for it, each operand one ULEB128. */
+        if (!std_lens) { c->ok = 0; break; }
+        uint32_t nargs = std_lens[op - 1];
+        for (uint32_t k = 0; nargs > k; k++) (void)tydw_uleb(c);
+      }
+    }
+    if (!c->ok) ok = 0;
+  }
+  if (!ok) ty_nline_rows = mark;
+  free(dirs);
+  free(files);
+}
+
+static int ty_line_row_cmp(const void *a, const void *b) {
+  const tyline_row *x = (const tyline_row *)a;
+  const tyline_row *y = (const tyline_row *)b;
+  if (x->addr > y->addr) return 1;
+  if (y->addr > x->addr) return -1;
+  if (x->endseq > y->endseq) return 1;
+  if (y->endseq > x->endseq) return -1;
+  return 0;
+}
+
+/* One named section's bytes, capped: a debug section larger than the cap is
+   treated as absent, the same degradation as no section at all. */
+static uint8_t *ty_dw_read_section(int fd, Elf64_Shdr *sh, uint32_t *len) {
+  *len = 0;
+  if (sh->sh_size == 0 || sh->sh_size > (uint64_t)134217728) return NULL;
+  uint8_t *buf = (uint8_t *)malloc((size_t)sh->sh_size);
+  if (!buf) return NULL;
+  if (!ty_read_full(fd, buf, (size_t)sh->sh_size, sh->sh_offset)) { free(buf); return NULL; }
+  *len = (uint32_t)sh->sh_size;
+  return buf;
+}
+
+/* Loads .debug_line (and the string sections its offsets name) from the
+   executable and decodes every compilation unit in it, once. The symtab is
+   loaded first because ty_sym_delta -- the PIE slide between link-time and
+   runtime addresses, which the line table's addresses need converting by --
+   is computed there. Anything unexpected (no section, a short read, a
+   header this reader does not decode) leaves an empty table. */
+static void ty_load_lines(void) {
+  (void)ty_sym_for((uintptr_t)(void *)ty_throw);
+  int fd = open("/proc/self/exe", O_RDONLY);
+  if (fd >= 0) {
+    Elf64_Ehdr eh;
+    char *names = NULL;
+    uint32_t names_len = 0;
+    Elf64_Shdr sh_line, sh_lstr, sh_dstr;
+    int have_line = 0, have_lstr = 0, have_dstr = 0;
+    memset(&eh, 0, sizeof eh);
+    memset(&sh_line, 0, sizeof sh_line);
+    memset(&sh_lstr, 0, sizeof sh_lstr);
+    memset(&sh_dstr, 0, sizeof sh_dstr);
+    int bad = !ty_read_full(fd, &eh, sizeof eh, 0) ||
+              memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+              eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+              eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+              eh.e_shentsize != sizeof(Elf64_Shdr) ||
+              eh.e_shnum == 0 || eh.e_shoff == 0 ||
+              eh.e_shstrndx >= eh.e_shnum;
+    if (!bad) {
+      Elf64_Shdr nsh;
+      bad = !ty_read_full(fd, &nsh, sizeof nsh,
+                          eh.e_shoff + (uint64_t)eh.e_shstrndx * sizeof nsh);
+      if (!bad) names = (char *)ty_dw_read_section(fd, &nsh, &names_len);
+      if (!names) bad = 1;
+    }
+    for (uint32_t i = 0; !bad && eh.e_shnum > i; i++) {
+      Elf64_Shdr sh;
+      if (!ty_read_full(fd, &sh, sizeof sh, eh.e_shoff + (uint64_t)i * sizeof sh)) break;
+      if (sh.sh_name >= names_len) continue;
+      const char *nm = names + sh.sh_name;
+      if (!memchr(nm, '\0', names_len - sh.sh_name)) continue;
+      if (strcmp(nm, ".debug_line") == 0 && !have_line) { sh_line = sh; have_line = 1; }
+      else if (strcmp(nm, ".debug_line_str") == 0 && !have_lstr) { sh_lstr = sh; have_lstr = 1; }
+      else if (strcmp(nm, ".debug_str") == 0 && !have_dstr) { sh_dstr = sh; have_dstr = 1; }
+    }
+    free(names);
+    if (!bad && have_line) {
+      ty_dw_line = ty_dw_read_section(fd, &sh_line, &ty_dw_line_len);
+      if (have_lstr) ty_dw_line_str = ty_dw_read_section(fd, &sh_lstr, &ty_dw_line_str_len);
+      if (have_dstr) ty_dw_debug_str = ty_dw_read_section(fd, &sh_dstr, &ty_dw_debug_str_len);
+      if (ty_dw_line) {
+        tydw_cur top;
+        top.p = ty_dw_line;
+        top.end = ty_dw_line + ty_dw_line_len;
+        top.ok = 1;
+        while (top.end > top.p) {
+          const uint8_t *cu_start = top.p;
+          uint32_t first = (uint32_t)tydw_uint(&top, 4);
+          int dwarf64 = first == 0xffffffffu;
+          uint64_t ulen = dwarf64 ? tydw_uint(&top, 8) : first;
+          uint64_t total = ulen + (dwarf64 ? 12 : 4);
+          if (!top.ok || total > (uint64_t)(top.end - cu_start) ||
+              6 > total)
+            break;
+          const uint8_t *cu_end = cu_start + (size_t)total;
+          tydw_cur c;
+          c.p = top.p;
+          c.end = cu_end;
+          c.ok = 1;
+          ty_dw_line_cu(&c, cu_end, dwarf64);
+          top.p = cu_end;
+        }
+        if (ty_nline_rows > 1)
+          qsort(ty_line_rows, (size_t)ty_nline_rows, sizeof(tyline_row), ty_line_row_cmp);
+      }
+    }
+    close(fd);
+  }
+}
+
+/* The source languages a generated frame can name: a row pointing at the
+   generated C, or at a C file the runtime was compiled from, carries no
+   statement of the program and answers as unknown. */
+static int ty_is_src_file(const char *f) {
+  size_t n = strlen(f);
+  if (n >= 6 && strcmp(f + n - 6, ".teyru") == 0) return 1;
+  if (n >= 5 && strcmp(f + n - 5, ".java") == 0) return 1;
+  return 0;
+}
+
+/* The row for a runtime return address: the greatest row address at or
+   below it (converted to a link-time address first). The address itself is
+   tried second, one byte down first, because a return address names the
+   instruction after the call -- which is the next statement's first row,
+   or an epilogue's, while the byte before it is the call instruction
+   itself and carries the calling statement's line. A group of rows at
+   that address holding only an end_sequence delimiter means the address
+   is past that sequence's end. NULL when no row names a source file
+   there. */
+static const tyline_row *ty_line_lookup(uintptr_t runtime_addr) {
+  if (!ty_lines_tried) {
+    typlat_mutex_lock(&ty_line_lock);
+    if (!ty_lines_tried) {
+      ty_load_lines();
+      ty_lines_tried = 1;
+    }
+    typlat_mutex_unlock(&ty_line_lock);
+  }
+  if (!ty_line_rows || ty_nline_rows == 0) return NULL;
+  uintptr_t a = runtime_addr - ty_sym_delta;
+  for (int32_t attempt = 0; 2 > attempt; attempt++) {
+    if (attempt == 0 && a == 0) continue;
+    uintptr_t t = attempt == 0 ? a - 1 : a;
+    int32_t lo = 0, hi = ty_nline_rows - 1, best = -1;
+    while (hi >= lo) {
+      int32_t mid = lo + (hi - lo) / 2;
+      if (t >= ty_line_rows[mid].addr) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (best == -1) continue;
+    int32_t j = best;
+    while (j >= 0 && ty_line_rows[j].addr == ty_line_rows[best].addr) {
+      if (!ty_line_rows[j].endseq) {
+        const tyline_row *r = &ty_line_rows[j];
+        if (r->file && !ty_is_src_file(r->file)) break;
+        return r;
+      }
+      j--;
+    }
   }
   return NULL;
 }
@@ -2159,6 +2804,41 @@ static tystr *ty_trace_name(void *e, int64_t i, int want_class) {
 
 tystr *ty_trace_class(void *e, int64_t i) { return ty_trace_name(e, i, 1); }
 tystr *ty_trace_method(void *e, int64_t i) { return ty_trace_name(e, i, 0); }
+
+/* The filtered frame's .teyru file and line, or the JDK's unknown answers
+   (NULL and -2) when no DWARF row names one -- a build without -g, a lib
+   frame, a stripped binary. The file answers the basename, as
+   StackTraceElement.getFileName does in the JDK. */
+int64_t ty_trace_line(void *e, int64_t i) {
+#ifdef TY_TRACE_LINUX
+  void *addrs[TY_TRACE_MAX];
+  int32_t n = e ? ty_trace_copy(e, addrs) : 0;
+  void *addr = ty_trace_frame_addr(addrs, n, i);
+  if (!addr) return -2;
+  const tyline_row *r = ty_line_lookup((uintptr_t)addr);
+  return r && r->line > 0 ? r->line : -2;
+#else
+  (void)e; (void)i;
+  return -2;
+#endif
+}
+
+tystr *ty_trace_file(void *e, int64_t i) {
+#ifdef TY_TRACE_LINUX
+  void *addrs[TY_TRACE_MAX];
+  int32_t n = e ? ty_trace_copy(e, addrs) : 0;
+  void *addr = ty_trace_frame_addr(addrs, n, i);
+  if (!addr) return NULL;
+  const tyline_row *r = ty_line_lookup((uintptr_t)addr);
+  if (!r || !r->file) return NULL;
+  const char *base = strrchr(r->file, '/');
+  base = base ? base + 1 : r->file;
+  return ty_str_new(base, (int64_t)strlen(base));
+#else
+  (void)e; (void)i;
+  return NULL;
+#endif
+}
 
 void ty_throw(void *e) {
   if (e) ty_trace_capture(e);

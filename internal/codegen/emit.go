@@ -659,6 +659,10 @@ func cname(cl *ast.Class) string {
 // mangle is the shared identifier mangler.
 func mangle(s string) string { return util.Mangle(s) }
 
+// fieldMember is the shared C member name for a field, distinguishing a
+// field from an ancestor field it hides (see util.FieldMember).
+func fieldMember(f *ast.Field) string { return util.FieldMember(f) }
+
 func fnName(cl *ast.Class, m *ast.Method, idx int) string {
 	owner := ""
 	if cl != nil {
@@ -801,7 +805,7 @@ func (e *Emitter) structOf(cl *ast.Class) string {
 			writeDirective(&b, d)
 			fields = true
 		}
-		fmt.Fprintf(&b, "  %s f_%s;\n", e.ctype(f.Type), mangle(f.Name))
+		fmt.Fprintf(&b, "  %s %s;\n", e.ctype(f.Type), fieldMember(f))
 	}
 	if fields {
 		e.writeReset(&b)
@@ -821,8 +825,8 @@ func (e *Emitter) structOf(cl *ast.Class) string {
 		if rt := boxStruct(cl); rt != "" {
 			fmt.Fprintf(&b, "_Static_assert(sizeof(%s) == sizeof(%s), \"%s is the size of the runtime's %s\");\n",
 				cname(cl), rt, cl.Full, rt)
-			fmt.Fprintf(&b, "_Static_assert(offsetof(%s, f_%s) == offsetof(%s, v), \"%s keeps its value where the runtime's %s does\");\n",
-				cname(cl), mangle(cl.InstFields[0].Name), rt, cl.Full, rt)
+			fmt.Fprintf(&b, "_Static_assert(offsetof(%s, %s) == offsetof(%s, v), \"%s keeps its value where the runtime's %s does\");\n",
+				cname(cl), fieldMember(cl.InstFields[0]), rt, cl.Full, rt)
 		}
 	}
 	return b.String()
@@ -956,8 +960,8 @@ func (e *Emitter) emitClassMeta(cl *ast.Class) {
 			if i >= len(refOffsets) {
 				break
 			}
-			fmt.Fprintf(e.data, "_Static_assert(offsetof(struct %s, f_%s) == %d, \"%s.%s is not where the collector looks for it\");\n",
-				cname(cl), mangle(f.Name), refOffsets[i], cl.Full, f.Name)
+			fmt.Fprintf(e.data, "_Static_assert(offsetof(struct %s, %s) == %d, \"%s.%s is not where the collector looks for it\");\n",
+				cname(cl), fieldMember(f), refOffsets[i], cl.Full, f.Name)
 			i++
 		}
 		for _, v := range e.prog.CapturedVars(cl) {
@@ -1447,7 +1451,7 @@ func (e *Emitter) emitRecordAssign(cl *ast.Class, m *ast.Method) {
 		if f == nil {
 			continue
 		}
-		e.line("this->f_%s = a%d;\n", mangle(f.Name), indexOfName(m.ParamNames, rc.Name))
+		e.line("this->%s = a%d;\n", fieldMember(f), indexOfName(m.ParamNames, rc.Name))
 	}
 }
 
@@ -1475,7 +1479,7 @@ func (e *Emitter) emitFieldInits(cl *ast.Class, ctor *ast.Method) {
 			if vd.Init == nil || vd.Fld == nil || vd.Fld.Mods.Has(ast.ModStatic) {
 				continue
 			}
-			target := "this->f_" + mangle(vd.Fld.Name)
+			target := "this->" + fieldMember(vd.Fld)
 			e.frameScope(func() {
 				e.line("%s = %s;\n", target, e.coerce(e.expr(vd.Init), vd.Init.GetType(), vd.Fld.Type))
 			})

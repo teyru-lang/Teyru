@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -527,6 +528,118 @@ func TestJavaSourceExtension(t *testing.T) {
 				t.Errorf("got %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// TestStackTraceLineNumbers checks that a -g build's stack traces name the
+// .teyru file and line a frame was written at, and that a build without -g
+// keeps the old unknown answers. The DWARF reader behind it is Linux/ELF
+// only (tyrt.c), so the test skips elsewhere rather than asserting the
+// degradation of a platform that has no .debug_line to read.
+func TestStackTraceLineNumbers(t *testing.T) {
+	haveCC(t)
+	if runtime.GOOS != "linux" || !strings.HasSuffix(runtime.GOARCH, "64") ||
+		os.Getenv("TEYRU_TARGET") != "" {
+		t.Skip("the DWARF line reader runs on a same-host 64-bit Linux build only")
+	}
+	dir := t.TempDir()
+	// Three methods deep, so the trace has a throwing frame and a calling
+	// frame whose own line -- the call site -- can be checked as well. At
+	// -O0 nothing is inlined, so each method keeps a frame of its own.
+	const src = `class LineTraceTest {
+  static void innermost(int n) {
+    if (n == 9) {
+      throw new IllegalStateException("boom")
+    }
+    System.out.println("unreachable")
+  }
+  static void middle(int n) {
+    innermost(n + 1)
+  }
+  static void outer(int n) {
+    middle(n + 1)
+  }
+  public static void main(String[] args) {
+    try {
+      outer(7)
+    } catch (IllegalStateException e) {
+      StackTraceElement[] tr = e.getStackTrace()
+      System.out.println("method=" + tr[0].getMethodName())
+      System.out.println("file=" + tr[0].getFileName())
+      System.out.println("line=" + tr[0].getLineNumber())
+      System.out.println("native=" + tr[0].isNativeMethod())
+      System.out.println("secondmethod=" + tr[1].getMethodName())
+      System.out.println("secondline=" + tr[1].getLineNumber())
+      System.out.println("elem=" + tr[0].toString())
+    }
+  }
+}
+`
+	srcPath := filepath.Join(dir, "LineTrace.teyru")
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lineOf := func(needle string) int {
+		for i, l := range strings.Split(src, "\n") {
+			if strings.Contains(l, needle) {
+				return i + 1
+			}
+		}
+		return -1
+	}
+	throwLine := lineOf("throw new IllegalStateException")
+	callLine := lineOf("innermost(n + 1)")
+	if throwLine == -1 || callLine == -1 {
+		t.Fatalf("fixture lines not found: throw=%d call=%d", throwLine, callLine)
+	}
+	run := func(debug bool) map[string]string {
+		out := filepath.Join(t.TempDir(), "linetrace")
+		res, err := driver.Compile([]string{srcPath}, driver.Options{Out: out, Opt: "-O0", Debug: debug})
+		if err != nil {
+			t.Fatalf("compile (debug=%v) failed: %v\n%s", debug, err, res.Diags)
+		}
+		got, errOut, code, err := runProgram(res.Exe, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != 0 {
+			t.Fatalf("exit status %d (debug=%v)\nstderr:\n%s", code, debug, errOut)
+		}
+		fields := map[string]string{}
+		for _, l := range strings.Split(strings.TrimSpace(got), "\n") {
+			k, v, ok := strings.Cut(l, "=")
+			if ok {
+				fields[k] = v
+			}
+		}
+		return fields
+	}
+
+	fields := run(true)
+	if fields["method"] != "innermost" || fields["secondmethod"] != "middle" {
+		t.Errorf("debug build frames: method=%q secondmethod=%q, want innermost/middle",
+			fields["method"], fields["secondmethod"])
+	}
+	if !strings.HasSuffix(fields["file"], "LineTrace.teyru") {
+		t.Errorf("debug build file=%q, want a name ending in LineTrace.teyru", fields["file"])
+	}
+	if want := strconv.Itoa(throwLine); fields["line"] != want {
+		t.Errorf("debug build line=%q, want the throw line %s", fields["line"], want)
+	}
+	if want := strconv.Itoa(callLine); fields["secondline"] != want {
+		t.Errorf("debug build secondline=%q, want the call line %s", fields["secondline"], want)
+	}
+	if fields["native"] != "false" {
+		t.Errorf("debug build native=%q, want false when a line is known", fields["native"])
+	}
+	if !strings.Contains(fields["elem"], "LineTrace.teyru:"+strconv.Itoa(throwLine)) {
+		t.Errorf("debug build elem=%q, want it to name LineTrace.teyru:%d", fields["elem"], throwLine)
+	}
+
+	fields = run(false)
+	if fields["line"] != "-2" || fields["file"] != "null" || fields["native"] != "true" {
+		t.Errorf("non-debug build: line=%q file=%q native=%q, want -2/null/true",
+			fields["line"], fields["file"], fields["native"])
 	}
 }
 
