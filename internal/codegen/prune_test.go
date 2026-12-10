@@ -148,3 +148,86 @@ func TestPruneKeepsStaticRootsLiveCodeCanName(t *testing.T) {
 		t.Errorf("the rewrite changed the line count: %d, want %d", n, want)
 	}
 }
+
+// A static written only by its class initializer is kept when the class is
+// live (main names it through ty_clinit, which names the class record, which
+// names the initializer), and dropped when the class is never initialized --
+// the initializer then cannot run, because every access that could trigger
+// it is emitted as a ty_clinit prefix plus a literal use of the global.
+const pruneStaticClinitProgram = `static void* G_clinit = NULL;
+static void* G_clinit_dead = NULL;
+static void* G_mainline = NULL;
+static void M_clinit(void) {
+  G_clinit = NULL;
+}
+static void M_clinit_dead(void) {
+  G_clinit_dead = NULL;
+}
+static tyclass cls_Live = {
+  .name = "Live", .id = 3, .flags = 0,
+  .super = NULL, .niface = 0, .ifaces = if_Live,
+  .nvt = 0, .vtable = NULL, .clinit = M_clinit,
+};
+tyclass* if_Live[] = {NULL};
+static tyclass cls_Dead = {
+  .name = "Dead", .id = 4, .flags = 0,
+  .super = NULL, .niface = 0, .ifaces = if_Dead,
+  .nvt = 0, .vtable = NULL, .clinit = M_clinit_dead,
+};
+tyclass* if_Dead[] = {NULL};
+int main(int argc, char** argv) {
+	ty_gc_register_static((void*)&G_clinit);
+	ty_gc_register_static((void*)&G_clinit_dead);
+	ty_gc_register_static((void*)&G_mainline);
+  ty_clinit(&cls_Live);
+  sink((void*)&G_mainline);
+  return 0;
+}
+`
+
+func TestPruneStaticRootsClinitAndMainline(t *testing.T) {
+	rewritten, _ := pruneVtables(pruneStaticClinitProgram)
+	cases := []struct {
+		name string
+		keep bool
+		why  string
+	}{
+		{"G_clinit", true, "its class is initialized from main, so the initializer runs"},
+		{"G_clinit_dead", false, "its class is never initialized and nothing live names it"},
+		{"G_mainline", true, "a non-registration line of main names it"},
+	}
+	for _, c := range cases {
+		line := "ty_gc_register_static((void*)&" + c.name + ");"
+		if got := strings.Contains(rewritten, line); got != c.keep {
+			t.Errorf("%s: registration %s (want kept=%v: %s)", c.name, line, c.keep, c.why)
+		}
+	}
+}
+
+// In a split build the live set is computed over both units: a program
+// static named only from the library unit is kept (the library's lines come
+// back untouched, but its references keep the program's roots alive).
+const pruneStaticSplitLibrary = `void M_lib(void) {
+  G_prog = NULL;
+}
+`
+
+const pruneStaticSplitProgram = `static void* G_prog = NULL;
+static void* G_prog_dead = NULL;
+int main(int argc, char** argv) {
+	ty_gc_register_static((void*)&G_prog);
+	ty_gc_register_static((void*)&G_prog_dead);
+  M_lib();
+  return 0;
+}
+`
+
+func TestPruneStaticRootsFromLibraryUnit(t *testing.T) {
+	rewritten, _ := pruneVtablesWith(pruneStaticSplitLibrary, pruneStaticSplitProgram)
+	if !strings.Contains(rewritten, "ty_gc_register_static((void*)&G_prog);") {
+		t.Errorf("G_prog: registration dropped though the live library unit names it:\n%s", rewritten)
+	}
+	if strings.Contains(rewritten, "ty_gc_register_static((void*)&G_prog_dead);") {
+		t.Errorf("G_prog_dead: registration kept though nothing live names it:\n%s", rewritten)
+	}
+}

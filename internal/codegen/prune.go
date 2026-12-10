@@ -889,6 +889,14 @@ func (p *cparse) pruneStaticRoots(out []string) {
 		if !p.live[i] {
 			continue
 		}
+		// In a split build main is also a definition, and its registration
+		// lines name every static the unit registers: counting its refs
+		// would keep them all. Main's non-registration lines are covered by
+		// the namesOn loop below, which is where the registrations are
+		// excluded, so the definition itself contributes nothing here.
+		if d.start == p.rootStart {
+			continue
+		}
 		for n := range d.refs {
 			named[p.defs[n].name] = true
 		}

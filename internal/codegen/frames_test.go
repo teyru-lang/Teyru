@@ -342,8 +342,14 @@ func frameCheckFunc(t *testing.T, f frameFunc, refs map[string][]string, counts 
 		}
 		body = body[m[1]:]
 	}
+	// The pass names a word once its registration has been seen, in scan
+	// order: seed from the prologue registrations only (everything before
+	// the body), and let frameCheckDecls add each name as its registration
+	// is confirmed. Seeding from the whole function would also accept a
+	// copy whose source is registered later, out of scope, or already
+	// given back -- shapes the pass itself rejects.
 	named := map[string]bool{}
-	for _, m := range framePutRe.FindAllStringSubmatch(f.text, -1) {
+	for _, m := range framePutRe.FindAllStringSubmatch(f.text[:len(f.text)-len(body)], -1) {
 		named[m[1]] = true
 	}
 	frameCheckDecls(t, f, body, named, counts)
@@ -425,6 +431,11 @@ func frameCheckDecls(t *testing.T, f frameFunc, body string, named map[string]bo
 			}
 			t.Errorf("frame %s: %s is a pointer-typed object and no registration follows it:\n\t%s",
 				f.name, name, frameSnippet(body, m[0]))
+		}
+		// A registration the check just confirmed names the word from here
+		// on, exactly as the pass's named-so-far set does.
+		if frameRegAt(body, end, name) {
+			named[name] = true
 		}
 	}
 	// The same rule for a catch frame's exception: `tycatch c;` is a struct,

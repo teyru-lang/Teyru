@@ -2995,8 +2995,16 @@ static int32_t ty_prof_start_c(void) {
   if (ty_prof_running) return 1;
   ty_prof_stop_c();
   if (!ty_prof_ring) {
-    ty_prof_ring = (typrof_sample *)calloc(TY_PROF_MAX, sizeof(typrof_sample));
-    if (!ty_prof_ring) return 0;
+    /* Two threads can start the profiler at once; claim the ring with a
+       compare-and-swap and free the loser's allocation, so the pointer the
+       handler reads is published exactly once and never leaks. */
+    typrof_sample *fresh = (typrof_sample *)calloc(TY_PROF_MAX, sizeof(typrof_sample));
+    if (!fresh) return 0;
+    typrof_sample *expected = NULL;
+    if (!__atomic_compare_exchange_n(&ty_prof_ring, &expected, fresh, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+      free(fresh);
+    }
   }
   memset(ty_prof_ring, 0, (size_t)TY_PROF_MAX * sizeof(typrof_sample));
   __atomic_store_n(&ty_prof_taken, 0, __ATOMIC_RELAXED);

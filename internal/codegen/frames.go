@@ -459,7 +459,19 @@ func copyTempExempt(s string, eq, end int, name string, named map[string]bool) b
 	if idx := strings.Index(s[end:], frameStmtEnd); idx >= 0 && last > end+idx {
 		return false
 	}
-	return !regionBreaksExemption(s[end:last], src, name)
+	// The final use's own continuation is part of the region: a reseat or a
+	// call grammatically inside it (a comma operand, a later argument) is
+	// past the last occurrence but can still run before the temp is loaded
+	// (C leaves operand order unspecified). Extend to the next ';' or the
+	// statement-end marker, whichever comes first.
+	ext := len(s) - last
+	if i := strings.IndexByte(s[last:], ';'); i >= 0 && i < ext {
+		ext = i
+	}
+	if i := strings.Index(s[last:], frameStmtEnd); i >= 0 && i < ext {
+		ext = i
+	}
+	return !regionBreaksExemption(s[end:last+ext], src, name)
 }
 
 // simpleCopySource strips casts and wrapping parentheses from an initializer
@@ -579,9 +591,14 @@ func regionBreaksExemption(region, src, name string) bool {
 		for k < len(region) && (region[k] == ' ' || region[k] == '\t' || region[k] == '\n') {
 			k++
 		}
+		// A comment between the callee and its '(' is not skipped around:
+		// the scan cannot tell what it hides, so it breaks the exemption.
+		if k+1 < len(region) && region[k:k+2] == "/*" {
+			return true
+		}
 		if k < len(region) && region[k] == '(' {
 			switch word {
-			case "ty_npe_msg", "ty_aioobe", "if", "while", "for", "switch", "sizeof", "return":
+			case "ty_npe_msg", "ty_aioobe", "if", "switch", "sizeof", "return":
 			default:
 				return true
 			}
@@ -591,7 +608,7 @@ func regionBreaksExemption(region, src, name string) bool {
 	for _, w := range []string{src, name} {
 		for _, at := range wordOccurrences(region, w) {
 			p := at
-			for p > 0 && (region[p-1] == ' ' || region[p-1] == '\t') {
+			for p > 0 && (region[p-1] == ' ' || region[p-1] == '\t' || region[p-1] == '\n') {
 				p--
 			}
 			if p >= 2 && (region[p-2:p] == "++" || region[p-2:p] == "--") {
