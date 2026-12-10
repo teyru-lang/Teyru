@@ -23,9 +23,9 @@ var nativeQuicTable = registerNativeNet(map[string]nativeFn{
 		fn:    "ty_quic_err",
 		proto: "tystr *ty_quic_err(int64_t)",
 	},
-	"Quic.clientNew0(String,I,String,String,AJ)": {
+	"Quic.clientNew0(String,I,String,String,String,AJ)": {
 		fn:    "ty_quic_client_new",
-		proto: "int32_t ty_quic_client_new(tystr *, int32_t, tystr *, tystr *, tyarr *)",
+		proto: "int32_t ty_quic_client_new(tystr *, int32_t, tystr *, tystr *, tystr *, tyarr *)",
 	},
 	"Quic.serverNew0(String,I,String,String,AJ)": {
 		fn:    "ty_quic_server_new",
@@ -46,6 +46,18 @@ var nativeQuicTable = registerNativeNet(map[string]nativeFn{
 	"Quic.handshakeDone0(J)": {
 		fn:    "ty_quic_handshake_done",
 		proto: "int32_t ty_quic_handshake_done(int64_t)",
+	},
+	"Quic.earlyData0(J)": {
+		fn:    "ty_quic_early_data",
+		proto: "int32_t ty_quic_early_data(int64_t)",
+	},
+	"Quic.generation0(J)": {
+		fn:    "ty_quic_generation",
+		proto: "int32_t ty_quic_generation(int64_t)",
+	},
+	"Quic.migrate0(J)": {
+		fn:    "ty_quic_migrate",
+		proto: "int32_t ty_quic_migrate(int64_t)",
 	},
 	"Quic.openStream0(J,I,AJ)": {
 		fn:    "ty_quic_open_stream",

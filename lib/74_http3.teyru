@@ -11,11 +11,24 @@ package teyru
 // pattern, because this machine ships the libraries but no headers. TLS
 // 1.3 handshake, packet protection and congestion control are ngtcp2's;
 // ALPN offers exactly "h3"; the server answers address validation with a
-// Retry. What still does not work, because nothing here asks for it:
-// 0-RTT early data (no session resumption is wired), connection migration
-// (a connection is pinned to one UDP socket and peer address), and
-// client certificates. The client verifies the peer only when a trust
-// certificate path is given to Http3QuicFactory.client; with none it does
+// Retry on its first connection only (later connections are accepted
+// without one so a resumed client's 0-RTT data is not discarded; this
+// server issues no NEW_TOKENs -- the named loopback tradeoff in
+// tyrt_quic.c). Session resumption and 0-RTT are wired through
+// Http3QuicFactory.client(..., sessionFile): the client stores its
+// session ticket (PEM) and the server's 0-RTT transport parameters in
+// files derived from that path, offers the session on the next
+// connection and may send early data before the handshake completes;
+// earlyDataStatus() reports attempted/accepted/rejected/ticket.
+// Rejected early data is not retransmitted by this layer: ngtcp2
+// discards the early streams, and the factory then throws
+// Http3TransportException naming it, so the caller retries the request
+// on a new connection. Client connection migration is wired through
+// Http3QuicFactory.migrate() (a fresh local UDP socket; the server
+// follows the new source address, as t374's third request shows).
+// What still does not work: client certificates. The client verifies
+// the peer only when a trust certificate path is given to
+// Http3QuicFactory.client; with none it does
 // not verify, which is the loopback-test shape. When a library is absent
 // at run time the factory throws the IOException tyrt_quic.c names --
 // never a crash, never a faked connection -- and Http3TransportException
@@ -739,6 +752,23 @@ class Http3QpackEncoder {
     table.insert(name, value)
   }
 
+  /* True when inserting this entry would evict a dynamic-table entry
+     the decoder has not yet acknowledged (its absolute index is at
+     or above knownReceived). Such inserts stay literal instead, so
+     an in-flight header block can never name an evicted entry. */
+  private boolean insertWouldEvictUnacked(String name, String value) {
+    long sz = Http3DynamicTable.entrySize(new String[] { name, value })
+    if (table.capacity >= table.size + sz) return false
+    long freed = 0
+    for (int i = table.entries.size() - 1; i >= 0; i--) {
+      long abs = table.insertCount - 1 - i
+      if (abs >= knownReceived) return true
+      freed = freed + Http3DynamicTable.entrySize(table.entries.get(i))
+      if (table.capacity >= table.size - freed + sz) return false
+    }
+    return false
+  }
+
   /* Encodes one field section for the given stream and returns the
      header block. streamId is recorded so the peer's acknowledgment
      can advance knownReceived. */
@@ -757,7 +787,7 @@ class Http3QpackEncoder {
         if (staticExact(n, v) >= 0) continue
         if (table.findExact(n, v) >= 0) continue
         if (Http3DynamicTable.entrySize(new String[] { n, v }) <= table.capacity) {
-          insertEntry(n, v)
+          if (!insertWouldEvictUnacked(n, v)) insertEntry(n, v)
         }
       }
     }
@@ -822,11 +852,21 @@ class Http3QpackEncoder {
      knownReceived to one past the largest index the acknowledged
      section referenced; insert count increments advance it directly;
      stream cancellations forget a stream's references. */
+  /* A prefix integer that ends mid-instruction reports -1 with the
+     cursor advanced past the partial bytes; put it back so the
+     caller keeps the whole instruction as its retained tail. */
+  private long decodeOrReset(byte[] data, Http3Cursor c, int prefixBits, int save) {
+    long v = Http3PrefixInt.decode(data, c, prefixBits)
+    if (v == -1) c.p = save
+    return v
+  }
+
   public void applyDecoderStream(byte[] data, Http3Cursor c) {
     while (c.p < data.length) {
       int first = data[c.p] & 255
       if ((first & 128) != 0) {
-        long sid = Http3PrefixInt.decode(data, c, 7)
+        int save = c.p
+        long sid = decodeOrReset(data, c, 7, save)
         if (sid < 0) return
         long largest = -1
         for (int i = 0; i < streamRefs.size(); i++) {
@@ -838,7 +878,8 @@ class Http3QpackEncoder {
         }
         if (largest >= 0 && largest + 1 > knownReceived) knownReceived = largest + 1
       } else if ((first & 64) != 0) {
-        long sid = Http3PrefixInt.decode(data, c, 6)
+        int save = c.p
+        long sid = decodeOrReset(data, c, 6, save)
         if (sid < 0) return
         for (int i = streamRefs.size() - 1; i >= 0; i--) {
           if (streamRefs.get(i)[0] == sid) streamRefs.remove(i)
@@ -867,8 +908,9 @@ class Http3QpackEncoder {
    dynamic table and turns header blocks back into field lines. A block
    whose Required Insert Count is ahead of the inserts received is
    blocked in RFC terms; this decoder is driven synchronously by the
-   connection, which drains the encoder stream first, so a still-blocked
-   section is refused by name instead of being waited on. */
+   connection, which drains the encoder stream first and retries a
+   still-blocked section on a later pump, leaving its frame bytes
+   unconsumed meanwhile. */
 class Http3QpackDecoder {
   Http3DynamicTable table = new Http3DynamicTable()
   long capacityLimit = 0
@@ -877,11 +919,12 @@ class Http3QpackDecoder {
     capacityLimit = limit
   }
 
-  /* Encoder-stream instructions. Returns false when data ends
-     mid-instruction; the caller keeps the unconsumed tail and prepends
-     it to the next chunk, since a stream may deliver an instruction in
-     pieces. */
-  public boolean applyEncoderStream(byte[] data) {
+  /* Encoder-stream instructions. Returns the consumed byte count;
+     when data ends mid-instruction the count stops at that
+     instruction's start, and the caller keeps the unconsumed tail
+     and prepends it to the next chunk, since a stream may deliver
+     an instruction in pieces. */
+  public int applyEncoderStream(byte[] data) {
     Http3Cursor c = new Http3Cursor(0)
     while (c.p < data.length) {
       int save = c.p
@@ -922,13 +965,16 @@ class Http3QpackDecoder {
         }
       } catch (Http3Exception e) {
         // A truncated string at the tail is "wait for more", not a
-        // protocol error; distinguish by whether this read ran off the
-        // end (cursor at/past length) -- the strings above throw the
-        // same type for malformed Huffman, which must stay an error.
+        // protocol error: the string reader names that case, and
+        // malformed Huffman (a different message) stays an error.
+        if (e.getMessage().startsWith("truncated QPACK string")) {
+          c.p = save
+          break
+        }
         throw e
       }
     }
-    return c.p >= data.length
+    return c.p
   }
 
   private void insertOrThrow(String name, String value) {
@@ -972,7 +1018,10 @@ class Http3QpackDecoder {
 
   /* Decodes one header block. On return, out2[1] is the largest dynamic
      absolute index referenced (or -1), which the connection uses to
-     acknowledge the section on the decoder stream. */
+     acknowledge the section on the decoder stream. Returns null when
+     the section is legally blocked (its Required Insert Count is
+     ahead of the inserts received); the caller leaves the frame
+     bytes unconsumed and retries on a later pump. */
   public ArrayList<String[]> decode(byte[] block, long[] out2) {
     Http3Cursor c = new Http3Cursor(0)
     long encReq = Http3PrefixInt.decode(block, c, 8)
@@ -983,7 +1032,7 @@ class Http3QpackDecoder {
     if (delta < 0) throw new Http3Exception("truncated QPACK section prefix")
     long reqInsert = reconstructRequiredInsertCount(encReq)
     if (reqInsert > table.insertCount) {
-      throw new Http3TransportException("QPACK section blocked: needs insert count " + reqInsert + ", has " + table.insertCount)
+      return null
     }
     long largestRef = reqInsert == 0 ? -1 : reqInsert - 1
     long base = sign == 0 ? largestRef + delta + 1 : largestRef - delta - 1
@@ -1051,6 +1100,14 @@ interface Http3StreamFactory {
   Http3ByteStream openBidiStream()
   Http3ByteStream openUniStream()
   Http3ByteStream pollPeerStream()
+  /* How long a blocking call may wait for the peer before giving
+     up, in milliseconds. */
+  int timeoutMs()
+  /* Which underlying connection this factory currently serves: 0,
+     and incremented when a factory moves to a new connection (a
+     QUIC server entry taking its next client), so Http3Connection
+     can rebuild its per-connection stream and QPACK state. */
+  int generation()
 }
 
 /* The in-process stream: two objects cross-linked, each side's writes
@@ -1180,6 +1237,14 @@ final class Http3LoopbackFactory implements Http3StreamFactory {
     Http3ByteStream s = incoming.get(incomingIdx)
     incomingIdx++
     return s
+  }
+
+  public int generation() {
+    return 0
+  }
+
+  public int timeoutMs() {
+    return 5000
   }
 }
 
@@ -1343,6 +1408,7 @@ class Http3Connection {
   ArrayList<Http3StreamState> states = new ArrayList<Http3StreamState>()
   long goawayId = -1
   long maxPushId = -1
+  int factoryGen = 0
 
   public Http3Connection(Http3StreamFactory factory, boolean isServer) {
     this.factory = factory
@@ -1353,6 +1419,33 @@ class Http3Connection {
     decoder.setCapacityLimit(mine.qpackMaxTableCapacity)
     // RFC 9114 section 6.2.1: the control stream carries the stream
     // type first, then SETTINGS as its first frame.
+    controlOut = factory.openUniStream()
+    writeVarint(controlOut, 0x00)
+    writeFrame(controlOut, 0x04, settingsPayload(mine))
+    encoderOut = factory.openUniStream()
+    writeVarint(encoderOut, 0x02)
+    decoderOut = factory.openUniStream()
+    writeVarint(decoderOut, 0x03)
+    encoder.setCapacityLimit(peer.qpackMaxTableCapacity)
+    factoryGen = factory.generation()
+  }
+
+  /* The factory moved to a new underlying connection (a QUIC server
+     entry's next client): stream ids, QPACK tables and peer settings
+     from the old connection are meaningless on the new one, so build
+     fresh state and a fresh control stream, exactly as the
+     constructor does. */
+  private void resetForNewConnection() {
+    encoder = new Http3QpackEncoder()
+    decoder = new Http3QpackDecoder()
+    decoder.setCapacityLimit(mine.qpackMaxTableCapacity)
+    peer = new Http3Settings()
+    states = new ArrayList<Http3StreamState>()
+    goawayId = -1
+    maxPushId = -1
+    decoderStreamPending = new Http3ByteBuf()
+    encoderStreamRemainder = new Http3ByteBuf()
+    decoderStreamRemainderIn = new Http3ByteBuf()
     controlOut = factory.openUniStream()
     writeVarint(controlOut, 0x00)
     writeFrame(controlOut, 0x04, settingsPayload(mine))
@@ -1413,6 +1506,11 @@ class Http3Connection {
      must land before any header block that references it), then
      bidirectional ones. */
   public void pump() {
+    int genNow = factory.generation()
+    if (genNow != factoryGen) {
+      factoryGen = genNow
+      resetForNewConnection()
+    }
     Http3ByteStream fresh = factory.pollPeerStream()
     while (fresh != null) {
       // Bit 1 set means unidirectional (RFC 9000 section 2.1, named
@@ -1473,17 +1571,21 @@ class Http3Connection {
       all.putBytes(encoderStreamRemainder.toByteArray())
       all.putBytes(st.in.take(st.in.available()))
       byte[] data = all.toByteArray()
-      // applyEncoderStream consumes whole instructions; a truncated
-      // tail instruction surfaces as a truncated-string error from the
-      // string reader, so feed it and keep the remainder logic simple:
-      // the decoder throws Http3Exception on genuinely bad bytes, and
-      // this loopback delivers whole chunks at a time.
-      decoder.applyEncoderStream(data)
+      // applyEncoderStream consumes whole instructions and reports
+      // the consumed count; keep any partial-instruction tail and
+      // prepend it to the next chunk.
+      int consumed = decoder.applyEncoderStream(data)
       encoderStreamRemainder = new Http3ByteBuf()
+      encoderStreamRemainder.putBytes(data, consumed, data.length - consumed)
     } else if (st.uniType == 0x03) {
-      byte[] data = st.in.take(st.in.available())
+      Http3ByteBuf all = new Http3ByteBuf()
+      all.putBytes(decoderStreamRemainderIn.toByteArray())
+      all.putBytes(st.in.take(st.in.available()))
+      byte[] data = all.toByteArray()
       Http3Cursor c = new Http3Cursor(0)
       encoder.applyDecoderStream(data, c)
+      decoderStreamRemainderIn = new Http3ByteBuf()
+      decoderStreamRemainderIn.putBytes(data, c.p, data.length - c.p)
     } else if (st.uniType == 0x00) {
       processControl(st)
     }
@@ -1562,6 +1664,7 @@ class Http3Connection {
         for (int i = 0; i < payloadLen; i++) block[i] = avail[payloadOff + i]
         long[] info = new long[2]
         ArrayList<String[]> section = decoder.decode(block, info)
+        if (section == null) break
         boolean trailers = st.sawData
         if (isServer) st.request.absorb(section, trailers)
         else st.response.absorb(section, trailers)
@@ -1584,6 +1687,9 @@ class Http3Connection {
       p = payloadOff + payloadLen
     }
     if (p > 0) st.in.skip(p)
+    if (st.fin &&!st.resetSeen && avail.length > p) {
+      throw new Http3TransportException("stream " + st.stream.id() + " ended mid-frame")
+    }
     if (st.fin && st.sawHeaders &&!st.resetSeen &&!st.handled) {
       if (isServer) st.requestDone = true
       else {
@@ -1671,6 +1777,8 @@ class Http3Client {
     if (st == null || st.response == null) {
       throw new Http3TransportException("no response stream " + streamId)
     }
+    long timeoutMs = conn.factory.timeoutMs()
+    long deadline = System.currentTimeMillis() + timeoutMs
     while (!st.responseDone) {
       conn.pump()
       if (st.resetSeen) {
@@ -1679,11 +1787,8 @@ class Http3Client {
       if (!st.responseDone && st.fin) {
         throw new Http3TransportException("response stream " + streamId + " ended before a complete response")
       }
-      if (!st.responseDone) {
-        // The loopback/nonblocking transport made no progress to wait
-        // on; a blocking factory would park in read instead. Refuse by
-        // name rather than spin.
-        throw new Http3TransportException("response stream " + streamId + " incomplete and transport made no progress")
+      if (!st.responseDone && System.currentTimeMillis() >= deadline) {
+        throw new Http3TransportException("response stream " + streamId + " incomplete after " + timeoutMs + " ms")
       }
     }
     return st.response
@@ -1792,7 +1897,7 @@ final class Quic {
   public static String err0(long id) {
     throw new IllegalStateException("Quic.err0 is implemented in C")
   }
-  public static int clientNew0(String host, int port, String sni, String trust, long[] out) {
+  public static int clientNew0(String host, int port, String sni, String trust, String sessionFile, long[] out) {
     throw new IllegalStateException("Quic.clientNew0 is implemented in C")
   }
   public static int serverNew0(String host, int port, String cert, String key, long[] out) {
@@ -1809,6 +1914,15 @@ final class Quic {
   }
   public static int handshakeDone0(long id) {
     throw new IllegalStateException("Quic.handshakeDone0 is implemented in C")
+  }
+  public static int earlyData0(long id) {
+    throw new IllegalStateException("Quic.earlyData0 is implemented in C")
+  }
+  public static int generation0(long id) {
+    throw new IllegalStateException("Quic.generation0 is implemented in C")
+  }
+  public static int migrate0(long id) {
+    throw new IllegalStateException("Quic.migrate0 is implemented in C")
   }
   public static int openStream0(long id, int uni, long[] out) {
     throw new IllegalStateException("Quic.openStream0 is implemented in C")
@@ -1929,20 +2043,63 @@ final class Http3QuicFactory implements Http3StreamFactory {
   int ioTimeoutMs = 5000
   ArrayList<Http3QuicStream> localStreams = new ArrayList<Http3QuicStream>()
   ArrayList<Http3QuicStream> peerStreams = new ArrayList<Http3QuicStream>()
+  int seenGen = 0
+  boolean genReset = false
 
   private Http3QuicFactory(long connId) {
     connIdValue = connId
   }
 
   public static Http3QuicFactory client(String host, int port) {
-    return client(host, port, null, null)
+    return client(host, port, null, null, null)
   }
 
   public static Http3QuicFactory client(String host, int port, String sni, String trust) {
+    return client(host, port, sni, trust, null)
+  }
+
+  /* With a session file the client persists its session ticket there
+     (and the server's 0-RTT transport parameters in sessionFile +
+     ".tp"), offers the session on the next connection and may send
+     early data before the handshake completes. A missing file is a
+     first connection. earlyDataStatus() then reports, by bit:
+     1 attempted, 2 accepted, 4 rejected, 8 ticket stored. */
+  public static Http3QuicFactory client(String host, int port, String sni, String trust, String sessionFile) {
     long[] out = new long[1]
-    int r = Quic.clientNew0(host, port, sni, trust, out)
+    int r = Quic.clientNew0(host, port, sni, trust, sessionFile, out)
     if (r < 0) throw new IOException(Quic.lastErr0())
     return new Http3QuicFactory(out[0])
+  }
+
+  public int earlyDataStatus() {
+    return Quic.earlyData0(connIdValue)
+  }
+
+  /* Client migration to a fresh local UDP socket (a new ephemeral
+     port, same peer): the connection continues on the new path
+     (ngtcp2_conn_initiate_immediate_migration; the peer follows the
+     new source address). Only a client whose handshake completed
+     can migrate; the C side refuses by name otherwise. */
+  public void migrate() {
+    int r = Quic.migrate0(connIdValue)
+    if (r < 0) throw new Http3TransportException(Quic.err0(connIdValue))
+  }
+
+  /* The C generation, with its side effect: when the server entry
+     has retired one connection for the next client, this factory's
+     stream lists belong to the retired connection and are dropped,
+     and genReset tells pollPeerStream to stop before handing out a
+     stream from the new connection (Http3Connection rebuilds its
+     state on the next pump, before any of those bytes are read). */
+  public int generation() {
+    int g = Quic.generation0(connIdValue)
+    if (g != seenGen) {
+      seenGen = g
+      localStreams = new ArrayList<Http3QuicStream>()
+      peerStreams = new ArrayList<Http3QuicStream>()
+      genReset = true
+    }
+    return g
   }
 
   public static Http3QuicFactory server(String host, int port, String cert, String key) {
@@ -1960,6 +2117,10 @@ final class Http3QuicFactory implements Http3StreamFactory {
 
   public void setIoTimeoutMs(int ms) {
     ioTimeoutMs = ms
+  }
+
+  public int timeoutMs() {
+    return ioTimeoutMs
   }
 
   private void checkCode(int r) {
@@ -1999,7 +2160,11 @@ final class Http3QuicFactory implements Http3StreamFactory {
 
   private void materializePending() {
     if (closed || shut) return
-    if (Quic.handshakeDone0(connIdValue) == 0) return
+    int early = Quic.earlyData0(connIdValue)
+    if ((early & 4) != 0 && (early & 1) != 0) {
+      throw new Http3TransportException("QUIC 0-RTT early data was rejected by the server and this connection does not retransmit it; retry the request on a new connection")
+    }
+    if (Quic.handshakeDone0(connIdValue) == 0 && (early & 1) == 0) return
     for (int i = 0; i < localStreams.size(); i++) {
       Http3QuicStream s = localStreams.get(i)
       if (s.streamId >= 0) continue
@@ -2070,6 +2235,11 @@ final class Http3QuicFactory implements Http3StreamFactory {
 
   public Http3ByteStream pollPeerStream() {
     if (shut) throw new Http3TransportException("QUIC connection shut down")
+    generation()
+    if (genReset) {
+      genReset = false
+      return null
+    }
     Http3QuicStream p = nextPeerNative()
     if (p != null) return p
     long deadline = System.currentTimeMillis() + ioTimeoutMs
@@ -2079,6 +2249,11 @@ final class Http3QuicFactory implements Http3StreamFactory {
       materializePending()
       int flags = Quic.pump0(connIdValue, 25)
       checkCode(flags)
+      generation()
+      if (genReset) {
+        genReset = false
+        return null
+      }
       materializePending()
       p = nextPeerNative()
       if (p != null) return p

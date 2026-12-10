@@ -40,6 +40,47 @@
  * validation Retry is answered from the same seat, with a token from
  * ngtcp2_crypto_generate_retry_token2 (secret fixed in this file, a
  * loopback-grade choice -- a public server would rotate it).
+ *
+ * Session resumption and 0-RTT, the upstream ossl examples' shape
+ * (examples/tls_client_context_ossl.cc, tls_client_session_ossl.cc,
+ * client.cc, tls_server_context_ossl.cc in ngtcp2 1.22): a client given
+ * a session file path loads the PEM SSL_SESSION stored there (if any),
+ * enables QUIC early data on its SSL object, and decodes the stored
+ * 0-RTT transport parameters (ngtcp2_conn_decode_and_set_0rtt_transport_params,
+ * kept in "<session>.tp" beside the PEM) so ngtcp2 installs 0-RTT keys
+ * and the Teyru side may open streams before the handshake completes.
+ * SSL_CTX_sess_set_new_cb writes each new session ticket back to the
+ * session file, and the handshake-completed callback re-encodes the
+ * transport parameters. The server shares one SSL_CTX across the
+ * sequential connections its entry serves (so its ticket keys survive),
+ * sets SSL_CTX_set_max_early_data to UINT32_MAX, and installs the
+ * session-ticket generate/decrypt callbacks that pin the negotiated
+ * version in the ticket appdata. Early-data acceptance is OpenSSL's
+ * verdict (SSL_get_early_data_status); on rejection this file calls
+ * ngtcp2_conn_tls_early_data_rejected, which discards the early
+ * streams in ngtcp2 -- lib/74 then refuses by name instead of
+ * retransmitting (see its header). SSL_set_quic_tls_early_data_enabled
+ * exists only in OpenSSL's own QUIC TLS API (3.5; the quictls lineage
+ * names it too), so it is resolved optionally: without it a client
+ * still resumes with a PSK but never offers early data.
+ *
+ * A server entry serves connections sequentially: a new Initial whose
+ * SCID is not the current connection's peer SCID retires that
+ * connection (keeping socket and SSL_CTX) and takes the new one. Retry
+ * is answered only for the entry's first connection; later ones are
+ * accepted without it, because a Retry would discard the client's
+ * 0-RTT data and this server issues no NEW_TOKEN address tokens -- the
+ * loopback-tradeoff counterpart of the fixed Retry secret above.
+ * For the same reason the server sets SSL_OP_NO_ANTI_REPLAY (as
+ * upstream's ossl server does): with anti-replay on, OpenSSL redeems
+ * tickets from its stateful cache instead of the stateless decrypt
+ * callback this server implements, and early data is refused.
+ *
+ * Client migration (ty_quic_migrate) swaps the connection's UDP
+ * socket for a fresh ephemeral one and calls
+ * ngtcp2_conn_initiate_immediate_migration; the server side needs no
+ * code beyond what it already does (it re-reads the peer address
+ * from every packet), and t374's third request proves the pair.
  */
 #include "tyrt.h"
 
@@ -72,6 +113,8 @@ typedef struct ngtcp2_crypto_ossl_ctx ngtcp2_crypto_ossl_ctx;
 typedef struct SSL SSL;
 typedef struct SSL_CTX SSL_CTX;
 typedef struct SSL_METHOD SSL_METHOD;
+typedef struct SSL_SESSION SSL_SESSION;
+typedef struct BIO BIO;
 
 typedef int64_t tyq_ssize;
 typedef uint64_t tyq_tstamp;
@@ -412,6 +455,14 @@ typedef int (*tyq_set_stream_ud_fn)(ngtcp2_conn *conn, int64_t stream_id,
 typedef int (*tyq_get_bool_fn)(ngtcp2_conn *conn);
 typedef tyq_tstamp (*tyq_get_expiry_fn)(ngtcp2_conn *conn);
 typedef int (*tyq_handle_expiry_fn)(ngtcp2_conn *conn, tyq_tstamp ts);
+typedef tyq_ssize (*tyq_encode_0rtt_tp_fn)(ngtcp2_conn *conn, uint8_t *dest,
+                                          size_t destlen);
+typedef int (*tyq_decode_0rtt_tp_fn)(ngtcp2_conn *conn, const uint8_t *data,
+                                    size_t datalen);
+typedef int (*tyq_conn_rejected_fn)(ngtcp2_conn *conn);
+typedef uint32_t (*tyq_conn_version_fn)(ngtcp2_conn *conn);
+typedef int (*tyq_initiate_migration_fn)(ngtcp2_conn *conn, const tyq_path *path,
+                                         tyq_tstamp ts);
 typedef int (*tyq_extend_stream_offset_fn)(ngtcp2_conn *conn, int64_t stream_id,
                                            uint64_t datalen);
 typedef void (*tyq_extend_offset_fn)(ngtcp2_conn *conn, uint64_t datalen);
@@ -465,6 +516,32 @@ typedef int (*tyq_alpn_select_fn)(SSL *ssl, unsigned char **out, unsigned char *
 typedef void (*tyq_ssl_set_state_fn)(SSL *ssl);
 typedef void (*tyq_ssl_ctx_set_verify_fn)(SSL_CTX *ctx, int mode, void *callback);
 typedef int (*tyq_ssl_ctx_set_sid_fn)(SSL_CTX *ctx, const unsigned char *sid, int len);
+typedef void *(*tyq_ssl_get_app_data_fn)(SSL *ssl, int index);
+typedef int (*tyq_ssl_set_session_fn)(SSL *ssl, SSL_SESSION *session);
+typedef void (*tyq_ssl_session_free_fn)(SSL_SESSION *session);
+typedef uint32_t (*tyq_ssl_session_max_early_fn)(SSL_SESSION *session);
+typedef int (*tyq_ssl_set_quic_early_fn)(SSL *ssl, int enabled);
+typedef int (*tyq_ssl_get_early_status_fn)(SSL *ssl);
+typedef int (*tyq_new_session_cb_fn)(SSL *ssl, SSL_SESSION *session);
+typedef void (*tyq_ctx_sess_new_fn)(SSL_CTX *ctx, tyq_new_session_cb_fn cb);
+typedef BIO *(*tyq_bio_new_file_fn)(const char *filename, const char *mode);
+typedef int (*tyq_bio_free_fn)(BIO *bio);
+typedef int (*tyq_pem_write_session_fn)(BIO *bio, SSL_SESSION *session);
+typedef SSL_SESSION *(*tyq_pem_read_session_fn)(BIO *bio, SSL_SESSION **session,
+                                                int cb, void *u);
+typedef int (*tyq_ctx_set_max_early_fn)(SSL_CTX *ctx, uint32_t max_early_data);
+typedef int (*tyq_gen_ticket_fn)(SSL *ssl, void *arg);
+typedef int (*tyq_decrypt_ticket_fn)(SSL *ssl, SSL_SESSION *session,
+                                     const unsigned char *keyname,
+                                     size_t keynamelen, int status, void *arg);
+typedef int (*tyq_ctx_set_ticket_cb_fn)(SSL_CTX *ctx, tyq_gen_ticket_fn gen_cb,
+                                        tyq_decrypt_ticket_fn dec_cb, void *arg);
+typedef SSL_SESSION *(*tyq_ssl_get0_session_fn)(SSL *ssl);
+typedef int (*tyq_session_set1_appdata_fn)(SSL_SESSION *session, const void *data,
+                                           size_t len);
+typedef int (*tyq_session_get0_appdata_fn)(SSL_SESSION *session, void **data,
+                                           size_t *len);
+typedef uint64_t (*tyq_ctx_set_options_fn)(SSL_CTX *ctx, uint64_t options);
 
 static tyq_settings_default_fn q_settings_default;
 static tyq_tp_default_fn q_tp_default;
@@ -492,6 +569,13 @@ static tyq_strerror_fn q_strerror;
 static tyq_ccerr_default_fn q_ccerr_default;
 static tyq_get_tls_alert_fn q_tls_alert;
 static tyq_get_ccerr_fn q_get_ccerr;
+static tyq_encode_0rtt_tp_fn q_encode_0rtt_tp;
+static tyq_decode_0rtt_tp_fn q_decode_0rtt_tp;
+static tyq_conn_rejected_fn q_conn_tls_early_rejected_call;
+static tyq_conn_rejected_fn q_conn_get_tls_early_rejected;
+static tyq_conn_version_fn q_get_client_chosen_version;
+static tyq_conn_version_fn q_get_negotiated_version;
+static tyq_initiate_migration_fn q_initiate_immediate_migration;
 
 static void *q_crypto_client_initial_cb;
 static void *q_crypto_recv_client_initial_cb;
@@ -539,6 +623,27 @@ static tyq_ssl_set_state_fn q_ssl_set_connect_state;
 static tyq_ssl_set_state_fn q_ssl_set_accept_state;
 static tyq_ssl_ctx_set_verify_fn q_ssl_ctx_set_verify;
 static tyq_ssl_ctx_set_sid_fn q_ssl_ctx_set_sid_ctx;
+/* Optional OpenSSL session/early-data slice: resolved with
+   ty_quic_symbol_opt so a build without (say) the QUIC early-data
+   entry point still loads QUIC, and only the session paths that need
+   a missing symbol refuse, by name. */
+static tyq_ssl_get_app_data_fn q_ssl_get_app_data;
+static tyq_ssl_set_session_fn q_ssl_set_session;
+static tyq_ssl_session_free_fn q_ssl_session_free;
+static tyq_ssl_session_max_early_fn q_ssl_session_max_early;
+static tyq_ssl_set_quic_early_fn q_ssl_set_quic_early;
+static tyq_ssl_get_early_status_fn q_ssl_get_early_status;
+static tyq_ctx_sess_new_fn q_ctx_sess_set_new;
+static tyq_bio_new_file_fn q_bio_new_file;
+static tyq_bio_free_fn q_bio_free;
+static tyq_pem_write_session_fn q_pem_write_session;
+static tyq_pem_read_session_fn q_pem_read_session;
+static tyq_ctx_set_max_early_fn q_ctx_set_max_early;
+static tyq_ctx_set_ticket_cb_fn q_ctx_set_ticket_cb;
+static tyq_ssl_get0_session_fn q_ssl_get0_session;
+static tyq_session_set1_appdata_fn q_session_set1_ticket_appdata;
+static tyq_session_get0_appdata_fn q_session_get0_ticket_appdata;
+static tyq_ctx_set_options_fn q_ctx_set_options;
 
 #define TYQ_PROTO_VER_V1 0x00000001u
 /* The callbacks version handed to the versioned constructors. V2, not V3:
@@ -565,13 +670,34 @@ static tyq_ssl_ctx_set_sid_fn q_ssl_ctx_set_sid_ctx;
 #define TYQ_ERR_CALLBACK_FAILURE (-502)
 #define TYQ_STREAM_DATA_FLAG_FIN 0x01u
 #define TYQ_WRITE_STREAM_FLAG_FIN 0x02u
-#define TYQ_PKT_INITIAL 0u
+#define TYQ_PKT_INITIAL 0x10u
 #define TYQ_TOKEN_TYPE_RETRY 1
 #define TYQ_SSL_FILETYPE_PEM 1
 #define TYQ_SSL_CTRL_SET_TLSEXT_HOSTNAME 55
 #define TYQ_SSL_CTRL_SET_TLSEXT_HOSTNAME_LARG 0
 #define TYQ_SSL_TLSEXT_ERR_OK 0
 #define TYQ_SSL_VERIFY_PEER 0x01
+/* OpenSSL session-cache and early-data constants (ssl.h). */
+#define TYQ_SSL_CTRL_SET_SESS_CACHE_MODE 44
+#define TYQ_SSL_SESS_CACHE_CLIENT 0x0001
+#define TYQ_SSL_SESS_CACHE_NO_INTERNAL 0x0300
+#define TYQ_SSL_EARLY_DATA_ACCEPTED 2
+#define TYQ_TICKET_SUCCESS 5
+#define TYQ_TICKET_SUCCESS_RENEW 6
+#define TYQ_TICKET_RETURN_IGNORE 1
+#define TYQ_TICKET_RETURN_IGNORE_RENEW 2
+#define TYQ_TICKET_RETURN_USE 3
+#define TYQ_TICKET_RETURN_USE_RENEW 4
+/* SSL_OP_NO_ANTI_REPLAY (ssl.h SSL_OP_BIT(24)). */
+#define TYQ_SSL_OP_NO_ANTI_REPLAY 0x01000000u
+
+/* Early-data status bits, shared with lib/74_http3.teyru. */
+enum {
+  TYQ_EARLY_ATTEMPTED = 1,
+  TYQ_EARLY_ACCEPTED = 2,
+  TYQ_EARLY_REJECTED = 4,
+  TYQ_EARLY_TICKET = 8
+};
 
 /* Pump result bits, shared with lib/74_http3.teyru. */
 enum {
@@ -587,6 +713,11 @@ enum { TYQ_ST_DATA = 1, TYQ_ST_FIN = 2, TYQ_ST_RESET = 4 };
 static char ty_quic_global_err[512];
 static int ty_quic_load_tried;
 static int ty_quic_loaded;
+/* One lock for the lazy library load (the tried/loaded flags and the
+   global error text they publish together) and for the connection
+   registry below: a second thread must never see tried-but-not-loaded,
+   nor read the registry array while it is being reallocated. */
+static typlat_mutex ty_quic_lock = TYPLAT_MUTEX_INITIALIZER;
 
 /* ---- registries ---------------------------------------------------------- */
 
@@ -642,6 +773,19 @@ struct tyq_conn {
   size_t saved_tokenlen;
   tyq_cid saved_odcid;
   int saved_odcid_present;
+  char *session_file;
+  char *tp_file;
+  int session_loaded;
+  int early_possible;
+  int early_attempted;
+  int early_accepted;
+  int early_rejected_flag;
+  int ticket_seen;
+  int tp_written;
+  int served_once;
+  tyq_cid peer_scid;
+  int peer_scid_present;
+  int generation;
 };
 
 static tyq_conn **ty_quic_conns;
@@ -651,7 +795,18 @@ static void ty_quic_set_err(char *dst, const char *msg) {
   snprintf(dst, 512, "%s", msg && *msg ? msg : "quic error");
 }
 
+static tyq_conn *ty_quic_conn_of_unlocked(int64_t id);
+
+/* A registry read: takes the lock so it cannot race the array
+   reallocation in ty_quic_conn_new_entry. */
 static tyq_conn *ty_quic_conn_of(int64_t id) {
+  typlat_mutex_lock(&ty_quic_lock);
+  tyq_conn *c = ty_quic_conn_of_unlocked(id);
+  typlat_mutex_unlock(&ty_quic_lock);
+  return c;
+}
+
+static tyq_conn *ty_quic_conn_of_unlocked(int64_t id) {
   if (id <= 0 || id > ty_quic_nconn) return NULL;
   return ty_quic_conns[id - 1];
 }
@@ -700,15 +855,41 @@ static tyq_stream *ty_quic_stream_find_or_new(tyq_conn *c, int64_t stream_id) {
   return ty_quic_stream_new(c, stream_id);
 }
 
-static int ty_quic_buf_append(uint8_t **buf, size_t *len, const uint8_t *data,
-                              size_t n) {
+/* Buffered stream bytes are capped at the connection flow-control
+   window this layer advertises (initial_max_data, 64 MiB; see
+   ty_quic_fill_params). Beyond it the append fails loudly (-2)
+   instead of growing without bound while the reader lags; -1 is
+   out of memory. The consumers compact consumed bytes out after
+   each read and each send, so the length passed in is always the
+   unconsumed count; the wrapper below passes a zero prefix. */
+#define TYQ_MAX_BUFFERED (64u * 1024 * 1024)
+
+static int ty_quic_buf_append_pos(uint8_t **buf, size_t *len, size_t pos,
+                              const uint8_t *data, size_t n) {
   if (n == 0) return 0;
+  size_t used = *len > pos ? *len - pos : 0;
+  if (used >= TYQ_MAX_BUFFERED || n > (size_t)TYQ_MAX_BUFFERED - used) {
+    snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
+             "QUIC stream buffer limit exceeded");
+    return -2;
+  }
+  if (n > (size_t)-1 - *len) return -1;
   uint8_t *nb = (uint8_t *)realloc(*buf, *len + n);
-  if (!nb) return -1;
+  if (!nb) {
+    snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "out of memory");
+    return -1;
+  }
   memcpy(nb + *len, data, n);
   *buf = nb;
   *len += n;
   return 0;
+}
+
+/* The append every caller uses: with the compaction above, the
+   unconsumed count is the buffer length, so the prefix is zero. */
+static int ty_quic_buf_append(uint8_t **buf, size_t *len, const uint8_t *data,
+                              size_t n) {
+  return ty_quic_buf_append_pos(buf, len, 0, data, n);
 }
 
 static void ty_quic_note_peer_stream(tyq_conn *c, int64_t stream_id) {
@@ -766,7 +947,10 @@ static int ty_quic_alpn_select(SSL *ssl, unsigned char **out, unsigned char *out
   }
   return 2; /* SSL_TLSEXT_ERR_ALERT_FATAL */
 }
-static int ty_quic_load(void) {
+/* Runs under ty_quic_lock (see the wrapper below): the tried flag,
+   the loaded flag, and the global error text are published together,
+   so a second thread never sees tried-but-not-loaded. */
+static int ty_quic_load_locked(void) {
   if (ty_quic_loaded) return 0;
   if (ty_quic_load_tried) return -1;
   ty_quic_load_tried = 1;
@@ -850,6 +1034,20 @@ static int ty_quic_load(void) {
       ty_quic_symbol(h, "ngtcp2_ccerr_default", (void **)&q_ccerr_default) < 0 ||
       ty_quic_symbol(h, "ngtcp2_conn_get_tls_alert", (void **)&q_tls_alert) < 0 ||
       ty_quic_symbol(h, "ngtcp2_conn_get_ccerr", (void **)&q_get_ccerr) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_encode_0rtt_transport_params",
+                     (void **)&q_encode_0rtt_tp) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_decode_and_set_0rtt_transport_params",
+                     (void **)&q_decode_0rtt_tp) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_tls_early_data_rejected",
+                     (void **)&q_conn_tls_early_rejected_call) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_get_tls_early_data_rejected",
+                     (void **)&q_conn_get_tls_early_rejected) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_get_client_chosen_version",
+                     (void **)&q_get_client_chosen_version) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_get_negotiated_version",
+                     (void **)&q_get_negotiated_version) < 0 ||
+      ty_quic_symbol(h, "ngtcp2_conn_initiate_immediate_migration",
+                     (void **)&q_initiate_immediate_migration) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_client_initial_cb",
                      &q_crypto_client_initial_cb) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_recv_client_initial_cb",
@@ -923,6 +1121,35 @@ static int ty_quic_load(void) {
       ty_quic_symbol(hk, "ERR_reason_error_string", (void **)&q_err_string) < 0) {
     return -1;
   }
+  /* The session/0-RTT OpenSSL slice is optional at load (see the
+     declarations): a missing entry point disables only the paths
+     that need it, which check and refuse by name. */
+  ty_quic_symbol_opt(hs, "SSL_get_ex_data", (void **)&q_ssl_get_app_data);
+  ty_quic_symbol_opt(hs, "SSL_set_session", (void **)&q_ssl_set_session);
+  ty_quic_symbol_opt(hs, "SSL_SESSION_free", (void **)&q_ssl_session_free);
+  ty_quic_symbol_opt(hs, "SSL_SESSION_get_max_early_data",
+                     (void **)&q_ssl_session_max_early);
+  ty_quic_symbol_opt(hs, "SSL_set_quic_tls_early_data_enabled",
+                     (void **)&q_ssl_set_quic_early);
+  ty_quic_symbol_opt(hs, "SSL_get_early_data_status",
+                     (void **)&q_ssl_get_early_status);
+  ty_quic_symbol_opt(hs, "SSL_CTX_sess_set_new_cb", (void **)&q_ctx_sess_set_new);
+  ty_quic_symbol_opt(hk, "BIO_new_file", (void **)&q_bio_new_file);
+  ty_quic_symbol_opt(hk, "BIO_free", (void **)&q_bio_free);
+  ty_quic_symbol_opt(hs, "PEM_write_bio_SSL_SESSION",
+                     (void **)&q_pem_write_session);
+  ty_quic_symbol_opt(hs, "PEM_read_bio_SSL_SESSION", (void **)&q_pem_read_session);
+  ty_quic_symbol_opt(hs, "SSL_CTX_set_max_early_data",
+                     (void **)&q_ctx_set_max_early);
+  ty_quic_symbol_opt(hs, "SSL_CTX_set_session_ticket_cb",
+                     (void **)&q_ctx_set_ticket_cb);
+  /* SSL_get0_session is a macro for SSL_get_session in ssl.h. */
+  ty_quic_symbol_opt(hs, "SSL_get_session", (void **)&q_ssl_get0_session);
+  ty_quic_symbol_opt(hs, "SSL_SESSION_set1_ticket_appdata",
+                     (void **)&q_session_set1_ticket_appdata);
+  ty_quic_symbol_opt(hs, "SSL_SESSION_get0_ticket_appdata",
+                     (void **)&q_session_get0_ticket_appdata);
+  ty_quic_symbol_opt(hs, "SSL_CTX_set_options", (void **)&q_ctx_set_options);
   if (q_ossl_init() != 0) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
              "QUIC library not found: ngtcp2_crypto_ossl_init failed");
@@ -931,6 +1158,13 @@ static int ty_quic_load(void) {
   ty_quic_loaded = 1;
   return 0;
 #endif
+}
+
+static int ty_quic_load(void) {
+  typlat_mutex_lock(&ty_quic_lock);
+  int rv = ty_quic_load_locked();
+  typlat_mutex_unlock(&ty_quic_lock);
+  return rv;
 }
 
 /* The bytes of a Teyru string as a C string, or NULL (same rule as
@@ -997,8 +1231,122 @@ static int ty_quic_handshake_completed_cb(ngtcp2_conn *conn, void *user_data) {
   if (c) {
     c->handshake_seen = 1;
     c->events |= TYQ_EV_HANDSHAKE;
+    if (!c->is_server && c->session_file) {
+      /* Persist the transport parameters a later connection needs to
+         offer 0-RTT (the upstream client's handshake_completed). */
+      if (!c->tp_written && q_encode_0rtt_tp && c->tp_file) {
+        uint8_t buf[512];
+        tyq_ssize n = q_encode_0rtt_tp(conn, buf, sizeof buf);
+        if (n > 0) {
+          FILE *f = fopen(c->tp_file, "wb");
+          if (f) {
+            if (fwrite(buf, 1, (size_t)n, f) == (size_t)n) c->tp_written = 1;
+            fclose(f);
+          }
+        }
+      }
+      /* OpenSSL reports early-data acceptance only now (after the
+         handshake), so ask it and, on rejection, tell ngtcp2 to
+         discard the early streams -- the upstream ossl shape. */
+      if (c->early_attempted && !c->early_accepted &&
+          !c->early_rejected_flag && q_ssl_get_early_status && c->ssl) {
+        if (q_ssl_get_early_status(c->ssl) == TYQ_SSL_EARLY_DATA_ACCEPTED) {
+          c->early_accepted = 1;
+        } else {
+          q_conn_tls_early_rejected_call(conn);
+        }
+      }
+    }
   }
   return 0;
+}
+
+static int ty_quic_early_rejected_cb(ngtcp2_conn *conn, void *user_data) {
+  tyq_conn *c = (tyq_conn *)user_data;
+  (void)conn;
+  if (c) {
+    c->early_rejected_flag = 1;
+    c->events |= TYQ_EV_HANDSHAKE;
+  }
+  return 0;
+}
+
+/* SSL_CTX_sess_set_new_cb: persist each new session ticket as PEM,
+   overwriting any previous one (the upstream ossl client's shape).
+   The SSL object's app data is this file's conn_ref, whose user_data
+   is the registry entry holding the session file path. */
+static int ty_quic_new_session_cb(SSL *ssl, SSL_SESSION *session) {
+  if (!q_ssl_get_app_data || !q_bio_new_file || !q_bio_free ||
+      !q_pem_write_session) {
+    return 0;
+  }
+  tyq_crypto_conn_ref *ref =
+      (tyq_crypto_conn_ref *)q_ssl_get_app_data(ssl, 0);
+  tyq_conn *c = ref ? (tyq_conn *)ref->user_data : NULL;
+  if (!c || !c->session_file) return 0;
+  BIO *bio = q_bio_new_file(c->session_file, "w");
+  if (!bio) return 0;
+  if (q_pem_write_session(bio, session) == 1) c->ticket_seen = 1;
+  q_bio_free(bio);
+  return 0;
+}
+
+/* Server session-ticket callbacks (the upstream ossl server's shape):
+   generation pins the negotiated QUIC version in the ticket appdata;
+   decryption uses the ticket only when that version is the one this
+   connection's client chose. */
+static int ty_quic_gen_ticket_cb(SSL *ssl, void *arg) {
+  (void)arg;
+  if (!q_ssl_get_app_data || !q_ssl_get0_session ||
+      !q_session_set1_ticket_appdata || !q_get_negotiated_version) {
+    return 0;
+  }
+  tyq_crypto_conn_ref *ref =
+      (tyq_crypto_conn_ref *)q_ssl_get_app_data(ssl, 0);
+  ngtcp2_conn *conn = ref ? ref->get_conn(ref) : NULL;
+  if (!conn) return 0;
+  uint32_t v = q_get_negotiated_version(conn);
+  uint32_t ver = (v << 24) | ((v & 0xff00u) << 8) | ((v >> 8) & 0xff00u) | (v >> 24);
+  SSL_SESSION *session = q_ssl_get0_session(ssl);
+  if (!session) return 0;
+  return q_session_set1_ticket_appdata(session, &ver, sizeof ver) ? 1 : 0;
+}
+
+static int ty_quic_decrypt_ticket_cb(SSL *ssl, SSL_SESSION *session,
+                                     const unsigned char *keyname,
+                                     size_t keynamelen, int status, void *arg) {
+  (void)keyname;
+  (void)keynamelen;
+  (void)arg;
+  switch (status) {
+  case TYQ_TICKET_SUCCESS:
+    break;
+  case TYQ_TICKET_SUCCESS_RENEW:
+    break;
+  default:
+    return TYQ_TICKET_RETURN_IGNORE_RENEW;
+  }
+  int renew = status == TYQ_TICKET_SUCCESS_RENEW;
+  if (!q_ssl_get_app_data || !q_session_get0_ticket_appdata ||
+      !q_get_client_chosen_version) {
+    return renew ? TYQ_TICKET_RETURN_IGNORE_RENEW : TYQ_TICKET_RETURN_IGNORE;
+  }
+  void *pver = NULL;
+  size_t verlen = 0;
+  if (!q_session_get0_ticket_appdata(session, &pver, &verlen) ||
+      verlen != sizeof(uint32_t) || !pver) {
+    return renew ? TYQ_TICKET_RETURN_IGNORE_RENEW : TYQ_TICKET_RETURN_IGNORE;
+  }
+  uint32_t ver;
+  memcpy(&ver, pver, sizeof ver);
+  ver = (ver << 24) | ((ver & 0xff00u) << 8) | ((ver >> 8) & 0xff00u) | (ver >> 24);
+  tyq_crypto_conn_ref *ref =
+      (tyq_crypto_conn_ref *)q_ssl_get_app_data(ssl, 0);
+  ngtcp2_conn *conn = ref ? ref->get_conn(ref) : NULL;
+  if (!conn || q_get_client_chosen_version(conn) != ver) {
+    return renew ? TYQ_TICKET_RETURN_IGNORE_RENEW : TYQ_TICKET_RETURN_IGNORE;
+  }
+  return renew ? TYQ_TICKET_RETURN_USE_RENEW : TYQ_TICKET_RETURN_USE;
 }
 
 static int ty_quic_handshake_confirmed_cb(ngtcp2_conn *conn, void *user_data) {
@@ -1155,7 +1503,7 @@ static void ty_quic_fill_callbacks(tyq_conn *c, tyq_callbacks *cb) {
   cb->version_negotiation = (tyq_version_negotiation_fn)q_crypto_version_negotiation_cb;
   cb->recv_rx_key = ty_quic_recv_key_cb;
   cb->recv_tx_key = ty_quic_recv_key_cb;
-  cb->tls_early_data_rejected = ty_quic_handshake_completed_cb;
+  cb->tls_early_data_rejected = ty_quic_early_rejected_cb;
   cb->get_new_connection_id2 = ty_quic_get_new_cid2;
   /* The same function answers the version-1 slot: its third argument is the
      same 16-byte token as a pointer instead of a struct pointer. */
@@ -1209,20 +1557,27 @@ static tyq_path ty_quic_path_of(tyq_conn *c) {
    crypto callbacks can find the ngtcp2_conn (the upstream ossl examples'
    shape); the ref points back at this registry entry, which outlives
    the SSL object by construction (see ty_quic_free_conn). */
-static int ty_quic_setup_ssl(tyq_conn *c, const char *sni, const char *trust) {
+static int ty_quic_setup_ssl_impl(tyq_conn *c, const char *sni, const char *trust) {
   c->conn_ref.get_conn = ty_quic_get_conn;
   c->conn_ref.user_data = c;
     if (q_ossl_ctx_new(&c->ossl_ctx, NULL) != 0) {
     ty_quic_set_err(c->err, "ngtcp2_crypto_ossl_ctx_new failed");
     return -1;
   }
+  /* A server entry keeps one SSL_CTX for every connection it serves,
+     so its session-ticket keys survive into the next connection and
+     a ticket issued by the first can be redeemed by the second. */
+  int fresh_ctx = c->ssl_ctx == NULL;
+  if (fresh_ctx) {
     c->ssl_ctx = q_ssl_ctx_new(c->is_server ? q_tls_server_method()
                                           : q_tls_client_method());
+  }
       if (!c->ssl_ctx) {
     ty_quic_ssl_err(c, "SSL_CTX_new");
     return -1;
   }
   if (c->is_server) {
+    if (fresh_ctx) {
     static const unsigned char sid_ctx[] = "teyru quic server";
     q_ssl_ctx_set_sid_ctx(c->ssl_ctx, sid_ctx, (int)(sizeof sid_ctx - 1));
     q_ssl_ctx_set_alpn_select(c->ssl_ctx, q_alpn_select_cb, NULL);
@@ -1238,6 +1593,19 @@ static int ty_quic_setup_ssl(tyq_conn *c, const char *sni, const char *trust) {
       ty_quic_ssl_err(c, "server certificate and key do not match");
       return -1;
     }
+    if (q_ctx_set_max_early) q_ctx_set_max_early(c->ssl_ctx, UINT32_MAX);
+    /* With anti-replay on, OpenSSL redeems early-data tickets from
+       its stateful cache and never calls the decrypt callback below;
+       disabling it (the upstream ossl server's choice) takes the
+       stateless ticket path this server's callbacks implement. The
+       replay tradeoff is the loopback one named in the header. */
+    if (q_ctx_set_options) q_ctx_set_options(c->ssl_ctx, TYQ_SSL_OP_NO_ANTI_REPLAY);
+    if (q_ctx_set_ticket_cb && q_ssl_get0_session &&
+        q_session_set1_ticket_appdata && q_session_get0_ticket_appdata) {
+      q_ctx_set_ticket_cb(c->ssl_ctx, ty_quic_gen_ticket_cb,
+                          ty_quic_decrypt_ticket_cb, NULL);
+    }
+    }
   } else {
     if (trust && trust[0]) {
     if (q_ssl_load_verify(c->ssl_ctx, trust, NULL) != 1) {
@@ -1245,6 +1613,21 @@ static int ty_quic_setup_ssl(tyq_conn *c, const char *sni, const char *trust) {
         return -1;
       }
           q_ssl_ctx_set_verify(c->ssl_ctx, TYQ_SSL_VERIFY_PEER, NULL);
+    }
+    if (c->session_file) {
+      if (!q_ctx_sess_set_new || !q_bio_new_file || !q_bio_free ||
+          !q_pem_write_session || !q_pem_read_session || !q_ssl_set_session ||
+          !q_ssl_session_free || !q_ssl_session_max_early ||
+          !q_ssl_get_app_data) {
+        ty_quic_set_err(c->err,
+                        "OpenSSL session persistence is unavailable in this "
+                        "libssl: a needed session entry point is missing");
+        return -1;
+      }
+      q_ssl_ctx_ctrl(c->ssl_ctx, TYQ_SSL_CTRL_SET_SESS_CACHE_MODE,
+                     TYQ_SSL_SESS_CACHE_CLIENT | TYQ_SSL_SESS_CACHE_NO_INTERNAL,
+                     NULL);
+      q_ctx_sess_set_new(c->ssl_ctx, ty_quic_new_session_cb);
     }
   }
     c->ssl = q_ssl_new(c->ssl_ctx);
@@ -1260,6 +1643,7 @@ static int ty_quic_setup_ssl(tyq_conn *c, const char *sni, const char *trust) {
     }
     q_ssl_set_app_data(c->ssl, 0, &c->conn_ref);
     q_ssl_set_accept_state(c->ssl);
+    if (q_ssl_set_quic_early) q_ssl_set_quic_early(c->ssl, 1);
   } else {
       if (q_ossl_configure_client(c->ssl) != 0) {
       ty_quic_set_err(c->err, "ngtcp2_crypto_ossl_configure_client_session failed");
@@ -1273,43 +1657,163 @@ static int ty_quic_setup_ssl(tyq_conn *c, const char *sni, const char *trust) {
       q_ssl_ctrl(c->ssl, TYQ_SSL_CTRL_SET_TLSEXT_HOSTNAME,
                  TYQ_SSL_CTRL_SET_TLSEXT_HOSTNAME_LARG, (char *)sni);
     }
+    if (c->session_file) {
+      /* Offer the stored session, if one is there: a missing or
+         unreadable file is simply a first connection. Early data is
+         armed only when the session allows it and this OpenSSL has
+         the QUIC early-data entry point; the stored transport
+         parameters are decoded by the caller once ngtcp2 exists. */
+      BIO *bio = q_bio_new_file(c->session_file, "r");
+      if (bio) {
+        SSL_SESSION *session = q_pem_read_session(bio, NULL, 0, NULL);
+        q_bio_free(bio);
+        if (session) {
+          if (q_ssl_set_session(c->ssl, session) == 1) {
+            c->session_loaded = 1;
+            if (q_ssl_session_max_early(session) > 0 && q_ssl_set_quic_early &&
+                q_ssl_set_quic_early(c->ssl, 1) == 1) {
+              c->early_possible = 1;
+            }
+          }
+          q_ssl_session_free(session);
+        }
+      }
+    }
   }
   return 0;
 }
 
-static tyq_conn *ty_quic_conn_new_entry(void) {
+static void ty_quic_free_conn_handles(tyq_conn *c);
+
+/* Frees the whole handle set on failure: a half-configured context
+   must not survive into the next attempt, where the impl would
+   skip loading the certificate because a context is already
+   present. Callers that also drop the entry (creation failure)
+   find the pointers already null and free nothing twice. */
+static int ty_quic_setup_ssl(tyq_conn *c, const char *sni, const char *trust) {
+  int rv = ty_quic_setup_ssl_impl(c, sni, trust);
+  if (rv != 0) ty_quic_free_conn_handles(c);
+  return rv;
+}
+
+/* The registry id is captured under the lock: reading the count
+   after the fact could name another thread's entry. */
+static tyq_conn *ty_quic_conn_new_entry(int64_t *my_id) {
   tyq_conn *c = (tyq_conn *)calloc(1, sizeof *c);
   if (!c) return NULL;
   c->fd = -1;
+  typlat_mutex_lock(&ty_quic_lock);
   tyq_conn **nc =
       (tyq_conn **)realloc(ty_quic_conns, (size_t)(ty_quic_nconn + 1) * sizeof *nc);
   if (!nc) {
+    typlat_mutex_unlock(&ty_quic_lock);
     free(c);
     return NULL;
   }
   ty_quic_conns = nc;
   ty_quic_conns[ty_quic_nconn++] = c;
+  *my_id = ty_quic_nconn;
+  typlat_mutex_unlock(&ty_quic_lock);
   return c;
 }
 
-static void ty_quic_free_conn_handles(tyq_conn *c) {
-  if (c->ssl) {
-    q_ssl_set_app_data(c->ssl, 0, NULL);
-    q_ssl_free(c->ssl);
-    c->ssl = NULL;
+static void ty_quic_free_conn_handles_keep_ctx(tyq_conn *c, int keep_ctx) {
+  /* ngtcp2_conn_del first: its delete-crypto callbacks run contexts
+     owned by the ossl ctx (and the SSL it is linked to), so freeing
+     either of those first is a use-after-free. Then the ossl ctx,
+     the SSL, and finally the SSL_CTX. */
+  if (c->conn) {
+    q_conn_del(c->conn);
+    c->conn = NULL;
   }
   if (c->ossl_ctx) {
     q_ossl_ctx_del(c->ossl_ctx);
     c->ossl_ctx = NULL;
   }
-  if (c->conn) {
-    q_conn_del(c->conn);
-    c->conn = NULL;
+  if (c->ssl) {
+    q_ssl_set_app_data(c->ssl, 0, NULL);
+    q_ssl_free(c->ssl);
+    c->ssl = NULL;
   }
-  if (c->ssl_ctx) {
+  if (c->ssl_ctx && !keep_ctx) {
     q_ssl_ctx_free(c->ssl_ctx);
     c->ssl_ctx = NULL;
   }
+}
+
+static void ty_quic_free_conn_handles(tyq_conn *c) {
+  ty_quic_free_conn_handles_keep_ctx(c, 0);
+}
+
+#if !defined(_WIN32)
+/* Creation-failure cleanup for a registry entry no caller owns yet:
+   free every handle and the fd, release the entry strings and
+   stream storage, and mark it closed, so a failed attempt leaks
+   nothing and its id stays valid-but-dead with the error text
+   readable. The entry itself stays in the registry. */
+static void ty_quic_abandon_conn(tyq_conn *c) {
+  ty_quic_free_conn_handles(c);
+  if (c->fd >= 0) {
+    close(c->fd);
+    c->fd = -1;
+  }
+  free(c->cert_file);
+  c->cert_file = NULL;
+  free(c->key_file);
+  c->key_file = NULL;
+  free(c->session_file);
+  c->session_file = NULL;
+  free(c->tp_file);
+  c->tp_file = NULL;
+  free(c->saved_token);
+  c->saved_token = NULL;
+  c->saved_tokenlen = 0;
+  size_t left = c->nstreams;
+  while (left > 0) {
+    tyq_stream *st = c->streams[c->nstreams - left];
+    free(st->in);
+    free(st->out);
+    free(st);
+    left--;
+  }
+  free(c->streams);
+  c->streams = NULL;
+  c->nstreams = 0;
+  free(c->peer_queue);
+  c->peer_queue = NULL;
+  c->peer_head = c->peer_len = c->peer_cap = 0;
+  c->closed = 1;
+}
+#endif
+
+/* Retire a server entry's current connection so the next Initial can
+   create a fresh one on the same socket. With keep_ctx the SSL_CTX
+   (and its session-ticket keys) survives into the next connection;
+   without it the next setup reloads the certificate fresh. Stream
+   objects belong to the retired connection and go with it. */
+static void ty_quic_reset_server_conn(tyq_conn *c, int keep_ctx) {
+  ty_quic_free_conn_handles_keep_ctx(c, keep_ctx);
+  for (size_t i = 0; i < c->nstreams; i++) {
+    free(c->streams[i]->in);
+    free(c->streams[i]->out);
+    free(c->streams[i]);
+  }
+  free(c->streams);
+  c->streams = NULL;
+  c->nstreams = 0;
+  c->peer_head = 0;
+  c->peer_len = 0;
+  free(c->saved_token);
+  c->saved_token = NULL;
+  c->saved_tokenlen = 0;
+  c->saved_odcid_present = 0;
+  c->peer_scid_present = 0;
+  c->conn_created = 0;
+  c->handshake_seen = 0;
+  c->tx_key_seen = 0;
+  c->generation++;
+  c->events = 0;
+  c->err[0] = '\0';
 }
 
 static int ty_quic_resolve(const char *host, int port, struct sockaddr_storage *out,
@@ -1367,6 +1871,7 @@ static int ty_quic_flush(tyq_conn *c) {
                                    pending ? &vec : NULL, pending ? 1 : 0,
                                    ty_quic_now());
       if (n < 0) {
+        if (n == TYQ_ERR_DRAINING || n == TYQ_ERR_CLOSING) return 0;
         if (n == TYQ_ERR_STREAM_DATA_BLOCKED || n == TYQ_ERR_STREAM_SHUT_WR) {
           if (n == TYQ_ERR_STREAM_SHUT_WR) s->shut_wr = 1;
           continue;
@@ -1379,6 +1884,13 @@ static int ty_quic_flush(tyq_conn *c) {
       }
       if (pdatalen > 0) {
         s->out_pos += (size_t)pdatalen;
+        /* Same compaction as the read side: the length stays the
+           unsent count. */
+        if (s->out_pos > 0 && s->out_len > s->out_pos) {
+          memmove(s->out, s->out + s->out_pos, s->out_len - s->out_pos);
+          s->out_len -= s->out_pos;
+          s->out_pos = 0;
+        }
         progress = 1;
         if (s->out_pos == s->out_len) {
           s->out_pos = 0;
@@ -1387,7 +1899,7 @@ static int ty_quic_flush(tyq_conn *c) {
           s->out = NULL;
         }
       }
-      if (want_fin && (pdatalen == 0 || vec.len == 0)) s->fin_sent = 1;
+      if (n > 0 && want_fin && (pdatalen == 0 || vec.len == 0)) s->fin_sent = 1;
       if (n > 0) {
         if (ty_quic_send_packet(c, buf, (size_t)n) < 0) {
           ty_quic_set_err(c->err, "cannot send QUIC packet over UDP");
@@ -1403,6 +1915,11 @@ static int ty_quic_flush(tyq_conn *c) {
     tyq_ssize n = q_write_stream(c->conn, &path, TYQ_PKT_INFO_VERSION, &pi, buf,
                                  sizeof buf, &pdatalen, 0, -1, NULL, 0,
                                  ty_quic_now());
+    /* A peer that sent CONNECTION_CLOSE leaves this side draining:
+       ngtcp2 refuses further writes with ERR_DRAINING, which is a
+       normal end of this connection (a server entry then takes the
+       next client's Initial), not a pump failure. */
+    if (n == TYQ_ERR_DRAINING || n == TYQ_ERR_CLOSING) break;
     if (n < 0 && n != TYQ_ERR_STREAM_DATA_BLOCKED) {
       char msg[256];
       snprintf(msg, sizeof msg, "ngtcp2_conn_writev_stream: %s", q_strerror((int)n));
@@ -1421,7 +1938,19 @@ static int ty_quic_flush(tyq_conn *c) {
   return 0;
 }
 
+static tyq_conn *ty_quic_create_server_conn_impl(tyq_conn *c, const tyq_pkt_hd *hd);
+
+/* A failed creation frees the whole handle set, context included,
+   so the next Initial starts from a freshly loaded certificate
+   context instead of a half-configured one (see the
+   ty_quic_setup_ssl wrapper). */
 static tyq_conn *ty_quic_create_server_conn(tyq_conn *c, const tyq_pkt_hd *hd) {
+  tyq_conn *r = ty_quic_create_server_conn_impl(c, hd);
+  if (!r) ty_quic_free_conn_handles(c);
+  return r;
+}
+
+static tyq_conn *ty_quic_create_server_conn_impl(tyq_conn *c, const tyq_pkt_hd *hd) {
   tyq_callbacks cb;
   ty_quic_fill_callbacks(c, &cb);
   tyq_settings settings;
@@ -1466,6 +1995,9 @@ static tyq_conn *ty_quic_create_server_conn(tyq_conn *c, const tyq_pkt_hd *hd) {
   }
   q_set_native(c->conn, c->ossl_ctx);
   c->conn_created = 1;
+  c->served_once = 1;
+  c->peer_scid = hd->scid;
+  c->peer_scid_present = 1;
   return c;
 }
 
@@ -1493,7 +2025,9 @@ static int ty_quic_send_retry(tyq_conn *c, const tyq_pkt_hd *hd) {
   memset(&scid, 0, sizeof scid);
   scid.datalen = 18;
   if (q_rand_bytes(scid.data, (int)scid.datalen) != 1) return -1;
-  uint8_t token[64];
+  /* NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2 is 90+ bytes in 1.22; a 64-byte
+     buffer here overflowed into adjacent stack on those builds. */
+  uint8_t token[256];
   tyq_ssize tokenlen = q_retry_token2(token, secret, sizeof secret - 1, hd->version,
                                       (struct sockaddr *)&c->remote, c->remote_len,
                                       &scid, &hd->dcid,
@@ -1509,20 +2043,27 @@ static int ty_quic_send_retry(tyq_conn *c, const tyq_pkt_hd *hd) {
 /* ---- Teyru entry points -------------------------------------------------- */
 
 tystr *ty_quic_last_err(void) {
-  return ty_str_new(ty_quic_global_err, (int64_t)strlen(ty_quic_global_err));
+  char buf[sizeof ty_quic_global_err];
+  typlat_mutex_lock(&ty_quic_lock);
+  memcpy(buf, ty_quic_global_err, sizeof buf);
+  typlat_mutex_unlock(&ty_quic_lock);
+  return ty_str_new(buf, (int64_t)strlen(buf));
 }
 
 tystr *ty_quic_err(int64_t id) {
   tyq_conn *c = ty_quic_conn_of(id);
-  if (!c) return ty_str_new(ty_quic_global_err, (int64_t)strlen(ty_quic_global_err));
-  const char *m = c->err[0] ? c->err : ty_quic_global_err;
-  return ty_str_new(m, (int64_t)strlen(m));
+  if (!c) return ty_quic_last_err();
+  char buf[512];
+  typlat_mutex_lock(&ty_quic_lock);
+  snprintf(buf, sizeof buf, "%s", c->err[0] ? c->err : ty_quic_global_err);
+  typlat_mutex_unlock(&ty_quic_lock);
+  return ty_str_new(buf, (int64_t)strlen(buf));
 }
 
 int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
-                           tyarr *out) {
+                           tystr *session, tyarr *out) {
 #if defined(_WIN32)
-  (void)host; (void)port; (void)sni; (void)trust; (void)out;
+  (void)host; (void)port; (void)sni; (void)trust; (void)session; (void)out;
   snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
            "QUIC library not found: QUIC support is POSIX-only in this build");
   return -1;
@@ -1531,27 +2072,48 @@ int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
   const char *h = ty_quic_cstr(host);
   const char *sn = sni ? ty_quic_cstr(sni) : NULL;
   const char *tr = trust ? ty_quic_cstr(trust) : NULL;
+  const char *sf = session ? ty_quic_cstr(session) : NULL;
   if (!h) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
              "QUIC host contains a NUL byte");
     return -1;
   }
-  tyq_conn *c = ty_quic_conn_new_entry();
+  if (session && !sf) {
+    snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
+             "QUIC session file path contains a NUL byte");
+    return -1;
+  }
+  int64_t my_id = 0;
+  tyq_conn *c = ty_quic_conn_new_entry(&my_id);
   if (!c) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "out of memory");
     return -1;
   }
   c->is_server = 0;
+  if (sf && sf[0]) {
+    c->session_file = strdup(sf);
+    size_t slen = strlen(sf);
+    c->tp_file = (char *)malloc(slen + 4);
+    if (!c->session_file || !c->tp_file) {
+      snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "out of memory");
+      ty_quic_abandon_conn(c);
+      return -1;
+    }
+    memcpy(c->tp_file, sf, slen);
+    memcpy(c->tp_file + slen, ".tp", 4);
+  }
   if (ty_quic_resolve(h, port, &c->remote, &c->remote_len) < 0) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
              "cannot resolve QUIC host %s", h);
     ty_quic_set_err(c->err, ty_quic_global_err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   c->fd = socket(c->remote.ss_family, SOCK_DGRAM, 0);
   if (c->fd < 0) {
     snprintf(c->err, sizeof c->err, "cannot create UDP socket: %s", strerror(errno));
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   memset(&c->local, 0, sizeof c->local);
@@ -1562,6 +2124,7 @@ int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
       connect(c->fd, (struct sockaddr *)&c->remote, c->remote_len) < 0) {
     snprintf(c->err, sizeof c->err, "cannot set up UDP socket: %s", strerror(errno));
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   c->local_len = sizeof c->local;
@@ -1571,6 +2134,7 @@ int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
   }
   if (ty_quic_setup_ssl(c, sn && sn[0] ? sn : h, tr) < 0) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   /* A numeric SNI is not a name; OpenSSL accepts it as-is and the
@@ -1598,6 +2162,7 @@ int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
       q_rand_bytes(scid.data, (int)scid.datalen) != 1) {
     ty_quic_set_err(c->err, "RAND_bytes failed");
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   int rv = q_client_new(&c->conn, &dcid, &scid, &path, TYQ_PROTO_VER_V1,
@@ -1608,13 +2173,34 @@ int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
     snprintf(msg, sizeof msg, "ngtcp2_conn_client_new: %s", q_strerror(rv));
     ty_quic_set_err(c->err, msg);
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   q_set_native(c->conn, c->ossl_ctx);
   c->conn_created = 1;
-  if (ty_quic_out_id(out, ty_quic_nconn) < 0) return -1;
+  if (c->session_loaded && c->early_possible && c->tp_file) {
+    /* Arm 0-RTT before the first flush sends the ClientHello: the
+       stored transport parameters tell ngtcp2 what the server
+       offered last time, and it installs the 0-RTT keys. A missing
+       or undecodable file simply means no early data this time. */
+    FILE *f = fopen(c->tp_file, "rb");
+    if (f) {
+      uint8_t tpbuf[4096];
+      size_t tpn = fread(tpbuf, 1, sizeof tpbuf, f);
+      fclose(f);
+      if (tpn > 0 &&
+          q_decode_0rtt_tp(c->conn, tpbuf, tpn) == 0) {
+        c->early_attempted = 1;
+      }
+    }
+  }
+  if (ty_quic_out_id(out, my_id) < 0) {
+    ty_quic_abandon_conn(c);
+    return -1;
+  }
   if (ty_quic_flush(c) < 0) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   return 0;
@@ -1638,7 +2224,8 @@ int32_t ty_quic_server_new(tystr *host, int32_t port, tystr *cert, tystr *key,
              "QUIC server path contains a NUL byte");
     return -1;
   }
-  tyq_conn *c = ty_quic_conn_new_entry();
+  int64_t my_id = 0;
+  tyq_conn *c = ty_quic_conn_new_entry(&my_id);
   if (!c) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "out of memory");
     return -1;
@@ -1648,6 +2235,7 @@ int32_t ty_quic_server_new(tystr *host, int32_t port, tystr *cert, tystr *key,
   c->key_file = strdup(kf);
   if (!c->cert_file || !c->key_file) {
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "out of memory");
+    ty_quic_abandon_conn(c);
     return -1;
   }
   struct sockaddr_storage addr;
@@ -1657,6 +2245,7 @@ int32_t ty_quic_server_new(tystr *host, int32_t port, tystr *cert, tystr *key,
     if (ty_quic_resolve(h, port, &addr, &addrlen) < 0) {
       snprintf(c->err, sizeof c->err, "cannot resolve QUIC host %s", h);
       snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+      ty_quic_abandon_conn(c);
       return -1;
     }
   } else {
@@ -1681,6 +2270,7 @@ int32_t ty_quic_server_new(tystr *host, int32_t port, tystr *cert, tystr *key,
   if (c->fd < 0 || bind(c->fd, (struct sockaddr *)&addr, addrlen) < 0) {
     snprintf(c->err, sizeof c->err, "cannot bind QUIC UDP socket: %s", strerror(errno));
     snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
+    ty_quic_abandon_conn(c);
     return -1;
   }
   c->local_len = sizeof c->local;
@@ -1688,7 +2278,10 @@ int32_t ty_quic_server_new(tystr *host, int32_t port, tystr *cert, tystr *key,
     memcpy(&c->local, &addr, addrlen);
     c->local_len = addrlen;
   }
-  if (ty_quic_out_id(out, ty_quic_nconn) < 0) return -1;
+  if (ty_quic_out_id(out, my_id) < 0) {
+    ty_quic_abandon_conn(c);
+    return -1;
+  }
   return 0;
 #endif
 }
@@ -1775,9 +2368,7 @@ int32_t ty_quic_pump(int64_t id, int32_t timeout_ms) {
     struct sockaddr_storage from;
     socklen_t fromlen = sizeof from;
     ssize_t n;
-    if (c->is_server && !c->conn_created) {
-      n = recvfrom(c->fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
-    } else if (c->is_server) {
+    if (c->is_server) {
       n = recvfrom(c->fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
       if (n > 0) {
         memcpy(&c->remote, &from, fromlen);
@@ -1788,6 +2379,19 @@ int32_t ty_quic_pump(int64_t id, int32_t timeout_ms) {
     }
     if (n <= 0) continue;
     flags |= TYQ_EV_PACKET;
+    if (c->is_server && c->conn_created) {
+      /* A new client's Initial (a DCID that is not the current
+         peer's) retires the current connection; the packet then
+         falls through to the creation seat below. */
+      tyq_pkt_hd hd;
+      memset(&hd, 0, sizeof hd);
+      if (q_accept(&hd, buf, (size_t)n) == 0 && hd.type == TYQ_PKT_INITIAL &&
+          c->peer_scid_present &&
+          (hd.scid.datalen != c->peer_scid.datalen ||
+           memcmp(hd.scid.data, c->peer_scid.data, hd.scid.datalen) != 0)) {
+        ty_quic_reset_server_conn(c, 1);
+      }
+    }
     if (c->is_server && !c->conn_created) {
       tyq_pkt_hd hd;
       memset(&hd, 0, sizeof hd);
@@ -1800,7 +2404,7 @@ int32_t ty_quic_pump(int64_t id, int32_t timeout_ms) {
         if (!c->saved_token) return -1;
         memcpy(c->saved_token, hd.token, hd.tokenlen);
         c->saved_tokenlen = hd.tokenlen;
-      } else {
+      } else if (!c->served_once) {
         /* Address validation: the first Initial carries no token the
            server asked for, so answer Retry and wait for the second
            Initial, exactly as examples/server.cc does. */
@@ -1808,6 +2412,9 @@ int32_t ty_quic_pump(int64_t id, int32_t timeout_ms) {
         c->saved_odcid_present = 1;
         if (ty_quic_send_retry(c, &hd) == 0) continue;
       }
+      /* Later connections reach here with no token and no Retry:
+         a Retry would discard a resumed client's 0-RTT data, and
+         this server issues no NEW_TOKENs (see the file header). */
       if (!ty_quic_create_server_conn(c, &hd)) {
         snprintf(ty_quic_global_err, sizeof ty_quic_global_err, "%s", c->err);
         return -1;
@@ -1821,11 +2428,10 @@ int32_t ty_quic_pump(int64_t id, int32_t timeout_ms) {
       tyq_pkt_hd hd;
       memset(&hd, 0, sizeof hd);
       if (q_accept(&hd, buf, (size_t)n) == 0) (void)ty_quic_send_retry(c, &hd);
-      q_conn_del(c->conn);
-      c->conn = NULL;
-      c->conn_created = 0;
-      c->handshake_seen = 0;
-      c->tx_key_seen = 0;
+      /* Ctx goes too: nothing was issued on this attempt, and the
+         next Initial reloads the certificate fresh. */
+      ty_quic_reset_server_conn(c, 0);
+      c->served_once = 0;
       continue;
     }
     if (rv == -2) continue;
@@ -1915,6 +2521,13 @@ int32_t ty_quic_stream_read(int64_t id, int64_t stream_id, tyarr *bytes, int32_t
   if (n > 0) {
     memcpy(bytes->data + off, s->in + s->in_pos, n);
     s->in_pos += n;
+    /* Compact the consumed prefix away, keeping the length the
+       unconsumed count the append cap checks. */
+    if (s->in_pos > 0 && s->in_len > s->in_pos) {
+      memmove(s->in, s->in + s->in_pos, s->in_len - s->in_pos);
+      s->in_len -= s->in_pos;
+      s->in_pos = 0;
+    }
     if (s->in_pos == s->in_len) {
       s->in_pos = 0;
       s->in_len = 0;
@@ -1943,7 +2556,8 @@ int32_t ty_quic_stream_write(int64_t id, int64_t stream_id, tyarr *bytes, int32_
   if (len > 0 &&
       ty_quic_buf_append(&s->out, &s->out_len, (const uint8_t *)bytes->data + off,
                          (size_t)len) < 0) {
-    ty_quic_set_err(c->err, "out of memory");
+    ty_quic_set_err(c->err, ty_quic_global_err[0] ? ty_quic_global_err
+                                                  : "out of memory");
     return -1;
   }
   return 0;
@@ -1985,6 +2599,24 @@ int64_t ty_quic_stream_reset_code(int64_t id, int64_t stream_id) {
   return s ? (int64_t)s->reset_code : 0;
 }
 
+/* Early-data status bits (TYQ_EARLY_*): session resumption offered,
+   accepted, rejected, ticket stored. Zero on a connection that never
+   had a session file or offers no early data. */
+int32_t ty_quic_early_data(int64_t id) {
+  tyq_conn *c = ty_quic_conn_of(id);
+  if (!c) return 0;
+  int st = 0;
+  if (c->early_attempted) st |= TYQ_EARLY_ATTEMPTED;
+  if (c->early_accepted) st |= TYQ_EARLY_ACCEPTED;
+  if (c->early_rejected_flag ||
+      (c->conn && q_conn_get_tls_early_rejected &&
+       q_conn_get_tls_early_rejected(c->conn))) {
+    st |= TYQ_EARLY_REJECTED;
+  }
+  if (c->ticket_seen) st |= TYQ_EARLY_TICKET;
+  return st;
+}
+
 int32_t ty_quic_close(int64_t id) {
 #if defined(_WIN32)
   (void)id;
@@ -2014,6 +2646,10 @@ int32_t ty_quic_close(int64_t id) {
   free(c->key_file);
   c->cert_file = NULL;
   c->key_file = NULL;
+  free(c->session_file);
+  free(c->tp_file);
+  c->session_file = NULL;
+  c->tp_file = NULL;
   free(c->saved_token);
   c->saved_token = NULL;
   c->saved_tokenlen = 0;
@@ -2029,6 +2665,87 @@ int32_t ty_quic_close(int64_t id) {
   c->peer_queue = NULL;
   c->peer_head = c->peer_len = c->peer_cap = 0;
   c->closed = 1;
+  return 0;
+#endif
+}
+/* Which ngtcp2 connection this entry currently serves: 0 for the
+   first, incremented each time a server entry retires one for the
+   next client's Initial. lib/74 uses it to rebuild its per-connection
+   HTTP/3 state (streams, QPACK tables) on a reused server factory. */
+int32_t ty_quic_generation(int64_t id) {
+  tyq_conn *c = ty_quic_conn_of(id);
+  return c ? c->generation : 0;
+}
+
+/* Client connection migration to a fresh local UDP socket (a new
+   ephemeral port, same peer): ngtcp2_conn_initiate_immediate_migration
+   starts path validation on the new path and switches to it without
+   waiting; the next pump flushes the PATH_CHALLENGE on the new socket
+   and the server, which re-reads the peer address from every packet,
+   follows. Only a client with a live, handshake-complete connection
+   can migrate -- ngtcp2 refuses by name otherwise. */
+int32_t ty_quic_migrate(int64_t id) {
+#if defined(_WIN32)
+  (void)id;
+  snprintf(ty_quic_global_err, sizeof ty_quic_global_err,
+           "QUIC library not found: QUIC support is POSIX-only in this build");
+  return -1;
+#else
+  tyq_conn *c;
+  if (ty_quic_usable_conn(id, &c) < 0) return -1;
+  if (c->is_server || !c->conn || c->fd < 0) {
+    ty_quic_set_err(c->err, "only a client connection can migrate");
+    return -1;
+  }
+  if (!c->handshake_seen && !c->tx_key_seen) {
+    ty_quic_set_err(c->err,
+                    "QUIC connection migration requires a completed handshake");
+    return -1;
+  }
+  int nfd = socket(c->remote.ss_family, SOCK_DGRAM, 0);
+  if (nfd < 0) {
+    snprintf(c->err, sizeof c->err, "cannot create UDP socket for migration: %s",
+             strerror(errno));
+    return -1;
+  }
+  struct sockaddr_storage nlocal;
+  socklen_t nlocal_len = 0;
+  memset(&nlocal, 0, sizeof nlocal);
+  nlocal.ss_family = c->remote.ss_family;
+  if (bind(nfd, (struct sockaddr *)&nlocal,
+           nlocal.ss_family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                        : sizeof(struct sockaddr_in)) < 0 ||
+      connect(nfd, (struct sockaddr *)&c->remote, c->remote_len) < 0) {
+    snprintf(c->err, sizeof c->err, "cannot set up migration UDP socket: %s",
+             strerror(errno));
+    close(nfd);
+    return -1;
+  }
+  nlocal_len = sizeof nlocal;
+  if (getsockname(nfd, (struct sockaddr *)&nlocal, &nlocal_len) < 0) {
+    nlocal_len = nlocal.ss_family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                             : sizeof(struct sockaddr_in);
+  }
+  tyq_path path;
+  memset(&path, 0, sizeof path);
+  path.local.addr = (struct sockaddr *)&nlocal;
+  path.local.addrlen = nlocal_len;
+  path.remote.addr = (struct sockaddr *)&c->remote;
+  path.remote.addrlen = c->remote_len;
+  path.user_data = c;
+  int rv = q_initiate_immediate_migration(c->conn, &path, ty_quic_now());
+  if (rv != 0) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "ngtcp2_conn_initiate_immediate_migration: %s",
+             q_strerror(rv));
+    ty_quic_set_err(c->err, msg);
+    close(nfd);
+    return -1;
+  }
+  close(c->fd);
+  c->fd = nfd;
+  memcpy(&c->local, &nlocal, nlocal_len);
+  c->local_len = nlocal_len;
   return 0;
 #endif
 }
