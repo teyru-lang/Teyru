@@ -1379,7 +1379,12 @@ func ctorCallIndex(b *ast.Block) int {
 func (e *Emitter) emitCtorBody(cl *ast.Class, m *ast.Method) {
 	e.line("\n")
 	if call, nf, ok := e.nativeDelegatingCtor(m); ok {
-		e.line("return (%s*)%s;\n", cname(m.Owner), e.nativeDelegateCall(call, nf))
+		// The delegate call's arguments can bind frame words like any
+		// statement's; give them back before returning, or the collector
+		// keeps whatever they last pointed at until the frame dies.
+		var text string
+		e.frameScope(func() { text = e.nativeDelegateCall(call, nf) })
+		e.line("return (%s*)%s;\n", cname(m.Owner), text)
 		return
 	}
 	body := bodyOf(m)
