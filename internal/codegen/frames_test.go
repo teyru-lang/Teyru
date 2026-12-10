@@ -215,6 +215,7 @@ type frameCounts struct {
 	nested    int // ... inside another declaration's initializer
 	atStart   int // ... at the very start of a body
 	fields    int // reference fields of stack-promoted objects examined
+	copied    int // ... copy temporaries exempt from registration (frames.go)
 }
 
 // frameCheckCase runs the whole check over one program.
@@ -247,6 +248,9 @@ func frameCheckCase(t *testing.T, tc frameCase) {
 	}
 	if counts.fields == 0 {
 		t.Error("no stack-promoted object with a reference field was found; that shape is not covered")
+	}
+	if counts.copied == 0 {
+		t.Error("no copy temporary was exempt from registration; the array-access shape is not covered")
 	}
 }
 
@@ -407,6 +411,18 @@ func frameCheckDecls(t *testing.T, f frameFunc, body string, named map[string]bo
 			}
 		}
 		if !frameRegAt(body, end, name) {
+			// A copy temporary of a named word, consumed in its own
+			// statement with no intervening call or reseat, needs no
+			// registration of its own: the word it was copied from names
+			// the object throughout. frameCopyExempt re-derives that
+			// condition from this text (the statement-end marker the pass
+			// saw is consumed in the output, but a temporary's name is
+			// unique to its statement expression, so its last mention in
+			// the body is its last use).
+			if strings.HasPrefix(name, "_") && term == "=" && frameCopyExempt(body, m[10], end, name, named) {
+				counts.copied++
+				continue
+			}
 			t.Errorf("frame %s: %s is a pointer-typed object and no registration follows it:\n\t%s",
 				f.name, name, frameSnippet(body, m[0]))
 		}
@@ -451,6 +467,197 @@ func frameCheckCopies(t *testing.T, f frameFunc, body string, named map[string]b
 		t.Errorf("frame %s: the copy %s = %s holds a reference and neither it nor anything it names is registered:\n\t%s",
 			f.name, name, expr, frameSnippet(body, m[0]))
 	}
+}
+
+// testEnclosingClose returns the offset of the `}` closing the innermost
+// brace block that contains offset at, or -1 if there is none. The backward
+// scan does not skip literals (a literal brace before the declaration would
+// miscount and merely lose the bound, which rejects, never accepts); the
+// forward scan does skip them.
+func testEnclosingClose(body string, at int) int {
+	if at < 0 {
+		return -1
+	}
+	opener := -1
+	depth := 0
+	for i := at - 1; i >= 0 && opener == -1; i-- {
+		switch body[i] {
+		case '}':
+			depth++
+		case '{':
+			if depth == 0 {
+				opener = i
+			} else {
+				depth--
+			}
+		}
+	}
+	if opener == -1 {
+		return -1
+	}
+	depth = 0
+	for i := opener; i < len(body); i++ {
+		switch body[i] {
+		case '"', '\'':
+			q := body[i]
+			for i++; i < len(body) && body[i] != q; i++ {
+				if body[i] == '\\' {
+					i++
+				}
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// frameCopyExempt re-derives, from the generated text alone, the condition
+// under which a copy temporary needs no registration: its initializer (after
+// eqPos, the `=` of its declaration, to declEnd) is a plain copy of an
+// identifier this frame's map names, and between the declaration and the
+// temporary's last mention there is no call and no reseat of either word.
+// Differences from the pass's own reading, all forced by reading the output
+// text: ty_frame_put is allowed among the calls (the registrations the pass
+// inserted for other temporaries are in this text, and none of them collects
+// -- writing a slot address is all they do), ty_frame_leave likewise (it
+// unlinks the frame, inserted by frameLeave after the pass ran), and the
+// statement-end bound is the close of the temporary's own statement
+// expression (testEnclosingClose), because a name can recur in a duplicated
+// copy of the same expression in a later statement expression.
+func frameCopyExempt(body string, eqPos, declEnd int, name string, named map[string]bool) bool {
+	src, ok := testCopySource(body[eqPos+1 : declEnd-1])
+	if !ok || !named[src] {
+		return false
+	}
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+	locs := re.FindAllStringIndex(body[declEnd:], -1)
+	if len(locs) == 0 {
+		return true
+	}
+	end := declEnd + locs[len(locs)-1][1]
+	// A temporary's name can recur in a later copy of the same expression
+	// (the seq lowering duplicates an operand for its typeof and its value),
+	// in a different statement expression of the same statement. Its own
+	// uses end where its statement expression closes: bound the region
+	// there when a later mention lies past the close.
+	if closeIdx := testEnclosingClose(body, strings.LastIndex(body[:eqPos], name)); closeIdx > declEnd && closeIdx < end {
+		end = closeIdx
+	}
+	region := body[declEnd:end]
+	if strings.Contains(region, "({") || strings.Contains(region, "(*") || strings.Contains(region, "](") {
+		return false
+	}
+	if regexp.MustCompile(`\bgoto\b`).MatchString(region) {
+		return false
+	}
+	for _, m := range frameCallRe.FindAllStringSubmatch(region, -1) {
+		switch m[1] {
+		case "ty_npe_msg", "ty_aioobe", "ty_frame_put", "ty_frame_leave", "if", "while", "for", "switch", "sizeof", "return":
+		default:
+			return false
+		}
+	}
+	for _, w := range []string{src, name} {
+		wre := regexp.MustCompile(`\b` + regexp.QuoteMeta(w) + `\b`)
+		for _, mm := range wre.FindAllStringIndex(region, -1) {
+			p := mm[0]
+			for p > 0 && (region[p-1] == ' ' || region[p-1] == '\t') {
+				p--
+			}
+			if p >= 2 && (region[p-2:p] == "++" || region[p-2:p] == "--") {
+				return false
+			}
+			if p > 0 && region[p-1] == '&' && (p == 1 || region[p-2] != '&') {
+				return false
+			}
+			q := mm[1]
+			for q < len(region) && (region[q] == ' ' || region[q] == '\t' || region[q] == '\n') {
+				q++
+			}
+			if q >= len(region) {
+				continue
+			}
+			if q+1 < len(region) && (region[q:q+2] == "++" || region[q:q+2] == "--") {
+				return false
+			}
+			c := region[q]
+			if c == '=' && (q+1 >= len(region) || region[q+1] != '=') {
+				return false
+			}
+			if strings.IndexByte("+-*/%&|^", c) >= 0 && q+1 < len(region) && region[q+1] == '=' {
+				return false
+			}
+			if q+2 < len(region) && region[q+1] == '=' && (region[q:q+2] == "<<" || region[q:q+2] == ">>") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var frameCallRe = regexp.MustCompile(`([A-Za-z_]\w*)[ \t]*\(`)
+
+// testCopySource strips casts and wrapping parentheses from an initializer
+// and reports the identifier that remains, if that is all there is.
+func testCopySource(init string) (string, bool) {
+	t := strings.TrimSpace(init)
+	for strings.HasPrefix(t, "(") {
+		match := -1
+		depth := 0
+		for i := range t {
+			if t[i] == '(' {
+				depth++
+			}
+			if t[i] == ')' {
+				depth--
+				if depth == 0 {
+					match = i
+					break
+				}
+			}
+		}
+		if match == -1 {
+			return "", false
+		}
+		rest := strings.TrimSpace(t[match+1:])
+		if rest == "" {
+			t = strings.TrimSpace(t[1:match])
+			continue
+		}
+		inner := t[1:match]
+		if !strings.Contains(inner, "*") {
+			return "", false
+		}
+		bad := false
+		for i := range inner {
+			c := inner[i]
+			if !(c == ' ' || c == '\t' || c == '*' || isIdentByte(c)) {
+				bad = true
+			}
+		}
+		if bad {
+			return "", false
+		}
+		t = rest
+	}
+	if t == "" {
+		return "", false
+	}
+	for i := range t {
+		if !isIdentByte(t[i]) {
+			return "", false
+		}
+	}
+	if t[0] >= '0' && t[0] <= '9' {
+		return "", false
+	}
+	return t, true
 }
 
 // frameCheckStackFields checks the words of an object the emitter laid out in

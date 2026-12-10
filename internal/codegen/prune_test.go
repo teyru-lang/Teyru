@@ -93,3 +93,58 @@ func lineWith(t *testing.T, src, prefix string) string {
 	t.Fatalf("no line starts with %q", prefix)
 	return ""
 }
+
+// A static root is registered so the collector can find the object the field
+// holds, and dropping a registration that is still needed frees a live object.
+// The scan may therefore only drop one that no live definition can name -- and
+// a definition a member table reaches counts, because that is how a reflective
+// Field.set writes a static.
+const pruneStaticProgram = `static void* G_live = NULL;
+static void* G_dead = NULL;
+static void* G_reflected = NULL;
+static void* ft_Holder[] = {(void*)&G_reflected};
+static void M_dead(void) {
+  G_dead = NULL;
+}
+static void M_live(void) {
+  G_live = NULL;
+}
+static void M_attach(void) {
+  ft_Holder[0] = NULL;
+}
+int main(int argc, char** argv) {
+	ty_gc_register_static((void*)&G_live);
+	ty_gc_register_static((void*)&G_dead);
+	ty_gc_register_static((void*)&G_reflected);
+	ty_gc_register_static((void*)&G_not_in_this_unit);
+  M_live();
+  M_attach();
+  return 0;
+}
+`
+
+func TestPruneKeepsStaticRootsLiveCodeCanName(t *testing.T) {
+	rewritten, _ := pruneVtables(pruneStaticProgram)
+	cases := []struct {
+		name string
+		keep bool
+		why  string
+	}{
+		{"G_live", true, "a method the program reaches writes it"},
+		{"G_dead", false, "only a method nothing calls writes it"},
+		{"G_reflected", true, "a live member table names its address, which is how Field.set reaches it"},
+		{"G_not_in_this_unit", true, "a registration the scan cannot resolve is kept"},
+	}
+	for _, c := range cases {
+		line := "ty_gc_register_static((void*)&" + c.name + ");"
+		got := strings.Contains(rewritten, line)
+		if got != c.keep {
+			t.Errorf("%s: registration %s (want kept=%v: %s)", c.name, line, c.keep, c.why)
+		}
+	}
+	// The rewrite may only empty a line, never remove one: a debug build's
+	// #line directives name the generated file's line numbers.
+	if n, want := strings.Count(rewritten, "\n"), strings.Count(pruneStaticProgram, "\n"); n != want {
+		t.Errorf("the rewrite changed the line count: %d, want %d", n, want)
+	}
+}

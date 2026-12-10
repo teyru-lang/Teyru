@@ -50,6 +50,12 @@ package codegen
 //     dispatch through it with a selector the compiler never sees -- that is
 //     what `--native-header` exists for -- so every entry stays a plain
 //     reference and every implementation it names stays live.
+//   - the startup registrations of the collector's static roots are cut the
+//     same way, by the same fixpoint: a class's static field is registered only
+//     when live code can name it. The emitter writes one call per reference-
+//     typed static in the standard library, wherever the standard library is
+//     used, so a hello world carried 242 of them and 232 were for classes whose
+//     code the linker drops (see pruneStaticRoots).
 //
 // Reading the rule off the emitted C rather than off the tree is deliberate: the
 // C is what the linker sees, every dispatch is spelled out in it as an index,
@@ -106,6 +112,11 @@ const tlsPrefix = "ty_tls_"
 // not have.
 const reflectOnly = "/* reflection-only */"
 
+// registerPrefix is how the emitter's startup line hands the collector a static
+// field: the address of the global, because the collector reads the pointer the
+// global holds (emit_static.go's clinitRefs).
+const registerPrefix = "ty_gc_register_static((void*)&"
+
 // pruneVtables returns src with every vtable slot that no reachable dispatch can
 // read set to NULL, and whether the program can reach a TLS helper.
 //
@@ -121,7 +132,8 @@ func pruneVtables(src string) (string, bool) {
 		return src, true
 	}
 	p.live, p.need = p.reach(false)
-	return p.rewrite(), p.reachesTLS()
+	out := p.rewrite()
+	return out, p.reachesTLS()
 }
 
 // pruneVtablesWith is pruneVtables for a build of two translation units, the
@@ -137,12 +149,13 @@ func pruneVtablesWith(library, program string) (string, bool) {
 		return program, true
 	}
 	p.live, p.need = p.reach(false)
+	pruned := p.rewrite()
 	// The library's lines come back untouched -- it carries no vtables -- so
 	// the program's part is what follows them. The two are split by line, not
 	// by byte: pruning makes the program's lines shorter, and a byte offset
 	// would cut them in the wrong place.
 	libLines := strings.Count(library, "\n")
-	out := strings.Split(p.rewrite(), "\n")
+	out := strings.Split(pruned, "\n")
 	if libLines >= len(out) {
 		return program, true
 	}
@@ -318,15 +331,22 @@ func parseC(src string, staticOnly bool) *cparse {
 			(sep == '(' || !strings.Contains(l, "=")) {
 			continue
 		}
-		d := &cdef{name: name, fn: sep == '(', start: i, end: i,
-			refs: map[int]bool{}, refl: map[int]bool{}, slots: map[slotKey]bool{}}
+		// refs, refl and slots stay nil until scanLine first writes one: most
+		// definitions name few others, and three maps per definition over the
+		// whole generated unit was a measurable slice of the compiler's
+		// allocation (see the reachability comments on cdef).
+		d := &cdef{name: name, fn: sep == '(', start: i, end: i}
 		end, ok := defEnd(lines, i, d.fn)
 		if !ok {
 			return nil // a body or a table that does not end: not this shape
 		}
 		d.end = end
 		if !d.fn && strings.HasPrefix(name, "vt_") {
-			d.entries, d.targets = entriesOf(strings.Join(lines[d.start:d.end+1], ""))
+			body := lines[d.start]
+			if d.end > d.start {
+				body = strings.Join(lines[d.start:d.end+1], "")
+			}
+			d.entries, d.targets = entriesOf(body)
 			if len(d.entries) == 0 {
 				return nil
 			}
@@ -350,7 +370,7 @@ func parseC(src string, staticOnly bool) *cparse {
 			}
 		}
 	}
-	p.roots = &cdef{name: "int main", refs: map[int]bool{}, refl: map[int]bool{}, slots: map[slotKey]bool{}}
+	p.roots = &cdef{name: "int main"}
 	p.rootStart, p.rootEnd = mainAt, len(lines)-1
 	for k := mainAt; k < len(lines); k++ {
 		p.scanLine(lines[k], p.roots)
@@ -582,6 +602,9 @@ func (p *cparse) scanLine(line string, d *cdef) {
 	for i := 0; i < len(line); {
 		if line[i] == '-' && strings.HasPrefix(line[i:], dispatchPrefix) {
 			if n, ok := scanInt(line, i+len(dispatchPrefix), ']'); ok {
+				if d.slots == nil {
+					d.slots = map[slotKey]bool{}
+				}
 				d.slots[slotKey{owner: dispatchOwner(line, i), idx: n}] = true
 			}
 		}
@@ -594,8 +617,14 @@ func (p *cparse) scanLine(line string, d *cdef) {
 			i++
 		}
 		if idx, ok := p.index[line[start:i]]; ok && p.defs[idx] != d {
+			if d.refs == nil {
+				d.refs = map[int]bool{}
+			}
 			d.refs[idx] = true
 			if only {
+				if d.refl == nil {
+					d.refl = map[int]bool{}
+				}
 				d.refl[idx] = true
 			}
 		}
@@ -704,6 +733,13 @@ func (p *cparse) reach(skipReflection bool) ([]bool, map[slotKey]bool) {
 		// then live too: every live class is re-answered whenever anything
 		// changed.
 		grew := false
+		// Group the dispatches by slot index once per round: answers() used to
+		// walk the whole need map for every (class, slot) pair, every round,
+		// which on a dispatch-heavy program was the single largest cost in the
+		// compiler (measured on examples/webapp: about a quarter of emit CPU).
+		// need only grows inside follow(), which the queue drain above has
+		// just finished, so one index per round answers exactly as it did.
+		byIdx := needIndex(need)
 		for i, d := range p.defs {
 			if !live[i] || !strings.HasPrefix(d.name, "cls_") {
 				continue
@@ -713,7 +749,10 @@ func (p *cparse) reach(skipReflection bool) ([]bool, map[slotKey]bool) {
 				continue
 			}
 			for n, target := range p.defs[vt].targets {
-				if !p.answers(d.name[len("cls_"):], n, need) {
+				if target == "" {
+					continue
+				}
+				if !p.answersIdx(d.name[len("cls_"):], n, byIdx) {
 					continue
 				}
 				if idx, ok := p.index[target]; ok && !live[idx] {
@@ -728,15 +767,27 @@ func (p *cparse) reach(skipReflection bool) ([]bool, map[slotKey]bool) {
 	}
 }
 
-// answers reports whether class x fills slot idx: slots 0, 1 and 2 because the
+// needIndex groups the live dispatches by the slot index they read, owners
+// kept as a list: the question answersIdx asks is per index, and this is what
+// keeps it from re-walking every dispatch for every class and slot.
+func needIndex(need map[slotKey]bool) map[int][]string {
+	byIdx := make(map[int][]string, len(need))
+	for k := range need {
+		byIdx[k.idx] = append(byIdx[k.idx], k.owner)
+	}
+	return byIdx
+}
+
+// answersIdx reports whether class x fills slot idx: slots 0, 1 and 2 because the
 // runtime calls those on whatever object it is handed, and any other slot because
-// a live dispatch asks for that index on a class x inherits from.
-func (p *cparse) answers(x string, idx int, need map[slotKey]bool) bool {
+// a live dispatch asks for that index on a class x inherits from. byIdx is
+// needIndex's grouping of the need map answers used to scan whole.
+func (p *cparse) answersIdx(x string, idx int, byIdx map[int][]string) bool {
 	if idx < objectProtocolSlots {
 		return true
 	}
-	for k := range need {
-		if k.idx == idx && p.isSub(x, k.owner) {
+	for _, owner := range byIdx[idx] {
+		if p.isSub(x, owner) {
 			return true
 		}
 	}
@@ -768,6 +819,7 @@ func (p *cparse) rewrite() string {
 	// point the rest of the file at the wrong one.
 	out := make([]string, len(p.lines))
 	copy(out, p.lines)
+	byIdx := needIndex(p.need)
 	for _, d := range p.defs {
 		if d.fn || !strings.HasPrefix(d.name, "vt_") {
 			continue
@@ -775,7 +827,7 @@ func (p *cparse) rewrite() string {
 		kept := make([]string, len(d.entries))
 		dropped := false
 		for n := range d.entries {
-			if p.answers(d.name[len("vt_"):], n, p.need) {
+			if p.answersIdx(d.name[len("vt_"):], n, byIdx) {
 				kept[n] = d.entries[n]
 				continue
 			}
@@ -795,5 +847,109 @@ func (p *cparse) rewrite() string {
 		out[d.start] = prefix + d.name + "[" + strconv.Itoa(len(kept)) +
 			"] = {" + strings.Join(kept, ", ") + "};"
 	}
+	p.pruneStaticRoots(out)
 	return strings.Join(out, "\n")
+}
+
+// pruneStaticRoots blanks the startup registrations of statics no live code can
+// name, leaving the line itself in place: the rewrite never moves a line
+// (see rewrite), it only empties one.
+//
+// The collector reads every registered address as a root, so a registration is
+// needed exactly when the field can hold an object: when some code that runs can
+// write it. In the emitted C the only ways that happens are a def naming the
+// global -- the class's initializer, a method of the class, or a member table's
+// `.addr` for a reflective Field.set -- and the startup block itself. The
+// fixpoint's live set is a superset of what runs, and it follows reflection, so
+// asking it which definitions name G_X answers the question in the direction
+// that costs bytes rather than the one that frees a live object. A static whose
+// only namers are dead is a static that stays NULL for the whole run.
+//
+// What makes this safe rather than lucky is where the two ways of writing a
+// static are anchored. A field with an initializer is written by its class's
+// initializer, which the class record names (`.clinit =`), so a live class
+// keeps its initializer and every static the initializer assigns. A field
+// without one is written only by ordinary code, and every access to it -- a
+// read or a write -- is emitted as the class record's ty_clinit prefix
+// (clinitCall, clinitStmt) plus a literal use of the field's global. So a class
+// no live code names cannot have its initializer run, and no live line can
+// write the global either: the field it would have registered stays NULL.
+//
+// The one thing that would defeat it is a static written through a name the C
+// text does not carry. There is none: the global is file-local and the emitter
+// writes every access to it literally, `--native-header` declares natives and
+// not globals, and reflection reaches a field through its member table, whose
+// entry is a def like any other.
+func (p *cparse) pruneStaticRoots(out []string) {
+	// The statics a live definition names. A reference is recorded per
+	// definition by name (cdef.refs), which is what keeps this a set of names
+	// rather than another pass over the text.
+	named := map[string]bool{}
+	for i, d := range p.defs {
+		if !p.live[i] {
+			continue
+		}
+		for n := range d.refs {
+			named[p.defs[n].name] = true
+		}
+	}
+	// The entry point's own lines count too, except the registrations: a
+	// registration is the thing being decided, not a use. Everything else in
+	// main -- the runtime's class pointers, the argument array, a program's
+	// inlined startup -- is part of what runs.
+	for k := p.rootStart; k <= p.rootEnd; k++ {
+		if _, ok := registrationName(p.lines[k]); ok {
+			continue
+		}
+		p.namesOn(p.lines[k], named)
+	}
+	for k := p.rootStart; k <= p.rootEnd; k++ {
+		name, ok := registrationName(p.lines[k])
+		if !ok || named[name] {
+			continue
+		}
+		// A name the scan cannot resolve is kept: dropping a registration is
+		// only safe for a global this unit defines and nothing live names.
+		if _, ok := p.index[name]; !ok {
+			continue
+		}
+		out[k] = ""
+	}
+}
+
+// registrationName reads the static a startup registration names, and reports
+// false for any line that is not exactly that shape: an unrecognised line is
+// left alone, which is the direction that keeps a root rather than losing one.
+func registrationName(line string) (string, bool) {
+	s := strings.TrimSpace(line)
+	if !strings.HasPrefix(s, registerPrefix) || !strings.HasSuffix(s, ");") {
+		return "", false
+	}
+	name := s[len(registerPrefix) : len(s)-2]
+	if name == "" {
+		return "", false
+	}
+	for i := range len(name) {
+		if !isIdentByte(name[i]) {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+// namesOn adds the definitions one line of the entry point names to into.
+func (p *cparse) namesOn(line string, into map[string]bool) {
+	for i := 0; i < len(line); {
+		if !isIdentByte(line[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(line) && isIdentByte(line[i]) {
+			i++
+		}
+		if _, ok := p.index[line[start:i]]; ok {
+			into[line[start:i]] = true
+		}
+	}
 }

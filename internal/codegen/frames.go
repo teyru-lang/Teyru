@@ -327,10 +327,14 @@ func declEnd(body string, i int) int {
 // and `y` is a pointer-typed object of this frame like any other. Reading the
 // declaration to its own `;` and continuing from there would leave every
 // declaration inside it unnamed, which is what framePassRange exists to avoid.
-func framePass(body string, first int) (string, int) {
+// One shape is not registered: an emitter temporary that is a plain copy of a
+// word the map already names, consumed within its own statement with nothing
+// between the copy and its last use that could run the collector (the array
+// temps of boundCheck/elemStore). copyTempExempt states the exact condition.
+func framePass(body string, first int, named map[string]bool) (string, int) {
 	n := first
 	var pending []int
-	return framePassRange(body, &n, &pending), n - first
+	return framePassRange(body, &n, &pending, named), n - first
 }
 
 // framePassRange is framePass over one range of a body: the body itself, or the
@@ -341,12 +345,16 @@ func framePass(body string, first int) (string, int) {
 // declared inside an initializer is a temporary of the same statement and is
 // given its word back at the same statement end.
 //
+// `named` (the words the map names so far) is shared with the enclosing call
+// for the same reason: a copy of a word registered before the enclosing
+// declaration is a copy of a named word there too.
+//
 // The range begins at a declaration position, so the scan looks for one there
 // and not only after a separator: the first statement of a body is a declaration
 // as often as any other, and a scan that only looked just past a `;` or a `{`
 // left the first one out. A declaration inside a loop is registered once per
 // iteration with the same index (see the fixed-site note below).
-func framePassRange(s string, n *int, pending *[]int) string {
+func framePassRange(s string, n *int, pending *[]int, named map[string]bool) string {
 	var out strings.Builder
 	out.Grow(len(s) + len(s)/8)
 	for i := 0; i < len(s); {
@@ -387,14 +395,26 @@ func framePassRange(s string, n *int, pending *[]int) string {
 				   counter that advanced each time would walk off the end of
 				   the slot array on the second one; writing the same index
 				   again is the same word. */
+				exempt := !isCatch && eq >= 0 && strings.HasPrefix(name, "_") &&
+					copyTempExempt(s, eq, end, name, named)
 				if eq >= 0 {
 					// The initializer is scanned for declarations of its own;
 					// the registration of this one is written after them, and
 					// after the `;` that ends it.
 					out.WriteString(s[i:eq])
-					out.WriteString(framePassRange(s[eq:end], n, pending))
+					out.WriteString(framePassRange(s[eq:end], n, pending, named))
 				} else {
 					out.WriteString(s[i:end])
+				}
+				if exempt {
+					// No registration, no slot, no statement-end give-back:
+					// the word this copy was copied from names the object
+					// for the copy's whole life (copyTempExempt), so naming
+					// the copy would only take its address -- which keeps
+					// it in memory in a loop, where its only job is a null
+					// test and a length load.
+					i = end
+					continue
 				}
 				if isCatch {
 					// The pending exception is the one reference a catch frame
@@ -402,6 +422,7 @@ func framePassRange(s string, n *int, pending *[]int) string {
 					fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s.ex);", framePut, frameVar, *n, name)
 				} else {
 					fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s);", framePut, frameVar, *n, name)
+					named[name] = true
 					// The emitter's own temporaries start with an underscore;
 					// the variables of the source do not. Only a temporary is
 					// given back by the statement that declared it.
@@ -418,6 +439,190 @@ func framePassRange(s string, n *int, pending *[]int) string {
 		i++
 	}
 	return out.String()
+}
+
+// copyTempExempt: temporary `name` declared at s[eq:end] needs no
+// registration iff it is a plain copy of a named identifier, its last use
+// is before the statement end, and no call/statement-expression (except the
+// throwing ty_npe_msg/ty_aioobe) and no assignment/inc/dec/address-of of
+// source or temporary intervenes. See regionBreaksExemption for the proof.
+func copyTempExempt(s string, eq, end int, name string, named map[string]bool) bool {
+	src, ok := simpleCopySource(s[eq+1 : end-1])
+	if !ok || !named[src] {
+		return false
+	}
+	occ := wordOccurrences(s[end:], name)
+	if len(occ) == 0 {
+		return true
+	}
+	last := end + occ[len(occ)-1] + len(name)
+	if idx := strings.Index(s[end:], frameStmtEnd); idx >= 0 && last > end+idx {
+		return false
+	}
+	return !regionBreaksExemption(s[end:last], src, name)
+}
+
+// simpleCopySource strips casts and wrapping parentheses from an initializer
+// and reports the identifier that remains, if that is all there is. A string
+// literal inside the initializer can only make this reject: the paren scan
+// does not skip literals, so a literal parenthesis either leaves a quote in
+// the remainder (not an identifier, not a cast) or no match at all.
+func simpleCopySource(init string) (string, bool) {
+	t := strings.TrimSpace(init)
+	for strings.HasPrefix(t, "(") {
+		match := matchingParen(t)
+		if match == -1 {
+			return "", false
+		}
+		rest := strings.TrimSpace(t[match+1:])
+		if rest == "" {
+			t = strings.TrimSpace(t[1:match])
+			continue
+		}
+		if !isCastInner(t[1:match]) {
+			return "", false
+		}
+		t = rest
+	}
+	for i, c := range t {
+		if c > 127 || !isIdentByte(byte(c)) {
+			return "", false
+		}
+		if i == 0 && c >= '0' && c <= '9' {
+			return "", false
+		}
+	}
+	if t == "" {
+		return "", false
+	}
+	return t, true
+}
+
+func matchingParen(t string) int {
+	depth := 0
+	for i := range t {
+		switch t[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func isCastInner(s string) bool {
+	star := false
+	for _, c := range s {
+		switch {
+		case c == '*':
+			star = true
+		case c == ' ' || c == '\t' || (c <= 127 && isIdentByte(byte(c))):
+		default:
+			return false
+		}
+	}
+	return star && strings.TrimSpace(s) != ""
+}
+
+// wordOccurrences returns the offsets of whole-word occurrences of name.
+// Occurrences inside literals count too: that can only widen the span the
+// caller checks, never narrow it.
+func wordOccurrences(s, name string) []int {
+	var out []int
+	for i := 0; i+len(name) <= len(s); {
+		j := strings.Index(s[i:], name)
+		if j == -1 {
+			break
+		}
+		at := i + j
+		after := at + len(name)
+		if (at == 0 || !isIdentByte(s[at-1])) && (after == len(s) || !isIdentByte(s[after])) {
+			out = append(out, at)
+		}
+		i = at + len(name)
+	}
+	return out
+}
+
+// regionBreaksExemption scans the text between a copy's declaration and its
+// last use for the things that disqualify it: a call (an identifier followed
+// by `(` other than if/while/for/switch/sizeof/return and the two throwing
+// helpers, plus the indirect shapes `(*` and `](`), a statement expression,
+// and an assignment, increment, decrement or address-of of the source or the
+// temporary. A call may collect while the copy is the only name; a reseat of
+// the source leaves the copy alone with the object; the throwing helpers are
+// exempt because ty_throw does not return and, on the way in, none of this
+// has run yet.
+func regionBreaksExemption(region, src, name string) bool {
+	if strings.Contains(region, "({") || strings.Contains(region, "(*") || strings.Contains(region, "](") {
+		return true
+	}
+	for i := 0; i < len(region); {
+		c := region[i]
+		if !isIdentByte(c) || (c >= '0' && c <= '9') {
+			i++
+			continue
+		}
+		j := i
+		for j < len(region) && isIdentByte(region[j]) {
+			j++
+		}
+		word := region[i:j]
+		if word == "goto" {
+			return true
+		}
+		k := j
+		for k < len(region) && (region[k] == ' ' || region[k] == '\t' || region[k] == '\n') {
+			k++
+		}
+		if k < len(region) && region[k] == '(' {
+			switch word {
+			case "ty_npe_msg", "ty_aioobe", "if", "while", "for", "switch", "sizeof", "return":
+			default:
+				return true
+			}
+		}
+		i = j
+	}
+	for _, w := range []string{src, name} {
+		for _, at := range wordOccurrences(region, w) {
+			p := at
+			for p > 0 && (region[p-1] == ' ' || region[p-1] == '\t') {
+				p--
+			}
+			if p >= 2 && (region[p-2:p] == "++" || region[p-2:p] == "--") {
+				return true
+			}
+			if p > 0 && region[p-1] == '&' && (p == 1 || region[p-2] != '&') {
+				return true
+			}
+			q := at + len(w)
+			for q < len(region) && (region[q] == ' ' || region[q] == '\t' || region[q] == '\n') {
+				q++
+			}
+			if q >= len(region) {
+				continue
+			}
+			if q+1 < len(region) && (region[q:q+2] == "++" || region[q:q+2] == "--") {
+				return true
+			}
+			c := region[q]
+			if c == '=' && (q+1 >= len(region) || region[q+1] != '=') {
+				return true
+			}
+			if strings.IndexByte("+-*/%&|^", c) >= 0 && q+1 < len(region) && region[q+1] == '=' {
+				return true
+			}
+			if q+2 < len(region) && region[q+1] == '=' && (region[q:q+2] == "<<" || region[q:q+2] == ">>") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------- the kills
@@ -548,7 +753,14 @@ func (e *Emitter) emitMappedBody(cname string, extra []string, body func()) {
 	e.frameMap, e.useNow = prevMap, prevUse
 	temps := e.frameTemps
 	words := append(append([]string{}, extra...), temps...)
-	reg, n := framePass(text, len(words))
+	// The words the prologue registers itself -- parameters and values in
+	// flight -- are named from the start, so a copy of one of them can be
+	// exempt from its own registration (copyTempExempt).
+	named := make(map[string]bool, len(words))
+	for _, nm := range words {
+		named[nm] = true
+	}
+	reg, n := framePass(text, len(words), named)
 	if n == 0 && len(words) == 0 {
 		e.code.WriteString(reg)
 		return
