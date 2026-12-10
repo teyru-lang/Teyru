@@ -606,10 +606,46 @@ static int ty_tls_set_host(SSL *ssl, const char *host) {
   return 0;
 }
 
+/* ALPN selection for a server that asked for it (ty_tls_accept_alpn): the
+   first protocol the client offered wins, and the Teyru half then reads the
+   negotiated name back (ty_tls_alpn) and refuses the connection if it is not
+   the one it asked for. Selecting "the client's first choice" rather than a
+   list baked into this file keeps the protocol list a caller decision. */
+static int ty_tls_alpn_select(SSL *ssl, const unsigned char **out,
+                              unsigned char *outlen, const unsigned char *in,
+                              unsigned int inlen, void *arg) {
+  (void)ssl;
+  (void)arg;
+  if (inlen == 0) return SSL_TLSEXT_ERR_NOACK;
+  unsigned int first = in[0];
+  if (first == 0 || first > inlen - 1 || first > 255) return SSL_TLSEXT_ERR_NOACK;
+  /* *out is a pointer the caller fills in, not a buffer to copy into: the
+     length OpenSSL hands in on *outlen is 0, and the selected protocol is
+     handed back by pointing into the client's offer list. */
+  *out = in + 1;
+  *outlen = (unsigned char)first;
+  return SSL_TLSEXT_ERR_OK;
+}
+
+/* One protocol name in ALPN wire form (a length byte and the name), or -1
+   when the name cannot be one: empty, or longer than the length byte holds. */
+static int ty_tls_alpn_wire(tystr *proto, unsigned char *buf, unsigned int *len) {
+  if (!proto) return -1;
+  int64_t n = proto->blen;
+  if (n <= 0 || n > 255) return -1;
+  buf[0] = (unsigned char)n;
+  memcpy(buf + 1, TY_STR_DATA(proto), (size_t)n);
+  *len = (unsigned int)n + 1;
+  return 0;
+}
+
 /* A session over an already connected descriptor, with the handshake done. mode
    is 0 for the client and 1 for the server; the client is the one that carries
-   a name to check the certificate against. */
-static int32_t ty_tls_handshake(int32_t ctx, int32_t fd, const char *host, int server) {
+   a name to check the certificate against. alpn is one protocol in wire form
+   for the client to offer, or NULL when ALPN was not asked for; the server
+   side selects through the context callback ty_tls_accept_alpn installs. */
+static int32_t ty_tls_handshake(int32_t ctx, int32_t fd, const char *host, int server,
+                                const unsigned char *alpn, unsigned int alpn_len) {
   ty_tls_detail[0] = 0;
   ty_tls_bio_err = 0;
   SSL_CTX *c = ty_tls_ctx_of(ctx);
@@ -633,6 +669,11 @@ static int32_t ty_tls_handshake(int32_t ctx, int32_t fd, const char *host, int s
      layer's loop -- send until the last byte is out -- and moving the buffer
      between them is allowed, which is what the loop does. */
   SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_AUTO_RETRY);
+  if (!server && alpn && SSL_set_alpn_protos(ssl, alpn, alpn_len) != 0) {
+    SSL_free(ssl);
+    ty_tls_reason_openssl();
+    return TY_TLS_CONFIG;
+  }
   if (!server && ty_tls_set_host(ssl, host) != 0) {
     SSL_free(ssl);
     ERR_clear_error();
@@ -675,11 +716,58 @@ static int32_t ty_tls_handshake(int32_t ctx, int32_t fd, const char *host, int s
 int32_t ty_tls_connect(int32_t ctx, int32_t fd, tystr *host) {
   const char *name = host ? ty_tls_cstr(host) : NULL;
   if (!name) return -EINVAL;
-  return ty_tls_handshake(ctx, fd, name, 0);
+  return ty_tls_handshake(ctx, fd, name, 0, NULL, 0);
+}
+
+/* The client handshake offering one ALPN protocol. The offer is per-session
+   (SSL_set_alpn_protos, not the context's), so a shared cached client context
+   still serves plain handshakes exactly as before. */
+int32_t ty_tls_connect_alpn(int32_t ctx, int32_t fd, tystr *host, tystr *proto) {
+  const char *name = host ? ty_tls_cstr(host) : NULL;
+  if (!name) return -EINVAL;
+  unsigned char wire[256];
+  unsigned int wire_len = 0;
+  if (ty_tls_alpn_wire(proto, wire, &wire_len) != 0) return -EINVAL;
+  return ty_tls_handshake(ctx, fd, name, 0, wire, wire_len);
 }
 
 int32_t ty_tls_accept(int32_t ctx, int32_t fd) {
-  return ty_tls_handshake(ctx, fd, NULL, 1);
+  return ty_tls_handshake(ctx, fd, NULL, 1, NULL, 0);
+}
+
+/* The server handshake with ALPN selection on: the context callback is set
+   here and only here, never for a plain accept, so an HTTP/1.1 server whose
+   client offers h2 in ALPN still speaks HTTP/1.1 unselected. `proto` is the
+   name the caller will require afterwards (ty_tls_alpn); this layer selects
+   the client's first offer and lets the caller judge it. Setting the
+   callback is therefore sticky on this context: a context used for ALPN
+   accepts is a context for ALPN servers, which is how Http2Server uses its
+   own. */
+int32_t ty_tls_accept_alpn(int32_t ctx, int32_t fd, tystr *proto) {
+  unsigned char wire[256];
+  unsigned int wire_len = 0;
+  if (ty_tls_alpn_wire(proto, wire, &wire_len) != 0) return -EINVAL;
+  SSL_CTX *c = ty_tls_ctx_of(ctx);
+  if (!c) {
+    ty_tls_reason("the TLS context is not open");
+    return -EBADF;
+  }
+  SSL_CTX_set_alpn_select_cb(c, ty_tls_alpn_select, NULL);
+  return ty_tls_handshake(ctx, fd, NULL, 1, NULL, 0);
+}
+
+/* The protocol ALPN negotiated for a session, or "" when none did: either
+   the handshake offered none or the peer selected none. A caller that
+   required a protocol compares against this rather than trusting that the
+   offer it made is the one the peer took. */
+tystr *ty_tls_alpn(int32_t session) {
+  SSL *ssl = ty_tls_session_of(session);
+  if (!ssl) return ty_str_new("", 0);
+  const unsigned char *data = NULL;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected(ssl, &data, &len);
+  if (!data || len == 0) return ty_str_new("", 0);
+  return ty_str_new((const char *)data, (int64_t)len);
 }
 
 /* ---- the stream ------------------------------------------------------- */

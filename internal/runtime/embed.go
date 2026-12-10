@@ -81,6 +81,17 @@ var NIO string
 //go:embed src/tyrt_sqlite.c
 var Sqlite string
 
+// Quic is tyrt_quic.c: QUIC over UDP through ngtcp2, the C half of
+// lib/74_http3.teyru's Http3QuicFactory. It is a file of its own because it
+// is the one part of the runtime that speaks QUIC, and because it loads
+// libngtcp2, libngtcp2_crypto_ossl and the OpenSSL slice it needs with
+// dlopen at run time rather than linking them, so a program that never
+// opens a QUIC connection still says what the load would have needed only
+// by carrying the loader.
+//
+//go:embed src/tyrt_quic.c
+var Quic string
+
 // Proc is tyrt_proc.c: starting another program and talking to it over pipes —
 // the C half of java.lang.ProcessBuilder. It is a file of its own for the same
 // reason Net is: a program that never starts a child should not have to read

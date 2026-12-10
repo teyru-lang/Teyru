@@ -1112,6 +1112,23 @@ TY_TLS_STUB int32_t ty_tls_accept(int32_t ctx, int32_t fd) {
   (void)fd;
   tls_absent("Net.tlsAccept0");
 }
+TY_TLS_STUB int32_t ty_tls_connect_alpn(int32_t ctx, int32_t fd, tystr *host, tystr *proto) {
+  (void)ctx;
+  (void)fd;
+  (void)host;
+  (void)proto;
+  tls_absent("Net.tlsConnectAlpn0");
+}
+TY_TLS_STUB int32_t ty_tls_accept_alpn(int32_t ctx, int32_t fd, tystr *proto) {
+  (void)ctx;
+  (void)fd;
+  (void)proto;
+  tls_absent("Net.tlsAcceptAlpn0");
+}
+TY_TLS_STUB tystr *ty_tls_alpn(int32_t session) {
+  (void)session;
+  tls_absent("Net.tlsAlpn0");
+}
 TY_TLS_STUB int32_t ty_tls_read(int32_t session, tyarr *buf, int32_t off, int32_t len) {
   (void)session;
   (void)buf;

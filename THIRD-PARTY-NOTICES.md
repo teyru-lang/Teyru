@@ -104,7 +104,7 @@ tzdata；其餘的區域在沒有 tzdata 的主機（Windows，或沒裝 tzdata 
 的，不要手改；改執行期之後執行 `make notices` 重新產生）：
 
 <!-- BEGIN GENERATED: internal/runtime/src -->
-執行期目前有 15 個檔案：
+執行期目前有 16 個檔案：
 
 - `tyrt.c`
 - `tyrt.h`
@@ -116,6 +116,7 @@ tzdata；其餘的區域在沒有 tzdata 的主機（Windows，或沒裝 tzdata 
 - `tyrt_plat_posix.c`
 - `tyrt_plat_win.c`
 - `tyrt_proc.c`
+- `tyrt_quic.c`
 - `tyrt_reflect.c`
 - `tyrt_sqlite.c`
 - `tyrt_thread.c`

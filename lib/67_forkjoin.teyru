@@ -15,16 +15,13 @@ package teyru
  *
  * What this is not, stated honestly so nobody reasons from the name:
  *
- *   - There is one shared deque per pool, not one per worker. Java gives
- *     every worker its own deque, takes from its own tail (LIFO), and
- *     steals from another worker's head (FIFO) when idle. Here every take
- *     -- a worker claiming work, a worker helping while it joins -- comes
- *     from the tail of the one deque, under the pool's monitor. That keeps
- *     the load-bearing property (the most recently forked task is the next
- *     one run, so a joining thread digs into the freshest work first) and
- *     drops the rest: no per-worker deques, no stealing, and every take
- *     contends on one monitor. The runtime has no hardware atomics, so
- *     nothing here is lock-free either way.
+ *   - Every worker has its own deque, as in Java: the owner pushes and
+ *     pops at its tail (LIFO), and a worker with nothing of its own steals
+ *     from the head (FIFO) of another worker's deque. Idle workers steal
+ *     when they claim work; a joining worker runs its own tail first and
+ *     steals only when its own deque is empty. All deques are still
+ *     guarded by the one pool monitor: one deque per worker, under
+ *     monitors.
  *
  *   - Helping happens only on the pool that owns the task, and only from
  *     that pool's own workers. A thread outside the pool that joins or
@@ -411,32 +408,50 @@ class FJRunnableTask extends ForkJoinTask<Void> {
   }
 }
 
-/* Java's ForkJoinPool, sized to this runtime: a fixed set of workers over
-   one shared deque.
+/* One worker's slice of a ForkJoinPool: its index in the pool's worker
+   array and the deque only it pushes and pops from the tail. The pair
+   travels in a ThreadLocal, so fork() finds the calling worker's own
+   deque and join-helping finds it too, without asking the thread for a
+   name. Fields carry the fj prefix so no subclass field can hide them. */
+class FJWorkerState {
+  ForkJoinPool fjPool
+  int fjIndex
+  ArrayDeque<ForkJoinTask<?>> fjDeque = new ArrayDeque<ForkJoinTask<?>>()
+
+  FJWorkerState(ForkJoinPool fjPool, int fjIndex) {
+    this.fjPool = fjPool
+    this.fjIndex = fjIndex
+  }
+}
+
+/* Java's ForkJoinPool, sized to this runtime: a fixed set of workers,
+   each over its own deque.
  *
  * Everything the pool decides is decided under this object's monitor: the
- * deque, the worker count and the shutdown flags. A worker takes work
- * from the tail of the deque; so does a worker helping in join(). That is
- * the whole scheduling policy, and the header comment above says what it
- * leaves out.
+ * per-worker deques, the worker count and the shutdown flags. An owner
+ * takes from the tail of its own deque; a worker with nothing of its own
+ * steals from the head of another worker's deque, in claim() and in
+ * join-helping alike. That is the whole scheduling policy, and the
+ * header comment above says what it leaves out.
  *
  * Workers wait on this monitor for work, and every wait re-tests its
  * condition, so a wakeup meant for awaitTermination costs a loop and not
  * a task -- the same arrangement, and the same notifyAll price, as
  * ThreadPool in 37_executor.teyru. */
 class ForkJoinPool implements Executor {
-  private ArrayDeque<ForkJoinTask<?>> queue = new ArrayDeque<ForkJoinTask<?>>()
+  private FJWorkerState[] fjWorkers
+  private int fjSubmitCursor
   private int parallelism
   private int workers
   private boolean shutdown
   private boolean stopped
   private boolean daemonWorkers
 
-  /* The pool the calling thread is a worker of, or null outside every
-     pool. Workers set it for their whole life; it is what fork() reads to
-     find its pool and what join() reads to decide whether helping is
-     this thread's to do. */
-  private static ThreadLocal<ForkJoinPool> CURRENT = new ThreadLocal<ForkJoinPool>()
+  /* The worker state of the calling thread, or null outside every pool.
+     Workers set it for their whole life; it is what fork() reads to find
+     its pool and its own deque, and what join() reads to decide whether
+     helping is this thread's to do. */
+  private static ThreadLocal<FJWorkerState> fjCurrentWorker = new ThreadLocal<FJWorkerState>()
   private static ForkJoinPool common
   private static Object commonLock = new Object()
 
@@ -456,7 +471,8 @@ class ForkJoinPool implements Executor {
   /* The pool the calling thread works for, or null when it is no pool's
      worker. */
   static ForkJoinPool currentPoolOrNull() {
-    return ForkJoinPool.CURRENT.get()
+    FJWorkerState fjState = ForkJoinPool.fjCurrentWorker.get()
+    return fjState == null ? null : fjState.fjPool
   }
 
   public ForkJoinPool() {
@@ -473,6 +489,12 @@ class ForkJoinPool implements Executor {
     }
     this.parallelism = parallelism
     this.daemonWorkers = daemonWorkers
+    this.fjWorkers = new FJWorkerState[parallelism]
+    int fjW = 0
+    while (fjW < parallelism) {
+      this.fjWorkers[fjW] = new FJWorkerState(this, fjW)
+      fjW = fjW + 1
+    }
     /* Under the monitor, which is what startWorker expects: the fields it
        and claim() guard must not be written from outside the critical
        section they are read in, and a worker started a moment ago blocks
@@ -480,23 +502,24 @@ class ForkJoinPool implements Executor {
     synchronized (this) {
       int i = 0
       while (i < parallelism) {
-        this.startWorker()
+        this.startWorker(i)
         i = i + 1
       }
     }
   }
 
-  /* Start one worker. Called with this pool's monitor held. The worker
-     announces this pool as its current pool before its first claim, so
-     every fork() it makes lands back here. */
-  private void startWorker() {
+  /* Start the worker with the given index. Called with this pool's monitor
+     held. The worker announces its state before its first claim, so every
+     fork() it makes lands back on its own deque. */
+  private void startWorker(int fjIndex) {
     this.workers = this.workers + 1
     final ForkJoinPool self = this
+    final FJWorkerState fjState = this.fjWorkers[fjIndex]
     Runnable body = new Runnable() {
       public void run() {
-        ForkJoinPool.CURRENT.set(self)
+        ForkJoinPool.fjCurrentWorker.set(fjState)
         while (true) {
-          ForkJoinTask<?> task = self.claim()
+          ForkJoinTask<?> task = self.claim(fjState)
           if (task == null) {
             return
           }
@@ -513,19 +536,41 @@ class ForkJoinPool implements Executor {
     t.start()
   }
 
-  /* The next task for a worker, or null when the pool is finished with
-     it. The tail is taken because the tail is where the freshest work is:
-     a single shared deque has no owner-local end to favour instead, and
-     taking the newest first is what puts a joining worker onto the work
-     its own fork() just queued. */
-  private ForkJoinTask<?> claim() {
+  /* Take the next task for a worker: its own tail first, then steal from
+     the head of another worker's deque. Called with this pool's monitor
+     held, which is what makes owner-pop and steal meet safely on the
+     same deque. */
+  private ForkJoinTask<?> fjTakeLocked(FJWorkerState fjState) {
+    ForkJoinTask<?> fjOwn = fjState.fjDeque.pollLast()
+    if (fjOwn != null) {
+      return fjOwn
+    }
+    int fjCount = this.fjWorkers.length
+    int fjStep = 1
+    while (fjStep < fjCount) {
+      int fjVictim = (fjState.fjIndex + fjStep) % fjCount
+      ForkJoinTask<?> fjStolen = this.fjWorkers[fjVictim].fjDeque.pollFirst()
+      if (fjStolen != null) {
+        return fjStolen
+      }
+      fjStep = fjStep + 1
+    }
+    return null
+  }
+
+  /* The next task for an idle worker, or null when the pool is finished
+     with it. An idle worker takes its own tail, then steals: scanning
+     every other deque is what finds work an owner has forked and is
+     itself too busy, or blocked in join(), to reach. */
+  private ForkJoinTask<?> claim(FJWorkerState fjState) {
     synchronized (this) {
       while (true) {
-        if (!this.queue.isEmpty()) {
-          return this.queue.pollLast()
+        ForkJoinTask<?> fjTask = this.fjTakeLocked(fjState)
+        if (fjTask != null) {
+          return fjTask
         }
         if (this.shutdown) {
-          /* The queue is empty in this same critical section, so nothing
+          /* Every deque is empty in this same critical section, so nothing
              accepted is stranded: shutdown lets the queue drain, and only
              then do the workers leave. */
           this.workers = this.workers - 1
@@ -544,29 +589,46 @@ class ForkJoinPool implements Executor {
   }
 
   /* Run one queued task on the calling thread, answering whether there
-     was one. This is the helping step of join(): the thread that took the
-     task off the deque is the thread that runs it, monitor released first
-     so the task may fork and join of its own. */
+     was one. This is the helping step of join(): the helper runs its own
+     deque's tail first -- the freshest work its own fork() queued -- and
+     steals from another deque's head only when its own is empty. The
+     thread that took the task is the thread that runs it, monitor
+     released first so the task may fork and join of its own. */
   boolean helpRun() {
+    FJWorkerState fjState = ForkJoinPool.fjCurrentWorker.get()
+    if (fjState == null || fjState.fjPool != this) {
+      return false
+    }
     ForkJoinTask<?> task
     synchronized (this) {
-      if (this.queue.isEmpty()) {
-        return false
-      }
-      task = this.queue.pollLast()
+      task = this.fjTakeLocked(fjState)
+    }
+    if (task == null) {
+      return false
     }
     task.execTask()
     return true
   }
 
   /* Queue a task for this pool's workers, waking them. Called by
-     ForkJoinTask.submitTo with no monitor held. */
+     ForkJoinTask.submitTo with no monitor held. A worker of this pool
+     queues on its own deque, which is what fork() means; any other
+     caller is spread round-robin over the deques so an outside burst
+     does not pile onto one worker. */
   void enqueue(ForkJoinTask<?> task) {
     synchronized (this) {
       if (this.shutdown) {
         throw new RejectedExecutionException("the pool has been shut down")
       }
-      this.queue.addLast(task)
+      FJWorkerState fjState = ForkJoinPool.fjCurrentWorker.get()
+      FJWorkerState fjTarget
+      if (fjState != null && fjState.fjPool == this) {
+        fjTarget = fjState
+      } else {
+        fjTarget = this.fjWorkers[this.fjSubmitCursor]
+        this.fjSubmitCursor = (this.fjSubmitCursor + 1) % this.fjWorkers.length
+      }
+      fjTarget.fjDeque.addLast(task)
       this.notifyAll()
     }
   }
@@ -635,10 +697,15 @@ class ForkJoinPool implements Executor {
     synchronized (this) {
       this.shutdown = true
       this.stopped = true
-      while (!this.queue.isEmpty()) {
-        ForkJoinTask<?> task = this.queue.pollLast()
-        dropped.add(task)
-        task.cancel(false)
+      int fjIndex = 0
+      while (fjIndex < this.fjWorkers.length) {
+        ArrayDeque<ForkJoinTask<?>> fjDeque = this.fjWorkers[fjIndex].fjDeque
+        while (!fjDeque.isEmpty()) {
+          ForkJoinTask<?> task = fjDeque.pollLast()
+          dropped.add(task)
+          task.cancel(false)
+        }
+        fjIndex = fjIndex + 1
       }
       this.notifyAll()
     }

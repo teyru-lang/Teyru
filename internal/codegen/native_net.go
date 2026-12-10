@@ -154,6 +154,22 @@ var nativeNetTable = registerNativeNet(map[string]nativeFn{
 		fn:    "ty_tls_accept",
 		proto: "int32_t ty_tls_accept(int32_t, int32_t)",
 	},
+	// The ALPN handshakes: the client offers one protocol name, the server
+	// selects the client's first offer (its callback is installed by the
+	// accept entry only, so a plain accept never selects), and tlsAlpn0
+	// reads back what was negotiated, "" for none.
+	"Net.tlsConnectAlpn0(I,I,String,String)": {
+		fn:    "ty_tls_connect_alpn",
+		proto: "int32_t ty_tls_connect_alpn(int32_t, int32_t, tystr *, tystr *)",
+	},
+	"Net.tlsAcceptAlpn0(I,I,String)": {
+		fn:    "ty_tls_accept_alpn",
+		proto: "int32_t ty_tls_accept_alpn(int32_t, int32_t, tystr *)",
+	},
+	"Net.tlsAlpn0(I)": {
+		fn:    "ty_tls_alpn",
+		proto: "tystr *ty_tls_alpn(int32_t)",
+	},
 	// The same contract as Net.read0 and Net.write0, over a session: a read
 	// returns what the record had, 0 at the end of the stream and a negative
 	// code on failure, and a write loops until the last byte is out.

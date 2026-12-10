@@ -52,10 +52,8 @@ package teyru
 // extend Exception rather than RuntimeException, as java.io does: a program
 // that talks to the network or the disk is expected to say what it does when
 // the other end is not there.
-
 class IOException extends Exception {
-  public IOException() {
-  }
+  public IOException() {}
   public IOException(String message) {
     super(message)
   }
@@ -68,8 +66,7 @@ class IOException extends Exception {
 // resolving or timing out: a refused connection, a broken pipe, a write to a
 // socket the peer has closed.
 class SocketException extends IOException {
-  public SocketException() {
-  }
+  public SocketException() {}
   public SocketException(String message) {
     super(message)
   }
@@ -80,16 +77,14 @@ class SocketException extends IOException {
 // "the client is gone", because the first is worth waiting for and the second
 // is a connection to close.
 class SocketTimeoutException extends IOException {
-  public SocketTimeoutException() {
-  }
+  public SocketTimeoutException() {}
   public SocketTimeoutException(String message) {
     super(message)
   }
 }
 
 class UnknownHostException extends IOException {
-  public UnknownHostException() {
-  }
+  public UnknownHostException() {}
   public UnknownHostException(String message) {
     super(message)
   }
@@ -99,8 +94,7 @@ class UnknownHostException extends IOException {
 // middle of what was being read. read() and read(byte[],int,int) report the
 // same event as -1, which is Java's contract and what a loop checks for.
 class EOFException extends IOException {
-  public EOFException() {
-  }
+  public EOFException() {}
   public EOFException(String message) {
     super(message)
   }
@@ -124,8 +118,7 @@ class LineTooLongException extends IOException {
 // different names, and the names here say what happened rather than which part
 // of the protocol noticed.
 class TlsException extends IOException {
-  public TlsException() {
-  }
+  public TlsException() {}
   public TlsException(String message) {
     super(message)
   }
@@ -136,8 +129,7 @@ class TlsException extends IOException {
 // that does not reach a trust anchor, and its message carries the reason
 // OpenSSL gave, because "the certificate is not trusted" is only half an answer.
 class TlsCertificateException extends TlsException {
-  public TlsCertificateException() {
-  }
+  public TlsCertificateException() {}
   public TlsCertificateException(String message) {
     super(message)
   }
@@ -150,8 +142,7 @@ class TlsCertificateException extends TlsException {
 // wrong certificate -- and because a client that reported it as "not trusted"
 // would send its user looking at the trust store.
 class TlsHostnameException extends TlsException {
-  public TlsHostnameException() {
-  }
+  public TlsHostnameException() {}
   public TlsHostnameException(String message) {
     super(message)
   }
@@ -161,8 +152,7 @@ class TlsHostnameException extends TlsException {
 // version or cipher, a peer that speaks another protocol entirely, a connection
 // that went away in the middle, or a record that did not authenticate.
 class TlsHandshakeException extends TlsException {
-  public TlsHandshakeException() {
-  }
+  public TlsHandshakeException() {}
   public TlsHandshakeException(String message) {
     super(message)
   }
@@ -173,8 +163,7 @@ class TlsHandshakeException extends TlsException {
 // present its certificate cannot serve, so this is raised where the pair is
 // given to it rather than on the first connection.
 class TlsConfigException extends TlsException {
-  public TlsConfigException() {
-  }
+  public TlsConfigException() {}
   public TlsConfigException(String message) {
     super(message)
   }
@@ -312,6 +301,21 @@ final class Net {
   }
   public static int tlsAccept0(int ctx, int fd) {
     throw new IllegalStateException("Net.tlsAccept0 is implemented in C")
+  }
+  // The ALPN handshakes. The client's proto is the one name offered, per
+  // session, so the shared default context above is untouched by it. The
+  // server's proto is the name the caller will require afterwards; the C
+  // half selects the client's first offer and alpn() below reads the result
+  // back, because an offer made is not an offer taken.
+  public static int tlsConnectAlpn0(int ctx, int fd, String host, String proto) {
+    throw new IllegalStateException("Net.tlsConnectAlpn0 is implemented in C")
+  }
+  public static int tlsAcceptAlpn0(int ctx, int fd, String proto) {
+    throw new IllegalStateException("Net.tlsAcceptAlpn0 is implemented in C")
+  }
+  // The protocol ALPN negotiated for a session, "" when none did.
+  public static String tlsAlpn0(int session) {
+    throw new IllegalStateException("Net.tlsAlpn0 is implemented in C")
   }
   // The stream, with the contract of read0 and write0: a read returns what the
   // record had, 0 at the end of the stream and a negative code on failure, and
@@ -697,7 +701,7 @@ class Socket extends Object implements AutoCloseable {
   }
 
   public boolean isConnected() {
-    return fd >= 0 && !closed
+    return fd >= 0 &&!closed
   }
 
   // Closing the socket closes both streams, as Java's does: they are views of
@@ -958,8 +962,7 @@ class SocketInputStream extends InputStream {
   // Nothing to do: the C writes every call straight to the socket, so there is
   // no user-space buffer to push out. Java's socket streams have the same
   // no-op flush() and for the same reason.
-  public void flush() {
-  }
+  public void flush() {}
 
   // Fills the buffer, returning false at the end of the stream. A short read is
   // not the end: read() returns what the kernel had, and the next call asks
@@ -1018,8 +1021,7 @@ class SocketOutputStream extends Object implements AutoCloseable {
     socket.close()
   }
 
-  public void flush() {
-  }
+  public void flush() {}
 }
 
 // ---------------------------------------------------------------- TLS
@@ -1062,7 +1064,7 @@ final class Tls {
   // whose key does not belong to its certificate hears about it now.
   public static int serverContext(String certificate, String privateKey) {
     return Net.tlsOk(Net.tlsServerContext0(pemOf(certificate), pemOf(privateKey)),
-        "load " + certificate + " and " + privateKey)
+      "load " + certificate + " and " + privateKey)
   }
 
   // The PEM text of a file, which is what both the C half and the exceptions
@@ -1158,6 +1160,64 @@ class TlsSocket extends Socket {
     return secure
   }
 
+  // The client handshake offering one ALPN protocol (for example "h2"), with
+  // the system's trust anchors, or with a PEM file's added to them. Whether
+  // the peer selected it is alpn()'s to answer, and a caller that required a
+  // protocol checks: offering "h2" to a peer that selects "http/1.1" gets a
+  // handshake that worked and a session that must not be spoken HTTP/2 over.
+  public static TlsSocket startAlpn(Socket plain, String host, String caFile, String proto) {
+    if (plain == null) {
+      throw new NullPointerException("socket")
+    }
+    TlsSocket secure = new TlsSocket(plain.getDescriptor())
+    try {
+      secure.handshakeAlpn(Tls.clientContext(caFile), host, proto)
+    } catch (IOException e) {
+      plain.close()
+      throw e
+    }
+    plain.handOverDescriptor()
+    return secure
+  }
+
+  // The server handshake with ALPN selection on, on a connection a listener
+  // just accepted. `proto` is the name the caller requires; alpn() says what
+  // was actually selected, and a caller that requires a protocol closes the
+  // connection when it is not that one.
+  public static TlsSocket acceptAlpn(Socket plain, int ctx, String proto) {
+    if (plain == null) {
+      throw new NullPointerException("socket")
+    }
+    TlsSocket secure = new TlsSocket(plain.getDescriptor())
+    try {
+      secure.handshakeAlpn(ctx, "", proto)
+    } catch (IOException e) {
+      plain.close()
+      throw e
+    }
+    plain.handOverDescriptor()
+    return secure
+  }
+
+  private void handshakeAlpn(int ctx, String host, String proto) {
+    int h
+    if (host.length() == 0) {
+      h = Net.tlsOk(Net.tlsAcceptAlpn0(ctx, getDescriptor(), proto), "TLS handshake")
+    } else {
+      h = Net.tlsOk(Net.tlsConnectAlpn0(ctx, getDescriptor(), host, proto), "TLS handshake with " + host)
+    }
+    session = h
+  }
+
+  // The protocol ALPN negotiated for this connection, "" when the handshake
+  // negotiated none.
+  public String alpn() {
+    if (session < 0) {
+      return ""
+    }
+    return Net.tlsAlpn0(session)
+  }
+
   private void handshake(int ctx, String host, boolean server) {
     int h
     if (server) {
@@ -1215,8 +1275,7 @@ class TlsSocket extends Socket {
   // connection that went away mid-record -- which is exactly the failure a
   // caller trying to be tidy would be creating.
   public void shutdownOutput() {
-    throw new UnsupportedOperationException(
-        "shutdownOutput is not available on a TLS socket: close() sends the close_notify that ends the stream")
+    throw new UnsupportedOperationException("shutdownOutput is not available on a TLS socket: close() sends the close_notify that ends the stream")
   }
 
   // Ends the TLS session and then the descriptor. The close_notify goes out
@@ -1251,6 +1310,12 @@ class TlsServer {
   // The handshake on a connection a listener just accepted.
   public Socket accept(Socket plain) {
     return TlsSocket.accept(plain, ctx)
+  }
+
+  // The handshake on a connection a listener just accepted, with ALPN
+  // selection on; proto is the name the caller will require of alpn().
+  public TlsSocket acceptAlpn(Socket plain, String proto) {
+    return TlsSocket.acceptAlpn(plain, ctx, proto)
   }
 
   // A context is freed when the server that owns it is closed. A caller that
