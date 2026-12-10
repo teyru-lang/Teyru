@@ -1,0 +1,688 @@
+package teyru
+
+/* java.util.concurrent's fork/join half: ForkJoinTask, RecursiveTask,
+   RecursiveAction and ForkJoinPool.
+ *
+ * The shape is Java's, and so is the one behaviour everything else depends
+ * on: a thread that joins a task it is waiting for helps. A worker that
+ * forks two halves and joins the first does not sit idle while the second
+ * half waits in the queue; it runs queued work itself, which is what lets
+ * recursive fork/join terminate on a pool too small to hold every task at
+ * once. A fake pool that merely ran submitted work inline would break that
+ * contract (and with it, which thread a task observed), so this pool is a
+ * real one -- fixed worker threads over the Thread machinery, exactly as
+ * ThreadPool in 37_executor.teyru is.
+ *
+ * What this is not, stated honestly so nobody reasons from the name:
+ *
+ *   - There is one shared deque per pool, not one per worker. Java gives
+ *     every worker its own deque, takes from its own tail (LIFO), and
+ *     steals from another worker's head (FIFO) when idle. Here every take
+ *     -- a worker claiming work, a worker helping while it joins -- comes
+ *     from the tail of the one deque, under the pool's monitor. That keeps
+ *     the load-bearing property (the most recently forked task is the next
+ *     one run, so a joining thread digs into the freshest work first) and
+ *     drops the rest: no per-worker deques, no stealing, and every take
+ *     contends on one monitor. The runtime has no hardware atomics, so
+ *     nothing here is lock-free either way.
+ *
+ *   - Helping happens only on the pool that owns the task, and only from
+ *     that pool's own workers. A thread outside the pool that joins or
+ *     invokes simply waits, as Java's does.
+ *
+ *   - There is no Runtime.availableProcessors() in this standard library,
+ *     so the no-argument constructor and the common pool are sized 2.
+ *     Java sizes them from the processor count; a program that prints
+ *     getParallelism() of either will see a different number here.
+ *
+ *   - cancel never interrupts. Cancelling a task that has not started
+ *     marks it cancelled and it is skipped when a worker reaches it;
+ *     cancelling one that is running answers false. Java's cancel(true)
+ *     would deliver an interrupt this library does not use.
+ *
+ *   - shutdownNow() drains the queue, cancels what was queued, and hands
+ *     it back; a task already running runs to its end. It does not
+ *     interrupt, for the same reason ThreadPool's does not.
+ *
+ * The common pool's workers are daemon, as in Java, so a program that
+ * forks onto it and returns from main still ends. A pool a program builds
+ * itself has non-daemon workers and keeps the process alive until it is
+ * shut down, as ThreadPool's do: shut your pools down.
+ *
+ * Not declared: the constructors taking a worker-thread factory or an
+ * uncaught-exception handler, ForkJoinTask.invokeAll, and the monitoring
+ * methods (getSurplusQueuedTasks and kin). A path that is not here throws
+ * nothing because it does not exist; the paths that are here never answer
+ * a silent null for a failure -- get() wraps it in ExecutionException and
+ * join() rethrows unchecked failures as they are. */
+
+/* Java's ForkJoinTask: a task with a result, meant to be forked and joined
+   from inside other tasks.
+ *
+ * Extending RecursiveTask or RecursiveAction (below) is how a program
+ * writes one: each declares the compute() a subclass fills in. This class
+ * carries the state every such task shares -- its answer, its failure, and
+ * whether it is done -- under its own monitor, the same arrangement
+ * FutureTask in 37_executor.teyru uses: a joiner waits on this monitor,
+ * and the thread that finishes the task wakes it with notifyAll. */
+abstract class ForkJoinTask<V> implements Future<V>, Runnable {
+  private V fjResult
+  private Throwable failure
+  /* done: finished, failed, completed from outside, or cancelled.
+     running: a thread is inside runCompute() right now, which is what
+     makes cancel() refuse. queued: the task has been handed to a pool, so
+     fork() or invoke() does not hand it over twice. */
+  private boolean done
+  private boolean running
+  private boolean cancelled
+  private boolean queued
+  /* The pool this task was submitted to, read by join() to find the deque
+     worth helping from. Package-visible so ForkJoinPool can set it. */
+  ForkJoinPool pool
+
+  /* The work itself, run by whichever thread takes the task: a worker, a
+     helper in join(), or the caller of run(). RecursiveTask and
+     RecursiveAction are the two spellings of this a program writes. */
+  abstract V runCompute()
+
+  /* Run the task on the calling thread. A worker calls this after taking
+     the task off the deque, and so may a program directly. Running a task
+     that is done, cancelled, or already running is a no-op. The throwable
+     a task throws is kept here rather than propagated, because the thread
+     running it is usually a worker that must go on to the next task, and
+     the joiner is the one Java delivers it to. */
+  public void run() {
+    this.execTask()
+  }
+
+  /* Run the task if some thread has not already, answering whether this
+     call ran it. The answer and the failure are written under this
+     monitor only when no complete() got there first: the first ending a
+     task reaches is the one its joiners see. */
+  boolean execTask() {
+    synchronized (this) {
+      if (this.done || this.running) {
+        return false
+      }
+      this.running = true
+    }
+    /* Outside the monitor, as in FutureTask.run: the task may take other
+       monitors and may join tasks of its own. */
+    V answer = null
+    Throwable thrown = null
+    try {
+      answer = this.runCompute()
+    } catch (Throwable t) {
+      thrown = t
+    }
+    synchronized (this) {
+      this.running = false
+      if (!this.done) {
+        this.fjResult = answer
+        this.failure = thrown
+        this.done = true
+      }
+      this.notifyAll()
+    }
+    return true
+  }
+
+  /* Hand this task to the pool the calling thread is working for, or to
+     the common pool when it is working for none -- Java's rule, and the
+     one that makes a bare task.fork() from main land somewhere real.
+     Answers this task, so forked.join() reads in one breath. */
+  public ForkJoinTask<V> fork() {
+    ForkJoinPool p = ForkJoinPool.currentPoolOrNull()
+    if (p == null) {
+      p = ForkJoinPool.commonPool()
+    }
+    this.submitTo(p)
+    return this
+  }
+
+  /* Submit this task to the given pool unless it is already queued or
+     done, and remember that pool as the one to help from. Called with no
+     monitor held; the enqueue itself is the pool's, under the pool's. */
+  void submitTo(ForkJoinPool p) {
+    synchronized (this) {
+      if (this.done || this.queued) {
+        return
+      }
+      this.queued = true
+      this.pool = p
+    }
+    try {
+      p.enqueue(this)
+    } catch (RejectedExecutionException e) {
+      /* The pool refused it and nothing will ever run it: handing the
+         task back unqueued is what keeps a later fork() honest rather
+         than joining a task that will never finish. */
+      synchronized (this) {
+        this.queued = false
+        this.pool = null
+      }
+      throw e
+    }
+  }
+
+  /* Submit this task to the calling thread's pool (the common pool outside
+     a pool) and wait for it, helping with queued work on the way when the
+     caller is one of that pool's workers. */
+  public V invoke() {
+    ForkJoinPool p = ForkJoinPool.currentPoolOrNull()
+    if (p == null) {
+      p = ForkJoinPool.commonPool()
+    }
+    return p.invoke(this)
+  }
+
+  /* The answer, waiting for it. This is the call recursive work joins
+     with, and it helps: while the answer is not there, a worker of the
+     task's own pool runs queued tasks instead of idling (see awaitDone).
+     An unchecked failure is rethrown as the very throwable the task threw,
+     an Error likewise, and a checked one arrives wrapped in
+     CompletionException -- Java's split of the same event. A task that
+     was never submitted is still answered: with nothing queued to help
+     from, the joiner runs it itself rather than waiting forever. */
+  public V join() {
+    this.awaitDone(true)
+    return this.joinResult()
+  }
+
+  /* The answer, waiting for it, or ExecutionException carrying the task's
+     throwable when it failed -- Future.get's contract, which is also
+     Java's ForkJoinTask.get. Unlike join(), get() is allowed to throw the
+     waiting itself: an interrupt ends it with InterruptedException. */
+  public V get() {
+    this.awaitDone(false)
+    synchronized (this) {
+      if (this.cancelled) {
+        throw new CancellationException("the task was cancelled")
+      }
+      if (this.failure != null) {
+        throw new ExecutionException(this.failure)
+      }
+      return this.fjResult
+    }
+  }
+
+  /* The answer or the failure, after done: the tail of join(). Called
+     with this task accounted done, and reads under its monitor. */
+  private V joinResult() {
+    synchronized (this) {
+      if (this.cancelled) {
+        throw new CancellationException("the task was cancelled")
+      }
+      if (this.failure != null) {
+        if (this.failure instanceof RuntimeException) {
+          throw (RuntimeException) this.failure
+        }
+        if (this.failure instanceof Error) {
+          throw (Error) this.failure
+        }
+        throw new CompletionException(this.failure)
+      }
+      return this.fjResult
+    }
+  }
+
+  /* Wait until this task is done. A worker of this task's pool helps while
+     it waits: take a queued task and run it, then look again. When the
+     queue is momentarily empty the wait is timed (one millisecond), not
+     because completion needs polling -- finishing the task notifyAlls this
+     monitor -- but because new work arriving notifies the pool, not this
+     task, and a helper has to come back and look at the pool's queue.
+     A thread outside the pool waits untimed on this monitor.
+     swallowInterrupt is join()'s contract (it keeps waiting, as Java's
+     does); get() passes false and lets an interrupt end the wait. */
+  private void awaitDone(boolean swallowInterrupt) {
+    while (true) {
+      synchronized (this) {
+        if (this.done) {
+          return
+        }
+      }
+      ForkJoinPool p = this.pool
+      if (p == null) {
+        /* Never submitted anywhere: run the task here rather than wait on
+           nothing. join() on a forked task never reaches this (its pool is
+           set), so this is only the bare-task case. If a fork() queued it
+           concurrently, the dequeued copy later finds it done and skips. */
+        if (this.execTask()) {
+          return
+        }
+        synchronized (this) {
+          if (this.done) {
+            return
+          }
+          try {
+            this.wait(1L)
+          } catch (InterruptedException e) {
+            if (!swallowInterrupt) {
+              throw e
+            }
+          }
+        }
+        continue
+      }
+      boolean helping = ForkJoinPool.currentPoolOrNull() == p
+      if (helping) {
+        if (p.helpRun()) {
+          continue
+        }
+        synchronized (this) {
+          if (!this.done) {
+            try {
+              this.wait(1L)
+            } catch (InterruptedException e) {
+              if (!swallowInterrupt) {
+                throw e
+              }
+            }
+          }
+        }
+      } else {
+        synchronized (this) {
+          if (!this.done) {
+            try {
+              this.wait()
+            } catch (InterruptedException e) {
+              if (!swallowInterrupt) {
+                throw e
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  public boolean isDone() {
+    synchronized (this) {
+      return this.done
+    }
+  }
+
+  public boolean isCancelled() {
+    synchronized (this) {
+      return this.cancelled
+    }
+  }
+
+  /* Cancel this task if it has not started. The mayInterruptIfRunning
+     flag is accepted and not used: this library does not interrupt a
+     running task, so a task already running answers false either way.
+     A cancelled task is a finished one for its joiners, and the worker
+     that later dequeues it finds it done and skips it. */
+  public boolean cancel(boolean mayInterruptIfRunning) {
+    synchronized (this) {
+      if (this.done || this.running) {
+        return false
+      }
+      this.cancelled = true
+      this.done = true
+      this.notifyAll()
+      return true
+    }
+  }
+
+  /* Future.cancel(): cancel without interrupting, which is the only kind
+     this library performs. */
+  public boolean cancel() {
+    return this.cancel(false)
+  }
+
+  /* Finish this task with a value, as if it had run and answered it. As
+     in Java, this overwrites an earlier answer or failure: a second
+     complete() replaces the first. (A run still in flight when complete()
+     is called does not overwrite it back: execTask() leaves a done task
+     alone.) */
+  public void complete(V value) {
+    synchronized (this) {
+      this.fjResult = value
+      this.failure = null
+      this.cancelled = false
+      this.done = true
+      this.notifyAll()
+    }
+  }
+
+  /* Finish this task with a failure, as if it had thrown it. */
+  public void completeExceptionally(Throwable ex) {
+    synchronized (this) {
+      this.fjResult = null
+      this.failure = ex
+      this.cancelled = false
+      this.done = true
+      this.notifyAll()
+    }
+  }
+}
+
+/* Java's RecursiveTask: a ForkJoinTask with an answer. A subclass splits
+   its work, forks the halves, and joins them here. */
+abstract class RecursiveTask<V> extends ForkJoinTask<V> {
+  public abstract V compute()
+
+  V runCompute() {
+    return this.compute()
+  }
+}
+
+/* Java's RecursiveAction: a ForkJoinTask with no answer, for work whose
+   point is its effect rather than a value. */
+abstract class RecursiveAction extends ForkJoinTask<Void> {
+  public abstract void compute()
+
+  Void runCompute() {
+    this.compute()
+    return null
+  }
+}
+
+/* A Callable carried by a ForkJoinTask, which is what submit(Callable)
+   hands back: the Future a caller holds and the task a worker runs are
+   the same object, as FutureTask's are in 37_executor.teyru. */
+class FJCallableTask<T> extends ForkJoinTask<T> {
+  private Callable<T> callable
+
+  FJCallableTask(Callable<T> callable) {
+    this.callable = callable
+  }
+
+  T runCompute() {
+    return this.callable.call()
+  }
+}
+
+/* A Runnable carried by a ForkJoinTask, for execute() and submit(Runnable):
+   work with no answer that still needs a task-shaped handle so the pool
+   can queue it, cancel it in shutdownNow(), and hand it back. */
+class FJRunnableTask extends ForkJoinTask<Void> {
+  private Runnable runnable
+
+  FJRunnableTask(Runnable runnable) {
+    this.runnable = runnable
+  }
+
+  Void runCompute() {
+    this.runnable.run()
+    return null
+  }
+}
+
+/* Java's ForkJoinPool, sized to this runtime: a fixed set of workers over
+   one shared deque.
+ *
+ * Everything the pool decides is decided under this object's monitor: the
+ * deque, the worker count and the shutdown flags. A worker takes work
+ * from the tail of the deque; so does a worker helping in join(). That is
+ * the whole scheduling policy, and the header comment above says what it
+ * leaves out.
+ *
+ * Workers wait on this monitor for work, and every wait re-tests its
+ * condition, so a wakeup meant for awaitTermination costs a loop and not
+ * a task -- the same arrangement, and the same notifyAll price, as
+ * ThreadPool in 37_executor.teyru. */
+class ForkJoinPool implements Executor {
+  private ArrayDeque<ForkJoinTask<?>> queue = new ArrayDeque<ForkJoinTask<?>>()
+  private int parallelism
+  private int workers
+  private boolean shutdown
+  private boolean stopped
+  private boolean daemonWorkers
+
+  /* The pool the calling thread is a worker of, or null outside every
+     pool. Workers set it for their whole life; it is what fork() reads to
+     find its pool and what join() reads to decide whether helping is
+     this thread's to do. */
+  private static ThreadLocal<ForkJoinPool> CURRENT = new ThreadLocal<ForkJoinPool>()
+  private static ForkJoinPool common
+  private static Object commonLock = new Object()
+
+  /* Java's common pool: the pool fork() and invoke() fall back to outside
+     a pool, and the one a bare problem is submitted to. Its workers are
+     daemon, as Java's are, so the pool needs no shutdown for the process
+     to end. Sized 2 for want of a processor count (see the header). */
+  public static ForkJoinPool commonPool() {
+    synchronized (ForkJoinPool.commonLock) {
+      if (ForkJoinPool.common == null) {
+        ForkJoinPool.common = new ForkJoinPool(2, true)
+      }
+      return ForkJoinPool.common
+    }
+  }
+
+  /* The pool the calling thread works for, or null when it is no pool's
+     worker. */
+  static ForkJoinPool currentPoolOrNull() {
+    return ForkJoinPool.CURRENT.get()
+  }
+
+  public ForkJoinPool() {
+    this(2, false)
+  }
+
+  public ForkJoinPool(int parallelism) {
+    this(parallelism, false)
+  }
+
+  private ForkJoinPool(int parallelism, boolean daemonWorkers) {
+    if (parallelism <= 0) {
+      throw new IllegalArgumentException("parallelism must be positive: " + parallelism)
+    }
+    this.parallelism = parallelism
+    this.daemonWorkers = daemonWorkers
+    /* Under the monitor, which is what startWorker expects: the fields it
+       and claim() guard must not be written from outside the critical
+       section they are read in, and a worker started a moment ago blocks
+       on this monitor until the constructor is done with it. */
+    synchronized (this) {
+      int i = 0
+      while (i < parallelism) {
+        this.startWorker()
+        i = i + 1
+      }
+    }
+  }
+
+  /* Start one worker. Called with this pool's monitor held. The worker
+     announces this pool as its current pool before its first claim, so
+     every fork() it makes lands back here. */
+  private void startWorker() {
+    this.workers = this.workers + 1
+    final ForkJoinPool self = this
+    Runnable body = new Runnable() {
+      public void run() {
+        ForkJoinPool.CURRENT.set(self)
+        while (true) {
+          ForkJoinTask<?> task = self.claim()
+          if (task == null) {
+            return
+          }
+          /* execTask keeps the task's throwable for its joiners, so a
+             worker never dies of a task it ran. */
+          task.execTask()
+        }
+      }
+    }
+    Thread t = new Thread(body, "ForkJoinPool-" + this.workers)
+    if (this.daemonWorkers) {
+      t.setDaemon(true)
+    }
+    t.start()
+  }
+
+  /* The next task for a worker, or null when the pool is finished with
+     it. The tail is taken because the tail is where the freshest work is:
+     a single shared deque has no owner-local end to favour instead, and
+     taking the newest first is what puts a joining worker onto the work
+     its own fork() just queued. */
+  private ForkJoinTask<?> claim() {
+    synchronized (this) {
+      while (true) {
+        if (!this.queue.isEmpty()) {
+          return this.queue.pollLast()
+        }
+        if (this.shutdown) {
+          /* The queue is empty in this same critical section, so nothing
+             accepted is stranded: shutdown lets the queue drain, and only
+             then do the workers leave. */
+          this.workers = this.workers - 1
+          /* This may be the worker an awaitTermination is waiting on. */
+          this.notifyAll()
+          return null
+        }
+        try {
+          this.wait()
+        } catch (InterruptedException e) {
+          /* Nothing in this library interrupts a worker; an interrupt
+             costs a loop back to the queue, not a lost task. */
+        }
+      }
+    }
+  }
+
+  /* Run one queued task on the calling thread, answering whether there
+     was one. This is the helping step of join(): the thread that took the
+     task off the deque is the thread that runs it, monitor released first
+     so the task may fork and join of its own. */
+  boolean helpRun() {
+    ForkJoinTask<?> task
+    synchronized (this) {
+      if (this.queue.isEmpty()) {
+        return false
+      }
+      task = this.queue.pollLast()
+    }
+    task.execTask()
+    return true
+  }
+
+  /* Queue a task for this pool's workers, waking them. Called by
+     ForkJoinTask.submitTo with no monitor held. */
+  void enqueue(ForkJoinTask<?> task) {
+    synchronized (this) {
+      if (this.shutdown) {
+        throw new RejectedExecutionException("the pool has been shut down")
+      }
+      this.queue.addLast(task)
+      this.notifyAll()
+    }
+  }
+
+  /* Run a task on this pool and wait for it: submit it, then join. From
+     one of this pool's own workers the join helps with queued work; from
+     outside, the caller simply waits on the task's monitor. */
+  public < T > T invoke(ForkJoinTask<T> task) {
+    if (task == null) {
+      throw new NullPointerException("the task is null")
+    }
+    task.submitTo(this)
+    return task.join()
+  }
+
+  /* Queue a Runnable. A ForkJoinTask queued this way keeps its own
+     identity (it already is the task); any other Runnable is wrapped in
+     one, so the pool's queue, shutdownNow() drain and cancellation all
+     see the same shape. */
+  public void execute(Runnable command) {
+    if (command == null) {
+      throw new NullPointerException("the task is null")
+    }
+    if (command instanceof ForkJoinTask) {
+      ForkJoinTask<?> task = (ForkJoinTask<?>) command
+      task.submitTo(this)
+    } else {
+      this.submit(command)
+    }
+  }
+
+  public < T > ForkJoinTask<T> submit(Callable<T> task) {
+    if (task == null) {
+      throw new NullPointerException("the task is null")
+    }
+    FJCallableTask<T> wrapped = new FJCallableTask<T>(task)
+    wrapped.submitTo(this)
+    return wrapped
+  }
+
+  public ForkJoinTask<Void> submit(Runnable action) {
+    if (action == null) {
+      throw new NullPointerException("the task is null")
+    }
+    FJRunnableTask wrapped = new FJRunnableTask(action)
+    wrapped.submitTo(this)
+    return wrapped
+  }
+
+  /* Stop taking work. Tasks already queued finish (a worker leaves only
+     when the queue is empty in claim()), and then the workers leave. */
+  public void shutdown() {
+    synchronized (this) {
+      this.shutdown = true
+      this.notifyAll()
+    }
+  }
+
+  /* Stop now, honestly: no new task is taken, every task still queued is
+     cancelled and handed back, and a task already running runs to its end
+     -- this pool does not interrupt, so shutdownNow() is a drain of the
+     queue, not of the workers. The futures of the tasks handed back are
+     cancelled, as they are queued tasks in Java. */
+  public List<Runnable> shutdownNow() {
+    List<Runnable> dropped = new ArrayList<Runnable>()
+    synchronized (this) {
+      this.shutdown = true
+      this.stopped = true
+      while (!this.queue.isEmpty()) {
+        ForkJoinTask<?> task = this.queue.pollLast()
+        dropped.add(task)
+        task.cancel(false)
+      }
+      this.notifyAll()
+    }
+    return dropped
+  }
+
+  /* Wait up to this many milliseconds for every worker to leave. */
+  public boolean awaitTermination(long millis) {
+    long deadline = System.nanoTime() + millis * 1000000L
+    synchronized (this) {
+      while (this.workers > 0) {
+        long left = deadline - System.nanoTime()
+        if (left <= 0) {
+          return false
+        }
+        long millisLeft = left / 1000000L
+        if (millisLeft <= 0) {
+          millisLeft = 1
+        }
+        try {
+          this.wait(millisLeft)
+        } catch (InterruptedException e) {
+          return this.workers == 0
+        }
+      }
+      return true
+    }
+  }
+
+  public boolean isShutdown() {
+    synchronized (this) {
+      return this.shutdown
+    }
+  }
+
+  public boolean isTerminated() {
+    synchronized (this) {
+      return this.shutdown && this.workers == 0
+    }
+  }
+
+  /* How many workers this pool was built with -- and keeps, since this
+     pool does not grow or shrink. */
+  public int getParallelism() {
+    return this.parallelism
+  }
+}

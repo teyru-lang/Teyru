@@ -1,16 +1,14 @@
 package teyru
 
-/* RSA, as far as verification and key transport need it: PKCS#1 v1.5
-   encryption/decryption through Cipher, PKCS#1 v1.5 signature verification
+/* RSA, as far as key transport and signatures need it: PKCS#1 v1.5
+   encryption/decryption through Cipher, PKCS#1 v1.5 signing and verification
    through Signature, and the two DER key encodings a key file is in.
 
-   Why verification is here and signing is not: a program that verifies holds a
-   public key, and the failure it can cause is "this signature is rejected". A
-   program that signs holds a private key, and the failure it can cause is a
-   forged signature, which is a property of the padding and of how the key was
-   handled. The operations that need care are the ones this file leaves out, and
-   a caller that wants to sign is told so by a missing method rather than by a
-   method that might be wrong.
+   Signing is here because the padding is deterministic and checkable: the
+   encoded message is 00 01 FF..FF 00 || DigestInfo || hash, built exactly as
+   verification expects to find it, and the private operation runs through the
+   CRT components the key carries when it has them. Key generation is not
+   here: no prime generation, so a program receives its keys as DER.
 
    The DER reader is deliberately small: it walks as many TLVs as a key
    structure has, checks the tags it expects, and refuses anything else. It is
@@ -19,7 +17,10 @@ package teyru
    How this is verified: tests/programs/t323_cipher.teyru (this file's RSA
    section) uses a fixed 1024-bit key in X.509 and PKCS#8 DER, encrypts with the
    public key and decrypts with the private one, and verifies a SHA-256
-   signature -- all against the JDK's own output for the same inputs. */
+   signature -- all against the JDK's own output for the same inputs.
+   tests/programs/t346_rsa_sign.teyru signs with that key (SHA256withRSA and
+   SHA1withRSA), checks the exact bytes against the JDK and an openssl
+   fixture, and round-trips through verification. */
 class X509EncodedKeySpec {
   private final byte[] der
 
@@ -179,6 +180,26 @@ class RsaPrivateKey {
 
   public BigInteger getPrivateExponent() {
     return privateExponent
+  }
+
+  public BigInteger getPrimeP() {
+    return primeP
+  }
+
+  public BigInteger getPrimeQ() {
+    return primeQ
+  }
+
+  public BigInteger getPrimeExponentP() {
+    return crtExponentP
+  }
+
+  public BigInteger getPrimeExponentQ() {
+    return crtExponentQ
+  }
+
+  public BigInteger getCrtCoefficient() {
+    return crtCoefficient
   }
 
   public byte[] getEncoded() {
@@ -444,6 +465,45 @@ final class RsaPkcs1 {
     return diff == 0
   }
 
+  /* PKCS#1 v1.5 signing: pad, then private operation. Too short a key is
+     refused rather than truncated into an unverifiable signature. */
+  public static byte[] sign(RsaPrivateKey key, String digestName, byte[] hash) {
+    int k = modulusBytes(key.getModulus())
+    byte[] prefix = digestInfo(digestName)
+    if (prefix == null) {
+      throw new NoSuchAlgorithmException(digestName + " is not a digest this file knows")
+    }
+    int tLen = prefix.length + hash.length
+    if (tLen + 11 > k) {
+      throw new SignatureException("key too short for digest")
+    }
+    int psLen = k - tLen - 3
+    byte[] em = new byte[k]
+    em[1] = 1
+    for (int i = 2 : i != 2 + psLen : i++) {
+      em[i] = (byte) 255
+    }
+    em[2 + psLen] = 0
+    System.arraycopy(prefix, 0, em, 3 + psLen, prefix.length)
+    System.arraycopy(hash, 0, em, 3 + psLen + prefix.length, hash.length)
+    return leftPad(privateOp(key, new BigInteger(1, em)).toByteArray(), k)
+  }
+
+  private static BigInteger privateOp(RsaPrivateKey key, BigInteger c) {
+    BigInteger p = key.getPrimeP()
+    BigInteger q = key.getPrimeQ()
+    BigInteger dp = key.getPrimeExponentP()
+    BigInteger dq = key.getPrimeExponentQ()
+    BigInteger qinv = key.getCrtCoefficient()
+    if (p == null || q == null || dp == null || dq == null || qinv == null) {
+      return c.modPow(key.getPrivateExponent(), key.getModulus())
+    }
+    BigInteger m1 = c.modPow(dp, p)
+    BigInteger m2 = c.modPow(dq, q)
+    BigInteger h = m1.subtract(m2).multiply(qinv).mod(p)
+    return m2.add(h.multiply(q))
+  }
+
   /* The DigestInfo DER prefix PKCS#1 v1.5 defines for each digest. */
   private static byte[] digestInfo(String name) {
     if (name.equalsIgnoreCase("SHA-256")) {
@@ -487,18 +547,30 @@ final class RsaPkcs1 {
   }
 }
 
-/* Signature, the verification half. A caller writes initVerify(publicKey),
-   update(bytes) one or more times, then verify(signature). Java's signature of
-   the update stream is kept: the digest is over everything written to it. */
+class SignatureException extends GeneralSecurityException {
+  public SignatureException() {}
+  public SignatureException(String message) {
+    super(message)
+  }
+}
+
+/* Signature: initSign(privateKey) or initVerify(publicKey), update(bytes)
+   one or more times, then sign() or verify(signature). The mode is fixed by
+   init, and calling the other operation in that mode is a SignatureException,
+   as in the JDK. */
 class Signature {
   private String algorithm
+  private String digestName
   private MessageDigest digest
   private byte[] written
   private int writtenLen
   private RsaPublicKey key
+  private RsaPrivateKey signingKey
+  private int mode
 
   private Signature(String algorithm, String digestName) {
     this.algorithm = algorithm
+    this.digestName = digestName
     this.digest = MessageDigest.getInstance(digestName)
   }
 
@@ -527,17 +599,30 @@ class Signature {
       throw new InvalidKeyException("No public key given")
     }
     this.key = publicKey
+    this.signingKey = null
+    this.mode = 2
     this.digest.reset()
     this.writtenLen = 0
   }
 
-  /* The update stream is buffered until verify, which is what lets the C half
+  public void initSign(RsaPrivateKey privateKey) {
+    if (privateKey == null) {
+      throw new InvalidKeyException("Key must not be null")
+    }
+    this.signingKey = privateKey
+    this.key = null
+    this.mode = 1
+    this.digest.reset()
+    this.writtenLen = 0
+  }
+
+  /* The update stream is buffered until sign or verify, which is what lets the C half
      stay a one-shot hash. A signature over a stream larger than memory would be
      a different API (and a different file); this one is honest about taking the
      message it is given. */
   public void update(byte[] data) {
-    if (key == null) {
-      throw new IllegalStateException("Signature has not been initialized")
+    if (mode == 0) {
+      throw new SignatureException("object not initialized for signature or verification")
     }
     if (data == null) {
       throw new NullPointerException("data")
@@ -558,25 +643,34 @@ class Signature {
   }
 
   public boolean verify(byte[] signature) {
-    if (key == null) {
-      throw new IllegalStateException("Signature has not been initialized")
+    if (mode != 2) {
+      throw new SignatureException("object not initialized for verification")
     }
     if (signature == null) {
       throw new NullPointerException("signature")
     }
+    byte[] hash = digest.digest(buffered())
+    boolean ok = RsaPkcs1.verify(key, digestName, signature, hash)
+    writtenLen = 0
+    return ok
+  }
+
+  public byte[] sign() {
+    if (mode != 1) {
+      throw new SignatureException("object not initialized for signing")
+    }
+    byte[] hash = digest.digest(buffered())
+    byte[] sig = RsaPkcs1.sign(signingKey, digestName, hash)
+    writtenLen = 0
+    return sig
+  }
+
+  private byte[] buffered() {
     byte[] msg = written == null ? new byte[0] : new byte[writtenLen]
     if (writtenLen > 0) {
       System.arraycopy(written, 0, msg, 0, writtenLen)
     }
-    byte[] hash = digest.digest(msg)
-    /* "SHA256withRSA" names the digest "SHA-256": the JDK's own spelling of
-       the algorithm is the hyphenless one, and the DigestInfo lookup is by the
-       digest's canonical name. */
-    String name = algorithm.substring(0, algorithm.indexOf("withRSA"))
-    if (!name.startsWith("SHA-")) {
-      name = "SHA-" + name.substring(3)
-    }
-    return RsaPkcs1.verify(key, name, signature, hash)
+    return msg
   }
 
   public String getAlgorithm() {

@@ -1,0 +1,425 @@
+package teyru
+
+/* Server-Sent Events client: an EventSource in the browser's shape, over the
+   blocking socket HttpClient also uses.
+
+   This is its own file rather than part of 32_http_client.teyru because the
+   two have opposite reading shapes: HttpClient reads a whole, framed body and
+   would read to EOF waiting for one, where an event stream is open-ended and
+   an event must be delivered as soon as its blank line arrives. Reusing
+   ClientResponseParser.parseRaw here would buffer the stream forever. What is
+   reused is the small shared surface -- HttpUrl, the header reading, the
+   status-line parser -- and the chunked framing is read a chunk at a time,
+   as it arrives, never to the end.
+
+   There is no reconnect: a browser EventSource retries on a timer with the
+   Last-Event-ID header, and a blocking next() has nowhere honest to put that
+   timer. retry: fields are parsed and carried (on the event and on the
+   source), and reconnecting is the caller's loop, with getLastEventId() for
+   the header it would send. Redirects are not followed, as in HttpClient: a
+   3xx is a non-200 and is refused below. gzip is not offered -- the request
+   sends no Accept-Encoding, so a conforming server does not compress. */
+class SseException extends IOException {
+  public int status = 0
+
+  public SseException(String message) {
+    super(message)
+  }
+
+  public SseException(String message, int status) {
+    super(message)
+    this.status = status
+  }
+}
+
+// SseEvent is one dispatched event: the event: name ("message" when the block
+// named none), the data lines joined by "\n" with no trailing newline, the
+// last event ID in force, and the retry: of this block in milliseconds, or -1
+// when the block carried none.
+class SseEvent {
+  public String type = "message"
+  public String data = ""
+  public String id = ""
+  public long retryMs = -1
+
+  public String getType() {
+    return type
+  }
+
+  public String getData() {
+    return data
+  }
+
+  public String getId() {
+    return id
+  }
+
+  public long getRetryMs() {
+    return retryMs
+  }
+
+  public String toString() {
+    return "SseEvent[type=" + type + ",data=[" + data + "],id=" + id + ",retryMs=" + retryMs + "]"
+  }
+}
+
+/* EventSource connects at construction, the way Socket does, and then hands
+   out one parsed event per next() call. next() blocks until a whole event --
+   terminated by a blank line -- has arrived, and returns null at the end of
+   the stream: the peer closed, the chunked body ended, or close() was called.
+   A block with no data: line dispatches nothing, per the HTML spec, though an
+   id: in it still advances the last event ID. An event still incomplete at
+   EOF is discarded, also per the spec. Not thread-safe: one blocking reader
+   is the design. */
+class EventSource {
+  private Socket socket
+  private SocketInputStream in
+  private boolean closed = false
+  private boolean eof = false
+  private boolean chunked = false
+  private long contentRemaining = -1
+  private long chunkRemaining = 0
+  private boolean chunkTrailerPending = false
+  private boolean finalChunkSeen = false
+  private int peekedByte = -1
+  private boolean hasPeekedByte = false
+  private boolean firstLine = true
+  private String lastEventId = ""
+  private long currentRetryMs = -1
+
+  public EventSource(String url) {
+    connectTo(url, "")
+  }
+
+  // trustCa names a PEM file whose certificates are trusted in addition to
+  // the system's, as HttpClient.trustStore does; "" is the system's alone.
+  public EventSource(String url, String trustCa) {
+    connectTo(url, trustCa)
+  }
+
+  public static EventSource connect(String url) {
+    return new EventSource(url)
+  }
+
+  public static EventSource connect(String url, String trustCa) {
+    return new EventSource(url, trustCa)
+  }
+
+  private void connectTo(String url, String trustCa) {
+    HttpUrl u = HttpUrl.of(url)
+    if (u.scheme.length() > 0 && u.scheme.equals("http") == false && u.scheme.equals("https") == false) {
+      throw new SseException("unsupported scheme: " + u.scheme)
+    }
+    Socket plain = new Socket(u.host, u.port)
+    socket = plain
+    try {
+      if (u.scheme.equals("https")) {
+        socket = TlsSocket.start(plain, u.host, trustCa)
+      }
+      // An event stream idles between events by design, so no read deadline:
+      // is set. next() waits as long as the peer cares to be silent between
+      // events, which is what "blocking" means for this shape. A read
+      // deadline is not offered either: a timeout raised mid-line would lose
+      // the partial line already read, and a stream that forgets a line is
+      // worse than one that waits.
+      in = socket.getInputStream()
+      String request = "GET " + u.target() + " HTTP/1.1\r\n" +
+      "Host: " + u.authority() + "\r\n" +
+      "Accept: text/event-stream\r\n" +
+      "Cache-Control: no-cache\r\n" +
+      "Connection: close\r\n\r\n"
+      socket.getOutputStream().write(request)
+      socket.getOutputStream().flush()
+      HttpClientResponse res = readHead()
+      if (res.status != 200) {
+        throw new SseException("expected 200 from an event stream, got " + res.status, res.status)
+      }
+      String type = res.header("Content-Type")
+      if (type.trim().toLowerCase().indexOf("text/event-stream") < 0) {
+        throw new SseException("expected text/event-stream, got '" + type + "'", res.status)
+      }
+      if (res.header("Transfer-Encoding").toLowerCase().indexOf("chunked") >= 0) {
+        chunked = true
+      } else {
+        String length = res.header("Content-Length").trim()
+        if (length.length() > 0) {
+          try {
+            contentRemaining = Long.parseLong(length)
+          } catch (NumberFormatException e) {
+            throw new SseException("bad Content-Length: " + length, res.status)
+          }
+        }
+      }
+    } catch (SseException e) {
+      close()
+      throw e
+    } catch (IOException e) {
+      close()
+      throw e
+    }
+  }
+
+  // The status line and headers, skipping 1xx interim answers the way
+  // ClientResponseParser does.
+  private HttpClientResponse readHead() {
+    while (true) {
+      String statusLine = in.readLine()
+      if (statusLine == null) {
+        throw new SseException("the server closed the connection without answering")
+      }
+      HttpClientResponse res = new HttpClientResponse()
+      res.status = ClientResponseParser.statusOf(statusLine)
+      while (true) {
+        String line = in.readLine()
+        if (line == null || line.isEmpty()) {
+          break
+        }
+        int colon = line.indexOf(':')
+        if (colon <= 0) {
+          continue
+        }
+        res.addHeader(line.substring(0, colon).trim(), line.substring(colon + 1).trim())
+      }
+      if (res.status >= 100 && res.status < 200) {
+        continue
+      }
+      return res
+    }
+  }
+
+  /* next() returns the next dispatched event, or null at the end of the
+     stream. Lines are read one body byte at a time through the chunked
+     framing, so a line split across TCP reads or chunks is just a line that
+     took longer to finish: the buffer holds it until its terminator arrives.
+     Field handling follows the HTML "interpreting an event stream" rules,
+     named where they bite. */
+  public SseEvent next() {
+    if (closed || eof) {
+      return null
+    }
+    StringBuilder data = new StringBuilder()
+    String type = ""
+    long retry = -1
+    while (true) {
+      String line = readBodyLine()
+      if (line == null) {
+        eof = true
+        return null
+      }
+      if (line.length() == 0) {
+        if (data.length() == 0) {
+          type = ""
+          retry = -1
+          continue
+        }
+        String text = data.toString()
+        if (text.endsWith("\n")) {
+          text = text.substring(0, text.length() - 1)
+        }
+        SseEvent ev = new SseEvent()
+        ev.type = type.length() == 0 ? "message" : type
+        ev.data = text
+        ev.id = lastEventId
+        ev.retryMs = retry
+        return ev
+      }
+      if (line.charAt(0) == ':') {
+        continue
+      }
+      String field
+      String value
+      int colon = line.indexOf(':')
+      if (colon >= 0) {
+        field = line.substring(0, colon)
+        value = line.substring(colon + 1)
+        if (value.length() > 0 && value.charAt(0) == ' ') {
+          value = value.substring(1)
+        }
+      } else {
+        field = line
+        value = ""
+      }
+      if (field.equals("data")) {
+        data.append(value).append("\n")
+      } else if (field.equals("event")) {
+        type = value
+      } else if (field.equals("id")) {
+        if (!containsNul(value)) {
+          lastEventId = value
+        }
+      } else if (field.equals("retry")) {
+        long parsed = parseRetry(value)
+        if (parsed >= 0) {
+          retry = parsed
+          currentRetryMs = parsed
+        }
+      }
+    }
+  }
+
+  public String getLastEventId() {
+    return lastEventId
+  }
+
+  public long getRetryMs() {
+    return currentRetryMs
+  }
+
+  public boolean isClosed() {
+    return closed
+  }
+
+  public void close() {
+    closed = true
+    Socket s = socket
+    socket = null
+    in = null
+    if (s != null) {
+      s.close()
+    }
+  }
+
+  private static boolean containsNul(String s) {
+    for (int i = 0 : i < s.length() : i++) {
+      if ((int) s.charAt(i) == 0) {
+        return true
+      }
+    }
+    return false
+  }
+
+  // A retry: value is honoured only when it is all ASCII digits, per the
+  // spec; anything else is an ignored field, not an error.
+  private static long parseRetry(String value) {
+    if (value.length() == 0) {
+      return -1
+    }
+    for (int i = 0 : i < value.length() : i++) {
+      char c = value.charAt(i)
+      if (c < '0' || c > '9') {
+        return -1
+      }
+    }
+    try {
+      return Long.parseLong(value)
+    } catch (NumberFormatException e) {
+      return -1
+    }
+  }
+
+  /* One body line without its terminator, or null at the end of the body.
+     The terminator may be CRLF, LF or a lone CR. Bytes are collected and
+     decoded as UTF-8 at the end, so a multi-byte character split across
+     reads is decoded whole rather than mangled byte by byte. A partial line
+     at EOF is discarded with the stream, returning null. */
+  private String readBodyLine() {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream()
+    while (true) {
+      int c = nextBodyByte()
+      if (c < 0) {
+        return null
+      }
+      if (c == 10) {
+        break
+      }
+      if (c == 13) {
+        if (peekBodyByte() == 10) {
+          nextBodyByte()
+        }
+        break
+      }
+      bytes.write(c)
+    }
+    byte[] raw = bytes.toByteArray()
+    String line = Net.stringFrom(raw, 0, raw.length)
+    if (firstLine) {
+      firstLine = false
+      if (line.length() > 0 && (int) line.charAt(0) == 0xFEFF) {
+        line = line.substring(1)
+      }
+    }
+    return line
+  }
+
+  private int nextBodyByte() {
+    if (hasPeekedByte) {
+      hasPeekedByte = false
+      return peekedByte
+    }
+    return rawBodyByte()
+  }
+
+  private int peekBodyByte() {
+    if (!hasPeekedByte) {
+      peekedByte = rawBodyByte()
+      hasPeekedByte = true
+    }
+    return peekedByte
+  }
+
+  /* The next byte of the body proper: through the chunked framing when the
+     head declared it (one chunk at a time, its size line and trailing CRLF
+     consumed here), bounded by Content-Length when there was one, or the raw
+     stream otherwise. -1 at the end of the body by any of the three counts. */
+  private int rawBodyByte() {
+    if (chunked) {
+      while (true) {
+        if (finalChunkSeen) {
+          return -1
+        }
+        if (chunkTrailerPending) {
+          in.readLine()
+          chunkTrailerPending = false
+        }
+        if (chunkRemaining == 0) {
+          String sizeLine = in.readLine()
+          if (sizeLine == null) {
+            finalChunkSeen = true
+            return -1
+          }
+          int semi = sizeLine.indexOf(';')
+          String size = semi >= 0 ? sizeLine.substring(0, semi) : sizeLine
+          int n
+          try {
+            n = Integer.parseInt(size.trim(), 16)
+          } catch (NumberFormatException e) {
+            throw new SseException("bad chunk size: " + sizeLine)
+          }
+          if (n == 0) {
+            while (true) {
+              String trailer = in.readLine()
+              if (trailer == null || trailer.isEmpty()) {
+                break
+              }
+            }
+            finalChunkSeen = true
+            return -1
+          }
+          chunkRemaining = n
+        }
+        int c = in.read()
+        if (c < 0) {
+          finalChunkSeen = true
+          return -1
+        }
+        chunkRemaining--
+        if (chunkRemaining == 0) {
+          chunkTrailerPending = true
+        }
+        return c
+      }
+    }
+    if (contentRemaining >= 0) {
+      if (contentRemaining == 0) {
+        return -1
+      }
+      int c = in.read()
+      if (c < 0) {
+        return -1
+      }
+      contentRemaining--
+      return c
+    }
+    return in.read()
+  }
+}

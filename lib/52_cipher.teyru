@@ -2,7 +2,7 @@ package teyru
 
 /* javax.crypto and the parts of java.security a program reaches for after
    MessageDigest: a block cipher with the modes a service actually uses, key
-   generation, and the RSA operations that verify a signature or unwrap a key.
+   generation, and the RSA operations that sign, verify a signature or unwrap a key.
 
    Why this is written here rather than reached for through OpenSSL. The TLS
    layer is OpenSSL's, and it is the one part of the runtime that links a library

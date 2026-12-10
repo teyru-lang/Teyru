@@ -21,9 +21,12 @@ package teyru
 //   - CharBuffer/ShortBuffer/IntBuffer and the view family. ByteBuffer carries
 //     the put/get methods those views exist for, and a second class that only
 //     forwards to the first would be API surface without an answer.
-//   - Asynchronous channels, CompletionHandler, FileChannel and the file locks.
-//     Those need an event loop or a kernel interface this runtime does not have,
-//     and a blocked file read is what the existing streams are for.
+//   - Asynchronous channels and CompletionHandler need an event loop this
+//     runtime does not have; a blocked file read is what the existing streams
+//     are for. FileChannel is here (below, over a plain descriptor), but file
+//     locking is not: tryLock answers null, which is Java's "not acquired"
+//     answer, and lock() refuses rather than pretend a lock is held. A caller
+//     that must have exclusivity has to get it somewhere else.
 //   - SelectionKey.attach and the attachment object are here; channel
 //     registration with more than one selector at a time is not, because a
 //     channel is one descriptor and this implementation keeps the registration
@@ -90,6 +93,39 @@ final class Nio {
   }
   public static int close0(int fd) {
     throw new IllegalStateException("Nio.close0 is implemented in C")
+  }
+  public static int fileOpen0(String path, int mode) {
+    throw new IllegalStateException("Nio.fileOpen0 is implemented in C")
+  }
+  public static int fileRead0(int fd, byte[] b, int off, int len) {
+    throw new IllegalStateException("Nio.fileRead0 is implemented in C")
+  }
+  public static int filePread0(int fd, byte[] b, int off, int len, long pos) {
+    throw new IllegalStateException("Nio.filePread0 is implemented in C")
+  }
+  public static int fileWrite0(int fd, byte[] b, int off, int len) {
+    throw new IllegalStateException("Nio.fileWrite0 is implemented in C")
+  }
+  public static int filePwrite0(int fd, byte[] b, int off, int len, long pos) {
+    throw new IllegalStateException("Nio.filePwrite0 is implemented in C")
+  }
+  public static long filePos0(int fd) {
+    throw new IllegalStateException("Nio.filePos0 is implemented in C")
+  }
+  public static long fileSeek0(int fd, long pos) {
+    throw new IllegalStateException("Nio.fileSeek0 is implemented in C")
+  }
+  public static long fileSize0(int fd) {
+    throw new IllegalStateException("Nio.fileSize0 is implemented in C")
+  }
+  public static int fileTruncate0(int fd, long size) {
+    throw new IllegalStateException("Nio.fileTruncate0 is implemented in C")
+  }
+  public static int fileForce0(int fd, boolean meta) {
+    throw new IllegalStateException("Nio.fileForce0 is implemented in C")
+  }
+  public static int fileClose0(int fd) {
+    throw new IllegalStateException("Nio.fileClose0 is implemented in C")
   }
   public static String strerror0(int code) {
     throw new IllegalStateException("Nio.strerror0 is implemented in C")
@@ -953,5 +989,430 @@ class DatagramChannel extends SelectableChannel {
 
   public InetSocketAddress sender() {
     return new InetSocketAddress(Nio.sender0(), 0)
+  }
+}
+
+/* The channel interfaces, reduced to the methods a channel in this library
+   actually has. Java splits them so a stream can be read-only or write-only;
+   here they exist so a FileChannel can be handed to transferTo and a
+   SocketChannel's buffer loop can be written once against the interface. */
+interface Channel {
+  void close()
+  boolean isOpen()
+}
+
+interface ReadableByteChannel extends Channel {
+  int read(ByteBuffer dst)
+}
+
+interface WritableByteChannel extends Channel {
+  int write(ByteBuffer src)
+}
+
+interface ByteChannel extends ReadableByteChannel, WritableByteChannel {}
+
+interface SeekableByteChannel extends ByteChannel {
+  int read(ByteBuffer dst, long position)
+  int write(ByteBuffer src, long position)
+  long position()
+  SeekableByteChannel position(long newPosition)
+  long size()
+  SeekableByteChannel truncate(long size)
+}
+
+/* The open options a FileChannel understands, as an enum the way
+   java.nio.file.StandardOpenOption is one. SYNC, DSYNC and SPARSE name
+   durability and allocation promises; this layer makes none of them, so
+   open() refuses those three by name instead of accepting and ignoring
+   them -- a promise written down and then not kept is worse than no
+   promise at all. */
+enum StandardOpenOption {
+  READ, WRITE, CREATE, CREATE_NEW, TRUNCATE_EXISTING, APPEND,
+    DELETE_ON_CLOSE, SPARSE, SYNC, DSYNC
+}
+
+/* A lock on a file region, shaped like java.nio.channels.FileLock. No lock
+   this library hands out exists: tryLock answers null, so a FileLock can
+   only be built by a caller, and release() refuses rather than report a
+   release of a lock that was never taken. */
+final class FileLock {
+  private final FileChannel channel
+  private final long position
+  private final long size
+  private final boolean shared
+
+  public FileLock(FileChannel channel, long position, long size, boolean shared) {
+    this.channel = channel
+    this.position = position
+    this.size = size
+    this.shared = shared
+  }
+
+  public FileChannel channel() {
+    return channel
+  }
+
+  public long position() {
+    return position
+  }
+
+  public long size() {
+    return size
+  }
+
+  public boolean isShared() {
+    return shared
+  }
+
+  public boolean isValid() {
+    return channel.isOpen()
+  }
+
+  public void release() {
+    throw new IOException("file locking is not implemented")
+  }
+
+  public String toString() {
+    return "FileLock[position=" + position + " size=" + size + " shared=" + shared + "]"
+  }
+}
+
+/* A random-access file over a descriptor. Sequential reads and writes move
+   the channel's position; the positioned forms do not, because they go
+   through pread/pwrite in the C layer rather than a seek followed by a
+   transfer -- a seek is shared state, and two threads positioned-reading
+   one channel would race it. The mode bits below are the C layer's, read
+   and write both being stated so the open flags are built in one place. */
+class FileChannel implements SeekableByteChannel {
+  private static final int MODE_READ = 1
+  private static final int MODE_WRITE = 2
+  private static final int MODE_CREATE = 4
+  private static final int MODE_CREATE_NEW = 8
+  private static final int MODE_TRUNCATE = 16
+  private static final int MODE_APPEND = 32
+
+  private int fd
+  private String path
+  private boolean deleteOnClose
+
+  private FileChannel(int fd, String path, boolean deleteOnClose) {
+    this.fd = fd
+    this.path = path
+    this.deleteOnClose = deleteOnClose
+  }
+
+  public static FileChannel open(Path path, StandardOpenOption...options) {
+    return open(path.toString(), options)
+  }
+
+  public static FileChannel open(String path, StandardOpenOption...options) {
+    int mode = 0
+    boolean deleteOnClose = false
+    for (int i = 0 : i < options.length : i++) {
+      StandardOpenOption o = options[i]
+      if (o == StandardOpenOption.READ) {
+        mode |= MODE_READ
+      } else if (o == StandardOpenOption.WRITE) {
+        mode |= MODE_WRITE
+      } else if (o == StandardOpenOption.CREATE) {
+        mode |= MODE_CREATE
+      } else if (o == StandardOpenOption.CREATE_NEW) {
+        mode |= MODE_CREATE_NEW
+      } else if (o == StandardOpenOption.TRUNCATE_EXISTING) {
+        mode |= MODE_TRUNCATE
+      } else if (o == StandardOpenOption.APPEND) {
+        mode |= MODE_APPEND
+      } else if (o == StandardOpenOption.DELETE_ON_CLOSE) {
+        deleteOnClose = true
+      } else {
+        throw new IllegalArgumentException("unsupported open option: " + o)
+      }
+    }
+    if ((mode & MODE_CREATE_NEW) != 0 && (mode & MODE_APPEND) != 0) {
+      throw new IllegalArgumentException("CREATE_NEW and APPEND are mutually exclusive")
+    }
+    if ((mode & MODE_CREATE_NEW) != 0 && (mode & MODE_TRUNCATE) != 0) {
+      throw new IllegalArgumentException("CREATE_NEW and TRUNCATE_EXISTING are mutually exclusive")
+    }
+    if ((mode & (MODE_TRUNCATE | MODE_APPEND)) != 0 && (mode & MODE_WRITE) == 0) {
+      throw new IllegalArgumentException("TRUNCATE_EXISTING and APPEND require WRITE")
+    }
+    /* No READ and no WRITE is a read-only open, which is what the JDK does
+       with an empty option set. */
+    if ((mode & (MODE_READ | MODE_WRITE)) == 0) {
+      mode |= MODE_READ
+    }
+    int fd = Nio.fileOpen0(path, mode)
+    if (fd < 0) {
+      throw new ProcessException("cannot open " + path + ": " + Nio.strerror0(fd))
+    }
+    return new FileChannel(fd, path, deleteOnClose)
+  }
+
+  private void ensureOpen() {
+    if (fd < 0) {
+      throw new IllegalStateException("channel is closed")
+    }
+  }
+
+  private static void checkPosition(long position) {
+    if (position < 0) {
+      throw new IllegalArgumentException("negative position: " + position)
+    }
+  }
+
+  public int descriptor() {
+    return fd
+  }
+
+  public boolean isOpen() {
+    return fd >= 0
+  }
+
+  public void close() {
+    if (fd < 0) {
+      return
+    }
+    int f = fd
+    fd = -1
+    Nio.fileClose0(f)
+    if (deleteOnClose) {
+      new File(path).delete()
+    }
+  }
+
+  public long position() {
+    ensureOpen()
+    long p = Nio.filePos0(fd)
+    if (p < 0) {
+      throw new ProcessException("position: " + Nio.strerror0((int) p))
+    }
+    return p
+  }
+
+  public SeekableByteChannel position(long newPosition) {
+    ensureOpen()
+    checkPosition(newPosition)
+    long p = Nio.fileSeek0(fd, newPosition)
+    if (p < 0) {
+      throw new ProcessException("position: " + Nio.strerror0((int) p))
+    }
+    return this
+  }
+
+  public long size() {
+    ensureOpen()
+    long n = Nio.fileSize0(fd)
+    if (n < 0) {
+      throw new ProcessException("size: " + Nio.strerror0((int) n))
+    }
+    return n
+  }
+
+  /* Truncating to a size at or past the end changes nothing, as in Java;
+     only a shrink reaches the kernel, because growing here would leave the
+     meaning of the extra bytes (zeros) to a second syscall. */
+  public SeekableByteChannel truncate(long newSize) {
+    ensureOpen()
+    if (newSize < 0) {
+      throw new IllegalArgumentException("negative size: " + newSize)
+    }
+    if (newSize < size()) {
+      int r = Nio.fileTruncate0(fd, newSize)
+      if (r < 0) {
+        throw new ProcessException("truncate: " + Nio.strerror0(r))
+      }
+    }
+    return this
+  }
+
+  public void force(boolean metaData) {
+    ensureOpen()
+    int r = Nio.fileForce0(fd, metaData)
+    if (r < 0) {
+      throw new ProcessException("force: " + Nio.strerror0(r))
+    }
+  }
+
+  public int read(ByteBuffer dst) {
+    ensureOpen()
+    int n = dst.remaining()
+    if (n == 0) {
+      return 0
+    }
+    byte[] tmp = new byte[n]
+    int r = Nio.fileRead0(fd, tmp, 0, n)
+    if (r < 0) {
+      throw new ProcessException("read: " + Nio.strerror0(r))
+    }
+    if (r == 0) {
+      return -1
+    }
+    dst.put(tmp, 0, r)
+    return r
+  }
+
+  public int read(ByteBuffer dst, long position) {
+    ensureOpen()
+    checkPosition(position)
+    int n = dst.remaining()
+    if (n == 0) {
+      return 0
+    }
+    byte[] tmp = new byte[n]
+    int r = Nio.filePread0(fd, tmp, 0, n, position)
+    if (r < 0) {
+      throw new ProcessException("read: " + Nio.strerror0(r))
+    }
+    if (r == 0) {
+      return -1
+    }
+    dst.put(tmp, 0, r)
+    return r
+  }
+
+  public int write(ByteBuffer src) {
+    ensureOpen()
+    int n = src.remaining()
+    if (n == 0) {
+      return 0
+    }
+    byte[] tmp = copyRemaining(src)
+    int r = Nio.fileWrite0(fd, tmp, 0, n)
+    if (r < 0) {
+      throw new ProcessException("write: " + Nio.strerror0(r))
+    }
+    if (r == 0) {
+      throw new ProcessException("write: wrote 0 bytes")
+    }
+    src.position(src.position() + r)
+    return r
+  }
+
+  public int write(ByteBuffer src, long position) {
+    ensureOpen()
+    checkPosition(position)
+    int n = src.remaining()
+    if (n == 0) {
+      return 0
+    }
+    byte[] tmp = copyRemaining(src)
+    int r = Nio.filePwrite0(fd, tmp, 0, n, position)
+    if (r < 0) {
+      throw new ProcessException("write: " + Nio.strerror0(r))
+    }
+    if (r == 0) {
+      throw new ProcessException("write: wrote 0 bytes")
+    }
+    src.position(src.position() + r)
+    return r
+  }
+
+  private static byte[] copyRemaining(ByteBuffer src) {
+    int n = src.remaining()
+    byte[] tmp = new byte[n]
+    int at = src.position()
+    for (int i = 0 : i < n : i++) {
+      tmp[i] = src.array()[at + i]
+    }
+    return tmp
+  }
+
+  /* Move bytes from a file position to another channel through one buffer.
+     A FileChannel target takes them at its own position through its plain
+     write, so a fresh target receives them from its start; a socket target
+     sends them as they arrive. No kernel transfer call is used, because
+     sendfile-style copies only exist between two descriptors this layer
+     happens to hold, and the loop above is the same loop either way. */
+  public long transferTo(long position, long count, WritableByteChannel target) {
+    ensureOpen()
+    checkPosition(position)
+    if (count < 0) {
+      throw new IllegalArgumentException("negative count: " + count)
+    }
+    if (target == null) {
+      throw new NullPointerException("target")
+    }
+    long done = 0
+    while (done < count) {
+      int chunk = (int) Math.min(8192L, count - done)
+      ByteBuffer buf = ByteBuffer.allocate(chunk)
+      int r = read(buf, position + done)
+      if (r <= 0) {
+        break
+      }
+      buf.flip()
+      while (buf.hasRemaining()) {
+        int w = target.write(buf)
+        if (w < 0) {
+          throw new IOException("transferTo: target wrote " + w)
+        }
+        if (w == 0) {
+          throw new IOException("transferTo: target made no progress")
+        }
+      }
+      done += r
+    }
+    /* The JDK leaves a positioned transfer's source just past the bytes it
+       moved; the positioned read/write pair above leaves it where it was,
+       so the seek is stated rather than inherited. */
+    Nio.fileSeek0(fd, position + done)
+    return done
+  }
+
+  public long transferFrom(ReadableByteChannel src, long position, long count) {
+    ensureOpen()
+    checkPosition(position)
+    if (count < 0) {
+      throw new IllegalArgumentException("negative count: " + count)
+    }
+    if (src == null) {
+      throw new NullPointerException("src")
+    }
+    long done = 0
+    while (done < count) {
+      int chunk = (int) Math.min(8192L, count - done)
+      ByteBuffer buf = ByteBuffer.allocate(chunk)
+      int r = src.read(buf)
+      if (r < 0) {
+        break
+      }
+      if (r == 0) {
+        break
+      }
+      buf.flip()
+      long at = position + done
+      while (buf.hasRemaining()) {
+        int w = write(buf, at)
+        if (w < 0) {
+          throw new IOException("transferFrom: wrote " + w)
+        }
+        at += w
+      }
+      done += r
+    }
+    return done
+  }
+
+  /* There are no advisory file locks behind this channel, so there is no
+     lock to hand out. null is Java's answer for "the lock could not be
+     taken now", and a caller that treats null as "proceed unlocked" gets
+     exactly the program it wrote; a caller that assumed exclusivity from a
+     non-null answer never gets one here. */
+  public FileLock tryLock() {
+    return tryLock(0L, 0L, false)
+  }
+
+  public FileLock tryLock(long position, long size, boolean shared) {
+    ensureOpen()
+    return null
+  }
+
+  public FileLock lock() {
+    throw new IOException("file locking is not implemented")
+  }
+
+  public FileLock lock(long position, long size, boolean shared) {
+    throw new IOException("file locking is not implemented")
   }
 }

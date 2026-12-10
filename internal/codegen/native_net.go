@@ -334,6 +334,47 @@ var nativeNioTable = registerNativeNet(map[string]nativeFn{
 		proto: "int32_t ty_nio_shutdown_write(int32_t)",
 	},
 	"Nio.close0(I)": {fn: "ty_nio_close", proto: "int32_t ty_nio_close(int32_t)"},
+	"Nio.fileOpen0(String,I)": {
+		fn:    "ty_nio_file_open",
+		proto: "int32_t ty_nio_file_open(tystr *, int32_t)",
+	},
+	"Nio.fileRead0(I,AB,I,I)": {
+		fn:    "ty_nio_file_read",
+		proto: "int32_t ty_nio_file_read(int32_t, tyarr *, int32_t, int32_t)",
+	},
+	"Nio.filePread0(I,AB,I,I,J)": {
+		fn:    "ty_nio_file_pread",
+		proto: "int32_t ty_nio_file_pread(int32_t, tyarr *, int32_t, int32_t, int64_t)",
+	},
+	"Nio.fileWrite0(I,AB,I,I)": {
+		fn:    "ty_nio_file_write",
+		proto: "int32_t ty_nio_file_write(int32_t, tyarr *, int32_t, int32_t)",
+	},
+	"Nio.filePwrite0(I,AB,I,I,J)": {
+		fn:    "ty_nio_file_pwrite",
+		proto: "int32_t ty_nio_file_pwrite(int32_t, tyarr *, int32_t, int32_t, int64_t)",
+	},
+	"Nio.filePos0(I)": {
+		fn:    "ty_nio_file_pos",
+		proto: "int64_t ty_nio_file_pos(int32_t)",
+	},
+	"Nio.fileSeek0(I,J)": {
+		fn:    "ty_nio_file_seek",
+		proto: "int64_t ty_nio_file_seek(int32_t, int64_t)",
+	},
+	"Nio.fileSize0(I)": {
+		fn:    "ty_nio_file_size",
+		proto: "int64_t ty_nio_file_size(int32_t)",
+	},
+	"Nio.fileTruncate0(I,J)": {
+		fn:    "ty_nio_file_truncate",
+		proto: "int32_t ty_nio_file_truncate(int32_t, int64_t)",
+	},
+	"Nio.fileForce0(I,Z)": {
+		fn:    "ty_nio_file_force",
+		proto: "int32_t ty_nio_file_force(int32_t, int32_t)",
+	},
+	"Nio.fileClose0(I)": {fn: "ty_nio_file_close", proto: "int32_t ty_nio_file_close(int32_t)"},
 	"Nio.strerror0(I)": {
 		fn:    "ty_nio_strerror",
 		proto: "tystr *ty_nio_strerror(int32_t)",

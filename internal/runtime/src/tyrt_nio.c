@@ -22,6 +22,11 @@
  * datagram a recv is filling is on the shadow stack for the whole wait, for the
  * reason tyrt_net.c's read documents.
  */
+/* pread, pwrite and fdatasync are POSIX.1-2001, and a strict feature test
+   macro is what keeps them declared under -std=gnu11 on a libc that hides
+   them behind it; defined here, before any header, it applies to the whole
+   compilation unit. The Windows CRT ignores it. */
+#define _POSIX_C_SOURCE 200809L
 /* Defined before tyrt.h, because tyrt.h includes tyrt_plat.h and that is where
    the socket headers are: defined after it, the declarations would arrive with
    `struct sockaddr` incomplete and every signature here would disagree with the
@@ -29,8 +34,10 @@
 #define TYPLAT_WANT_SOCKETS 1
 #include "tyrt.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 
 /* The socket declarations, from the one header that names an operating system:
@@ -314,4 +321,215 @@ int32_t ty_nio_shutdown_write(int32_t fd) {
 int32_t ty_nio_set_blocking(int32_t fd, int32_t on) {
   if (fd < 0) return -EINVAL;
   return typlat_socket_nonblocking(fd, on ? 0 : 1);
+}
+
+/* ---- file channels ----------------------------------------------------- */
+
+/* A descriptor here is a file's, opened by ty_nio_file_open with the mode
+   bits FileChannel builds: 1 read, 2 write, 4 create, 8 create-new, 16
+   truncate, 32 append. The convention is the socket layer's -- a negative
+   answer is -errno -- with one addition: a position or a size is a
+   non-negative long, so its negative answers keep the same meaning.
+
+   A positioned transfer loops in this file until the buffer is done or the
+   stream ends, because a single pread may legally return short and a
+   FileChannel caller expects the count it asked for whenever the file has
+   that much. Sequential transfers use plain read/write, which move the
+   descriptor's offset exactly as a FileChannel's position does. */
+
+#if defined(_WIN32)
+/* The CRT has no pread: a positioned transfer is an offset save, a seek, a
+   transfer, and the offset put back. Two threads positioning on one
+   descriptor race the saved offset, which is the price of the CRT; POSIX
+   below has no such race. */
+#define TY_NIO_SEEK(fd, pos, whence) _lseeki64((fd), (pos), (whence))
+#else
+#define TY_NIO_SEEK(fd, pos, whence) lseek((fd), (pos), (whence))
+#endif
+
+static int64_t ty_nio_file_xfer(int32_t fd, tyarr *buf, int32_t off, int32_t len,
+                                int64_t pos, int positioned, int writing) {
+  int32_t done = 0;
+  int64_t save = -1;
+  if (fd < 0 || !ty_nio_is_bytes(buf)) return -EINVAL;
+  if (off < 0 || len < 0 || (int64_t)off + len > buf->len) return -EINVAL;
+  if (len == 0) return 0;
+#if defined(_WIN32)
+  if (positioned) {
+    save = TY_NIO_SEEK(fd, 0, SEEK_CUR);
+    if (save < 0) return -errno;
+    if (TY_NIO_SEEK(fd, pos, SEEK_SET) < 0) {
+      int e = errno;
+      (void)TY_NIO_SEEK(fd, save, SEEK_SET);
+      return -e;
+    }
+  }
+#endif
+  while (done < len) {
+    int64_t n;
+    TY_ROOT_PUSH(buf);
+    ty_thread_stopped_begin();
+#if defined(_WIN32)
+    if (writing)
+      n = _write(fd, buf->data + off + done, (unsigned)(len - done));
+    else
+      n = _read(fd, buf->data + off + done, (unsigned)(len - done));
+#else
+    if (positioned && writing)
+      n = pwrite(fd, buf->data + off + done, (size_t)(len - done), (off_t)(pos + done));
+    else if (positioned)
+      n = pread(fd, buf->data + off + done, (size_t)(len - done), (off_t)(pos + done));
+    else if (writing)
+      n = write(fd, buf->data + off + done, (size_t)(len - done));
+    else
+      n = read(fd, buf->data + off + done, (size_t)(len - done));
+#endif
+    {
+      int e = errno;
+      ty_thread_stopped_end();
+      TY_ROOT_POP();
+      if (n < 0) {
+        if (e == EINTR) continue;
+#if defined(_WIN32)
+        if (positioned) (void)TY_NIO_SEEK(fd, save, SEEK_SET);
+#endif
+        return done > 0 ? done : -e;
+      }
+    }
+    if (n == 0) { /* end of file on a read; a zero write is a broken stream */
+#if defined(_WIN32)
+      if (positioned) (void)TY_NIO_SEEK(fd, save, SEEK_SET);
+#endif
+      return writing && done == 0 ? -EIO : done;
+    }
+    done += (int32_t)n;
+  }
+#if defined(_WIN32)
+  if (positioned) (void)TY_NIO_SEEK(fd, save, SEEK_SET);
+#endif
+  (void)save;
+  return done;
+}
+
+int32_t ty_nio_file_read(int32_t fd, tyarr *buf, int32_t off, int32_t len) {
+  return (int32_t)ty_nio_file_xfer(fd, buf, off, len, 0, 0, 0);
+}
+
+int32_t ty_nio_file_pread(int32_t fd, tyarr *buf, int32_t off, int32_t len, int64_t pos) {
+  if (pos < 0) return -EINVAL;
+  return (int32_t)ty_nio_file_xfer(fd, buf, off, len, pos, 1, 0);
+}
+
+int32_t ty_nio_file_write(int32_t fd, tyarr *buf, int32_t off, int32_t len) {
+  return (int32_t)ty_nio_file_xfer(fd, buf, off, len, 0, 0, 1);
+}
+
+int32_t ty_nio_file_pwrite(int32_t fd, tyarr *buf, int32_t off, int32_t len, int64_t pos) {
+  if (pos < 0) return -EINVAL;
+  return (int32_t)ty_nio_file_xfer(fd, buf, off, len, pos, 1, 1);
+}
+
+int32_t ty_nio_file_open(tystr *path, int32_t mode) {
+  const char *p = path ? ty_nio_cstr(path) : NULL;
+  int flags;
+  int fd;
+  if (!p) return -EINVAL;
+#if defined(_WIN32)
+  if ((mode & 3) == 3)
+    flags = _O_RDWR;
+  else if ((mode & 2) != 0)
+    flags = _O_WRONLY;
+  else
+    flags = _O_RDONLY;
+  flags |= _O_BINARY;
+  if ((mode & 12) != 0) flags |= _O_CREAT;
+  if ((mode & 8) != 0) flags |= _O_EXCL;
+  if ((mode & 16) != 0) flags |= _O_TRUNC;
+  if ((mode & 32) != 0) flags |= _O_APPEND;
+  fd = _open(p, flags, _S_IREAD | _S_IWRITE);
+#else
+  if ((mode & 3) == 3)
+    flags = O_RDWR;
+  else if ((mode & 2) != 0)
+    flags = O_WRONLY;
+  else
+    flags = O_RDONLY;
+  if ((mode & 12) != 0) flags |= O_CREAT;
+  if ((mode & 8) != 0) flags |= O_EXCL;
+  if ((mode & 16) != 0) flags |= O_TRUNC;
+  if ((mode & 32) != 0) flags |= O_APPEND;
+  fd = open(p, flags, 0666);
+#endif
+  if (fd < 0) return -errno;
+  return fd;
+}
+
+int64_t ty_nio_file_pos(int32_t fd) {
+  int64_t p;
+  if (fd < 0) return -EINVAL;
+  p = TY_NIO_SEEK(fd, 0, SEEK_CUR);
+  return p < 0 ? -errno : p;
+}
+
+int64_t ty_nio_file_seek(int32_t fd, int64_t pos) {
+  int64_t p;
+  if (fd < 0 || pos < 0) return -EINVAL;
+  p = TY_NIO_SEEK(fd, pos, SEEK_SET);
+  return p < 0 ? -errno : p;
+}
+
+/* The size, asked of the descriptor rather than the path so an unlinked
+   file still answers. Seeking to the end and back is what both platforms
+   share; the offset is restored, so size() does not move the position. */
+int64_t ty_nio_file_size(int32_t fd) {
+  int64_t cur, end;
+  if (fd < 0) return -EINVAL;
+  cur = TY_NIO_SEEK(fd, 0, SEEK_CUR);
+  if (cur < 0) return -errno;
+  end = TY_NIO_SEEK(fd, 0, SEEK_END);
+  if (end < 0) {
+    int e = errno;
+    (void)TY_NIO_SEEK(fd, cur, SEEK_SET);
+    return -e;
+  }
+  (void)TY_NIO_SEEK(fd, cur, SEEK_SET);
+  return end;
+}
+
+int32_t ty_nio_file_truncate(int32_t fd, int64_t size) {
+  if (fd < 0 || size < 0) return -EINVAL;
+#if defined(_WIN32)
+  {
+    int r = _chsize_s(fd, (__int64)size);
+    return r == 0 ? 0 : (r > 0 ? -r : -EIO);
+  }
+#else
+  return ftruncate(fd, (off_t)size) < 0 ? -errno : 0;
+#endif
+}
+
+int32_t ty_nio_file_force(int32_t fd, int32_t meta) {
+  if (fd < 0) return -EINVAL;
+#if defined(_WIN32)
+  /* The CRT has no metadata-only commit: _commit flushes both, which is
+     more than force(false) promises and never less. */
+  (void)meta;
+  return _commit(fd) < 0 ? -errno : 0;
+#else
+  for (;;) {
+    int r = meta ? fsync(fd) : fdatasync(fd);
+    if (r == 0) return 0;
+    if (errno == EINTR) continue;
+    return -errno;
+  }
+#endif
+}
+
+int32_t ty_nio_file_close(int32_t fd) {
+  if (fd < 0) return -EINVAL;
+#if defined(_WIN32)
+  return _close(fd) < 0 ? -errno : 0;
+#else
+  return close(fd) < 0 ? -errno : 0;
+#endif
 }

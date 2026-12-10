@@ -1,0 +1,873 @@
+package teyru
+
+/* java.security.cert.CertificateFactory ("X.509") and the certificate it
+   answers, java.security.cert.X509Certificate, parsed from DER.
+
+   What parsing here is, and is not. A certificate is read the way lib/53_rsa
+   reads a key: Der.next walks the fixed TLV path (Certificate ::= SEQUENCE {
+   tbsCertificate, AlgorithmIdentifier, BIT STRING }; TBSCertificate ::= SEQUENCE
+   { [0] version, serial, signature, issuer, validity, subject,
+   subjectPublicKeyInfo, [1]/[2] unique identifiers, [3] extensions }) and any
+   tag, length or value this file does not understand is refused with
+   CertificateParsingException rather than read as something else. Nothing is
+   verified: no signature check on the certificate itself, no chain building,
+   no revocation. A caller that wants trust has to do it itself, and what it
+   gets from here is the parsed fields to do it with.
+
+   Deviations from the JDK, each named because each is visible:
+
+   * getNotBefore/getNotAfter return Instant, not java.util.Date: this library
+     has no Date, and Instant is the time type every other file answers in.
+     The instant is the same to the millisecond; only the type differs.
+   * getPublicKey returns RsaPublicKey, this library's RSA key type from
+     lib/53_rsa, not java.security.PublicKey, which does not exist here. Only
+     RSA certificates parse: a subjectPublicKeyInfo whose algorithm OID is not
+     rsaEncryption is refused at parse time, because the key this library can
+     hand back is an RSA one and answering with its integers read as RSA would
+     be a silent lie. Signature verification over the key goes through
+     Signature in lib/53_rsa as elsewhere.
+   * getSubjectAlternativeNames returns ArrayList of ArrayList of Object
+     (type Integer, value String or byte[] for iPAddress), and null when the
+     certificate has no subjectAltName extension, as the JDK does. GeneralName
+     types other than rfc822Name (1), dNSName (2), uniformResourceIdentifier
+     (6) and iPAddress (7) are refused with CertificateParsingException rather
+     than dropped, because a caller matching hostnames must not silently lose
+     an entry it was told about.
+   * X500Principal.getName("CANONICAL") is not implemented and throws
+     IllegalArgumentException, like an unknown format. The two formats a
+     program compares principals in, RFC1779 (toString) and RFC2253 (the
+     getName default on OpenJDK 21), are matched byte for byte, including the
+     reversed RDN order, the ", " separator and quoting of RFC1779 against the
+     backslash escapes and #hex form of RFC2253 for attribute types RFC2253
+     has no keyword for.
+
+   KeyStore and PKCS#12 are not here. A KeyStore answers questions about a
+   password-protected container, and a container this file cannot read back
+   atomically would be a false promise, so "PKCS12" is not faked.
+
+   How this file is verified: tests/programs/t347_x509.teyru embeds a
+   self-signed RSA-2048 certificate (generated once with openssl, serial
+   0x1234ABCD, SANs example.test and www.example.test) in base64, and prints
+   the fields below. tests/programs/t347_x509.java.ref is the same program on
+   OpenJDK 21, whose run is t347_x509.expected, so the DN spellings, the
+   serial and the instants are the JDK's answers for the same DER, not this
+   file's. The malformed-DER case prints only that a CertificateException was
+   thrown, because the JDK's message text is its own. */
+class CertificateException extends GeneralSecurityException {
+  public CertificateException() {}
+
+  public CertificateException(String message) {
+    super(message)
+  }
+}
+
+class CertificateParsingException extends CertificateException {
+  public CertificateParsingException() {}
+
+  public CertificateParsingException(String message) {
+    super(message)
+  }
+}
+
+/* The small DER helpers this file needs beyond Der.next/Der.body in
+   lib/53_rsa: slicing one element out of its parent (an SPKI or a Name is
+   handed on whole, header included), decoding an OID to dotted form, decoding
+   a DirectoryString, and reading a UTCTime/GeneralizedTime as an Instant. */
+final class CertificateDer {
+  private CertificateDer() {}
+
+  public static byte[] slice(byte[] der, int from, int to) {
+    byte[] b = new byte[to - from]
+    System.arraycopy(der, from, b, 0, b.length)
+    return b
+  }
+
+  public static String oid(byte[] der, int[] tlv) {
+    int at = tlv[1]
+    int end = tlv[3]
+    if (at >= end) {
+      throw new IllegalArgumentException("empty OID")
+    }
+    long first = 0
+    while (true) {
+      if (at >= end) {
+        throw new IllegalArgumentException("truncated OID")
+      }
+      int b = der[at] & 255
+      at++
+      first = (first * 128) + (b & 127)
+      if ((b & 128) == 0) {
+        break
+      }
+    }
+    long arc0 = first / 40
+    long arc1 = 0
+    if (arc0 > 2) {
+      arc0 = 2
+      arc1 = first - 80
+    } else {
+      arc1 = first - arc0 * 40
+    }
+    StringBuilder sb = new StringBuilder()
+    sb.append(arc0)
+    sb.append(".")
+    sb.append(arc1)
+    while (at < end) {
+      long v = 0
+      while (true) {
+        if (at >= end) {
+          throw new IllegalArgumentException("truncated OID")
+        }
+        int b = der[at] & 255
+        at++
+        v = (v * 128) + (b & 127)
+        if ((b & 128) == 0) {
+          break
+        }
+      }
+      sb.append(".")
+      sb.append(v)
+    }
+    return sb.toString()
+  }
+
+  /* A DirectoryString as a String: UTF8String is decoded as UTF-8 (which is
+     what String(byte[]) does here), PrintableString and IA5String are ASCII
+     subsets of it, BMPString is UTF-16BE code units, UniversalString is
+     UTF-32BE code points, and T61String is taken byte for byte as Latin-1.
+     Any other tag is a value this file does not read, and is refused rather
+     than decoded as something it is not: RFC2253 has a fallback for that case
+     (the #hex form in X500Principal), the other formats do not. */
+  public static String directoryString(byte[] der, int[] tlv) {
+    byte[] body = Der.body(der, tlv)
+    if (tlv[0] == 0x0c || tlv[0] == 0x13 || tlv[0] == 0x16 || tlv[0] == 0x1a) {
+      return new String(body)
+    }
+    if (tlv[0] == 0x14) {
+      StringBuilder sb = new StringBuilder()
+      for (int i = 0 : i < body.length : i++) {
+        sb.append((char) (body[i] & 255))
+      }
+      return sb.toString()
+    }
+    if (tlv[0] == 0x1e) {
+      if ((body.length & 1) != 0) {
+        throw new IllegalArgumentException("odd BMPString length")
+      }
+      StringBuilder sb = new StringBuilder()
+      for (int i = 0 : i < body.length : i += 2) {
+        sb.append((char) (((body[i] & 255) << 8) | (body[i + 1] & 255)))
+      }
+      return sb.toString()
+    }
+    if (tlv[0] == 0x1f) {
+      if (body.length == 0 || (body.length & 3) != 0) {
+        throw new IllegalArgumentException("bad UniversalString length")
+      }
+      StringBuilder sb = new StringBuilder()
+      for (int i = 0 : i < body.length : i += 4) {
+        int cp = ((body[i] & 255) << 24) | ((body[i + 1] & 255) << 16) | ((body[i + 2] & 255) << 8) | (body[i + 3] & 255)
+        if (cp < 65536) {
+          sb.append((char) cp)
+        } else {
+          int v = cp - 65536
+          sb.append((char) (55296 + (v >> 10)))
+          sb.append((char) (56320 + (v & 1023)))
+        }
+      }
+      return sb.toString()
+    }
+    throw new IllegalArgumentException("unsupported string tag " + tlv[0])
+  }
+
+  public static String hex(byte[] b, int from, int to) {
+    StringBuilder sb = new StringBuilder()
+    String digits = "0123456789abcdef"
+    for (int i = from : i < to : i++) {
+      int v = b[i] & 255
+      sb.append(digits.charAt(v >> 4))
+      sb.append(digits.charAt(v & 15))
+    }
+    return sb.toString()
+  }
+
+  /* UTCTime (tag 0x17, YY >= 50 is 19YY else 20YY) and GeneralizedTime
+     (0x18, four digit year), each to the second with an optional fraction
+     and a Z or numeric offset. A certificate's validity is the one place
+     these occur, so seconds are optional only in UTCTime's older form. */
+  public static Instant time(byte[] der, int[] tlv) {
+    String s = new String(Der.body(der, tlv))
+    int at = 0
+    int year = 0
+    if (tlv[0] == 0x17) {
+      int yy = digits(s, at, 2)
+      at += 2
+      year = yy >= 50 ? 1900 + yy : 2000 + yy
+    } else if (tlv[0] == 0x18) {
+      year = digits(s, at, 4)
+      at += 4
+    } else {
+      throw new IllegalArgumentException("not a time tag " + tlv[0])
+    }
+    int month = digits(s, at, 2)
+    at += 2
+    int day = digits(s, at, 2)
+    at += 2
+    int hour = digits(s, at, 2)
+    at += 2
+    int minute = digits(s, at, 2)
+    at += 2
+    int second = 0
+    if (at + 1 < s.length() && isDigit(s.charAt(at)) && isDigit(s.charAt(at + 1))) {
+      second = digits(s, at, 2)
+      at += 2
+    }
+    int millis = 0
+    if (at < s.length() && (s.charAt(at) == 46 || s.charAt(at) == 44)) {
+      at++
+      int start = at
+      while (at < s.length() && isDigit(s.charAt(at))) {
+        at++
+      }
+      String frac = s.substring(start, at)
+      while (frac.length() < 3) {
+        frac = frac + "0"
+      }
+      millis = Integer.parseInt(frac.substring(0, 3))
+    }
+    long offsetSeconds = 0
+    if (at < s.length() && s.charAt(at) == 90) {
+      at++
+    } else if (at < s.length() && (s.charAt(at) == 43 || s.charAt(at) == 45)) {
+      int sign = s.charAt(at) == 43 ? 1 : -1
+      at++
+      int oh = digits(s, at, 2)
+      at += 2
+      int om = 0
+      if (at + 1 < s.length() && isDigit(s.charAt(at))) {
+        om = digits(s, at, 2)
+        at += 2
+      }
+      offsetSeconds = sign * (oh * 3600L + om * 60L)
+    } else {
+      throw new IllegalArgumentException("time has no zone: " + s)
+    }
+    if (at != s.length()) {
+      throw new IllegalArgumentException("trailing characters in time: " + s)
+    }
+    if (month < 1 || month > 12 || day < 1 || day > TimeMath.daysInMonth(year, month) || hour > 23 || minute > 59 || second > 60) {
+      throw new IllegalArgumentException("time out of range: " + s)
+    }
+    long days = TimeMath.daysFromCivil(year, month, day)
+    long epoch = days * 86400L + hour * 3600L + minute * 60L + second - offsetSeconds
+    return Instant.ofEpochMilli(epoch * 1000L + millis)
+  }
+
+  private static boolean isDigit(char c) {
+    return c >= 48 && c <= 57
+  }
+
+  private static int digits(String s, int at, int n) {
+    if (at + n > s.length()) {
+      throw new IllegalArgumentException("short time: " + s)
+    }
+    for (int i = at : i < at + n : i++) {
+      if (!isDigit(s.charAt(i))) {
+        throw new IllegalArgumentException("non-digit in time: " + s)
+      }
+    }
+    return Integer.parseInt(s.substring(at, at + n))
+  }
+}
+
+/* javax.security.auth.x500.X500Principal: a Name (RDNSequence) and its
+   spellings. The encoded form is the DER bytes as they stood in the
+   certificate, so getEncoded round-trips; equality is byte equality of that
+   encoding, which is the DER-canonical answer for two parses of one name. */
+class X500Principal {
+  private static final int MODE_TOSTRING = 0
+  private static final int MODE_1779 = 1
+  private static final int MODE_2253 = 2
+
+  private final byte[] encoded
+
+  public X500Principal(byte[] encoded) {
+    if (encoded == null) {
+      throw new NullPointerException("encoded name")
+    }
+    int[] top = Der.next(encoded, 0)
+    if (top[0] != Der.SEQUENCE || top[3] != encoded.length) {
+      throw new IllegalArgumentException("improperly specified input name")
+    }
+    this.encoded = CertificateDer.slice(encoded, 0, encoded.length)
+  }
+
+  public byte[] getEncoded() {
+    return CertificateDer.slice(encoded, 0, encoded.length)
+  }
+
+  /* The default spelling. On OpenJDK 21 that is RFC2253 (no spaces, #hex for
+     a type with no keyword) even though toString carries the spaces back. */
+  public String getName() {
+    return format(MODE_2253)
+  }
+
+  public String getName(String format) {
+    if (format == null) {
+      throw new IllegalArgumentException("invalid format specified")
+    }
+    if (format.equalsIgnoreCase("RFC1779")) {
+      return format(MODE_1779)
+    }
+    if (format.equalsIgnoreCase("RFC2253")) {
+      return format(MODE_2253)
+    }
+    throw new IllegalArgumentException("invalid format specified")
+  }
+
+  /* RFC1779 with spaces after commas and quotes around a value that needs
+     them, which is what the JDK's toString prints. */
+  public String toString() {
+    return format(MODE_TOSTRING)
+  }
+
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true
+    }
+    if (o instanceof X500Principal == false) {
+      return false
+    }
+    byte[] other = ((X500Principal) o).encoded
+    if (other.length != encoded.length) {
+      return false
+    }
+    for (int i = 0 : i < encoded.length : i++) {
+      if (encoded[i] != other[i]) {
+        return false
+      }
+    }
+    return true
+  }
+
+  public int hashCode() {
+    int h = 1
+    for (int i = 0 : i < encoded.length : i++) {
+      h = h * 31 + (encoded[i] & 255)
+    }
+    return h
+  }
+
+  /* RDNs in DER order are collected, then written back to front: every JDK
+     format prints the most general RDN (usually C) first, which is the
+     reverse of the order openssl wrote them on the wire. A multi-valued RDN
+     keeps its SET order and joins its attributes with '+'. */
+  private String format(int mode) {
+    int[] top = Der.next(encoded, 0)
+    ArrayList<String> rdns = new ArrayList<String>()
+    int at = top[1]
+    while (at < top[3]) {
+      int[] set = Der.next(encoded, at)
+      if (set[0] != 0x31) {
+        throw new IllegalArgumentException("RDN is not a SET")
+      }
+      StringBuilder rdn = new StringBuilder()
+      int p = set[1]
+      boolean first = true
+      while (p < set[3]) {
+        int[] atv = Der.next(encoded, p)
+        if (atv[0] != Der.SEQUENCE) {
+          throw new IllegalArgumentException("attribute is not a SEQUENCE")
+        }
+        int[] oidTlv = Der.next(encoded, atv[1])
+        if (oidTlv[0] != Der.OID) {
+          throw new IllegalArgumentException("attribute type is not an OID")
+        }
+        int[] valueTlv = Der.next(encoded, oidTlv[3])
+        if (valueTlv[3] != atv[3]) {
+          throw new IllegalArgumentException("attribute has trailing data")
+        }
+        if (!first) {
+          rdn.append("+")
+        }
+        first = false
+        rdn.append(render(CertificateDer.oid(encoded, oidTlv), encoded, oidTlv[3], valueTlv, mode))
+        p = atv[3]
+      }
+      rdns.add(rdn.toString())
+      at = set[3]
+    }
+    StringBuilder sb = new StringBuilder()
+    for (int i = rdns.size() - 1 : i >= 0 : i--) {
+      if (sb.length() > 0) {
+        sb.append(mode == MODE_2253 ? "," : ", ")
+      }
+      sb.append(rdns.get(i))
+    }
+    return sb.toString()
+  }
+
+  /* The keyword table differs by format, which is the JDK's own oddity:
+     RFC2253 spells out DC and UID but leaves emailAddress and serialNumber
+     as dotted OIDs in #hex form, RFC1779 leaves those as OID.dotted with the
+     decoded value, and toString (RFC1779 with a wider table) names
+     EMAILADDRESS and SERIALNUMBER. Null means this format has no keyword. */
+  private static String keyword(String oid, int mode) {
+    if (oid.equals("2.5.4.3")) {
+      return "CN"
+    }
+    if (oid.equals("2.5.4.6")) {
+      return "C"
+    }
+    if (oid.equals("2.5.4.7")) {
+      return "L"
+    }
+    if (oid.equals("2.5.4.8")) {
+      return "ST"
+    }
+    if (oid.equals("2.5.4.10")) {
+      return "O"
+    }
+    if (oid.equals("2.5.4.11")) {
+      return "OU"
+    }
+    if (mode == MODE_2253) {
+      if (oid.equals("2.5.4.4")) {
+        return "SN"
+      }
+      if (oid.equals("2.5.4.42")) {
+        return "GN"
+      }
+      if (oid.equals("0.9.2342.19200300.100.1.25")) {
+        return "DC"
+      }
+      if (oid.equals("0.9.2342.19200300.100.1.1")) {
+        return "UID"
+      }
+      return null
+    }
+    if (mode == MODE_TOSTRING) {
+      if (oid.equals("2.5.4.5")) {
+        return "SERIALNUMBER"
+      }
+      if (oid.equals("2.5.4.4")) {
+        return "SN"
+      }
+      if (oid.equals("2.5.4.42")) {
+        return "GN"
+      }
+      if (oid.equals("1.2.840.113549.1.9.1")) {
+        return "EMAILADDRESS"
+      }
+      if (oid.equals("0.9.2342.19200300.100.1.25")) {
+        return "DC"
+      }
+      if (oid.equals("0.9.2342.19200300.100.1.1")) {
+        return "UID"
+      }
+    }
+    return null
+  }
+
+  private static String render(String oid, byte[] der, int valueStart, int[] valueTlv, int mode) {
+    String kw = keyword(oid, mode)
+    if (mode == MODE_2253 && kw == null) {
+      return oid + "=#" + CertificateDer.hex(der, valueStart, valueTlv[3])
+    }
+    String value = null
+    try {
+      value = CertificateDer.directoryString(der, valueTlv)
+    } catch (RuntimeException e) {
+      if (mode == MODE_2253) {
+        return oid + "=#" + CertificateDer.hex(der, valueStart, valueTlv[3])
+      }
+      throw e
+    }
+    if (kw == null) {
+      kw = "OID." + oid
+    }
+    if (mode == MODE_2253) {
+      return kw + "=" + escape2253(value)
+    }
+    return kw + "=" + quote1779(value)
+  }
+
+  private static String escape2253(String value) {
+    StringBuilder sb = new StringBuilder()
+    for (int i = 0 : i < value.length() : i++) {
+      char c = value.charAt(i)
+      boolean lead = i == 0 && (c == 32 || c == 35)
+      boolean trail = i == value.length() - 1 && c == 32
+      if (lead || trail || c == 44 || c == 61 || c == 43 || c == 60 || c == 62 || c == 35 || c == 59 || c == 34 || c == 92 || c < 32 || c == 127) {
+        if (c < 32 || c == 127) {
+          sb.append((char) 92)
+          sb.append("0123456789ABCDEF".charAt(((int) c) >> 4))
+          sb.append("0123456789ABCDEF".charAt(((int) c) & 15))
+        } else {
+          sb.append((char) 92)
+          sb.append(c)
+        }
+      } else {
+        sb.append(c)
+      }
+    }
+    return sb.toString()
+  }
+
+  /* RFC1779 quoting: a value holding a comma, quote, backslash, a leading
+     '#' or a leading/trailing space is written in double quotes with the
+     quote and backslash escaped inside, which is the JDK's spelling
+     (CN="Doe, John"). A plain value is written bare. */
+  private static String quote1779(String value) {
+    boolean quote = false
+    for (int i = 0 : i < value.length() : i++) {
+      char c = value.charAt(i)
+      if (c == 44 || c == 34 || c == 92) {
+        quote = true
+      }
+      if (i == 0 && (c == 32 || c == 35)) {
+        quote = true
+      }
+      if (i == value.length() - 1 && c == 32) {
+        quote = true
+      }
+    }
+    if (!quote) {
+      return value
+    }
+    StringBuilder sb = new StringBuilder()
+    sb.append((char) 34)
+    for (int i = 0 : i < value.length() : i++) {
+      char c = value.charAt(i)
+      if (c == 34 || c == 92) {
+        sb.append((char) 92)
+      }
+      sb.append(c)
+    }
+    sb.append((char) 34)
+    return sb.toString()
+  }
+}
+
+/* java.security.cert.Certificate, the part a parsed certificate answers:
+   its encoding and its type. The encoding is copied in and out so a caller
+   cannot rewrite the bytes a principal was read from. */
+class Certificate {
+  private final byte[] encoded
+
+  protected Certificate(byte[] encoded) {
+    this.encoded = CertificateDer.slice(encoded, 0, encoded.length)
+  }
+
+  public byte[] getEncoded() {
+    return CertificateDer.slice(encoded, 0, encoded.length)
+  }
+
+  public String getType() {
+    return "X.509"
+  }
+}
+
+/* java.security.cert.X509Certificate: the fields of a parsed certificate.
+   Constructed only by CertificateFactory below, from one DER blob; there is
+   no other way to bring one into existence, as in the JDK. */
+class X509Certificate extends Certificate {
+  private final X500Principal subject
+  private final X500Principal issuer
+  private final BigInteger serial
+  private final Instant notBefore
+  private final Instant notAfter
+  private final RsaPublicKey publicKey
+  private final int version
+  private final ArrayList<ArrayList<Object>> sans
+
+  public X509Certificate(byte[] der, X500Principal subject, X500Principal issuer,
+    BigInteger serial, Instant notBefore, Instant notAfter, RsaPublicKey publicKey,
+    int version, ArrayList<ArrayList<Object>> sans) {
+    super(der)
+    this.subject = subject
+    this.issuer = issuer
+    this.serial = serial
+    this.notBefore = notBefore
+    this.notAfter = notAfter
+    this.publicKey = publicKey
+    this.version = version
+    this.sans = sans
+  }
+
+  public X500Principal getSubjectX500Principal() {
+    return subject
+  }
+
+  public X500Principal getIssuerX500Principal() {
+    return issuer
+  }
+
+  public BigInteger getSerialNumber() {
+    return serial
+  }
+
+  public Instant getNotBefore() {
+    return notBefore
+  }
+
+  public Instant getNotAfter() {
+    return notAfter
+  }
+
+  public RsaPublicKey getPublicKey() {
+    return publicKey
+  }
+
+  public int getVersion() {
+    return version
+  }
+
+  /* Each entry is [Integer type, value]: a String for rfc822Name (1),
+     dNSName (2) and uniformResourceIdentifier (6), a byte[] copy for
+     iPAddress (7). Null when there is no subjectAltName extension, as in
+     the JDK. Fresh lists each call, so a caller may keep or change them. */
+  public ArrayList<ArrayList<Object>> getSubjectAlternativeNames() {
+    if (sans == null) {
+      return null
+    }
+    ArrayList<ArrayList<Object>> out = new ArrayList<ArrayList<Object>>()
+    for (int i = 0 : i < sans.size() : i++) {
+      ArrayList<Object> entry = new ArrayList<Object>()
+      ArrayList<Object> src = sans.get(i)
+      for (int j = 0 : j < src.size() : j++) {
+        entry.add(src.get(j))
+      }
+      out.add(entry)
+    }
+    return out
+  }
+}
+
+/* java.security.cert.CertificateFactory for "X.509" only. Any other type
+   name is a CertificateException, as in the JDK, rather than a factory that
+   answers for a format it cannot read. */
+class CertificateFactory {
+  private final String type
+
+  private CertificateFactory(String type) {
+    this.type = type
+  }
+
+  public static CertificateFactory getInstance(String type) {
+    if (type == null) {
+      throw new NullPointerException("null type name")
+    }
+    if (!type.equalsIgnoreCase("X.509")) {
+      throw new CertificateException(type + " not found")
+    }
+    return new CertificateFactory("X.509")
+  }
+
+  public String getType() {
+    return type
+  }
+
+  public X509Certificate generateCertificate(InputStream in) {
+    if (in == null) {
+      throw new CertificateException("Missing input stream")
+    }
+    ByteArrayOutputStream out = new ByteArrayOutputStream()
+    int b = in.read()
+    while (b != -1) {
+      out.write(b)
+      b = in.read()
+    }
+    byte[] der = out.toByteArray()
+    if (der.length == 0) {
+      throw new CertificateParsingException("Could not parse certificate: Empty input")
+    }
+    try {
+      return parse(der)
+    } catch (CertificateParsingException e) {
+      throw e
+    } catch (RuntimeException e) {
+      throw new CertificateParsingException("Could not parse certificate: " + e.getMessage())
+    }
+  }
+
+  /* Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
+     signatureValue }. Only the TBS fields are read; the outer algorithm
+     must be a SEQUENCE and the signature a BIT STRING, and anything after
+     the first certificate in the stream is the next certificate's business
+     (generateCertificates, which this file does not offer). Trailing bytes
+     of this one encoding, short of that, are malformed. */
+  private static X509Certificate parse(byte[] der) {
+    int[] top = Der.next(der, 0)
+    if (top[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("certificate is not a SEQUENCE")
+    }
+    int[] tbs = Der.next(der, top[1])
+    if (tbs[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("tbsCertificate is not a SEQUENCE")
+    }
+    int[] algOuter = Der.next(der, tbs[3])
+    if (algOuter[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("signatureAlgorithm is not a SEQUENCE")
+    }
+    int[] sig = Der.next(der, algOuter[3])
+    if (sig[0] != Der.BIT_STRING) {
+      throw new CertificateParsingException("signatureValue is not a BIT STRING")
+    }
+    int at = tbs[1]
+    int version = 1
+    int[] first = Der.next(der, at)
+    if (first[0] == 0xa0) {
+      int[] v = Der.next(der, first[1])
+      if (v[0] != Der.INTEGER || v[3] != first[3]) {
+        throw new CertificateParsingException("bad version [0]")
+      }
+      version = intValue(Der.body(der, v)) + 1
+      at = first[3]
+    }
+    int[] serialTlv = Der.next(der, at)
+    if (serialTlv[0] != Der.INTEGER) {
+      throw new CertificateParsingException("missing serialNumber")
+    }
+    BigInteger serial = new BigInteger(Der.body(der, serialTlv))
+    at = serialTlv[3]
+    int[] sigAlg = Der.next(der, at)
+    if (sigAlg[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("missing signature AlgorithmIdentifier")
+    }
+    at = sigAlg[3]
+    int issuerStart = at
+    int[] issuerTlv = Der.next(der, at)
+    if (issuerTlv[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("missing issuer Name")
+    }
+    X500Principal issuer = new X500Principal(CertificateDer.slice(der, issuerStart, issuerTlv[3]))
+    at = issuerTlv[3]
+    int[] validity = Der.next(der, at)
+    if (validity[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("missing validity")
+    }
+    int[] notBeforeTlv = Der.next(der, validity[1])
+    int[] notAfterTlv = Der.next(der, notBeforeTlv[3])
+    if (notAfterTlv[3] != validity[3]) {
+      throw new CertificateParsingException("validity is not two times")
+    }
+    Instant notBefore = CertificateDer.time(der, notBeforeTlv)
+    Instant notAfter = CertificateDer.time(der, notAfterTlv)
+    at = validity[3]
+    int subjectStart = at
+    int[] subjectTlv = Der.next(der, at)
+    if (subjectTlv[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("missing subject Name")
+    }
+    X500Principal subject = new X500Principal(CertificateDer.slice(der, subjectStart, subjectTlv[3]))
+    at = subjectTlv[3]
+    int spkiStart = at
+    int[] spki = Der.next(der, at)
+    if (spki[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("missing subjectPublicKeyInfo")
+    }
+    byte[] spkiDer = CertificateDer.slice(der, spkiStart, spki[3])
+    int[] spkiAlg = Der.next(der, spki[1])
+    if (spkiAlg[0] != Der.SEQUENCE) {
+      throw new CertificateParsingException("missing SPKI AlgorithmIdentifier")
+    }
+    int[] spkiOid = Der.next(der, spkiAlg[1])
+    if (spkiOid[0] != Der.OID ||!CertificateDer.oid(der, spkiOid).equals("1.2.840.113549.1.1.1")) {
+      throw new CertificateParsingException("only RSA public keys are supported")
+    }
+    RsaPublicKey publicKey = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(spkiDer))
+    at = spki[3]
+    ArrayList<ArrayList<Object>> sans = null
+    while (at < tbs[3]) {
+      int[] elem = Der.next(der, at)
+      if (elem[0] == 0x81 || elem[0] == 0x82) {
+        at = elem[3]
+      } else if (elem[0] == 0xa3) {
+        sans = parseExtensions(der, elem)
+        at = elem[3]
+      } else {
+        throw new CertificateParsingException("unknown TBSCertificate element " + elem[0])
+      }
+    }
+    byte[] whole = CertificateDer.slice(der, 0, top[3])
+    return new X509Certificate(whole, subject, issuer, serial, notBefore, notAfter, publicKey, version, sans)
+  }
+
+  /* [3] EXPLICIT Extensions ::= SEQUENCE OF Extension, Extension ::=
+     SEQUENCE { OID, BOOLEAN critical OPTIONAL, OCTET STRING }. Only
+     subjectAltName (2.5.29.17) is read; the rest are skipped whole, which
+     is the JDK's own posture toward extensions it does not use here. */
+  private static ArrayList<ArrayList<Object>> parseExtensions(byte[] der, int[] explicit) {
+    int[] seq = Der.next(der, explicit[1])
+    if (seq[0] != Der.SEQUENCE || seq[3] != explicit[3]) {
+      throw new CertificateParsingException("bad extensions [3]")
+    }
+    ArrayList<ArrayList<Object>> sans = null
+    int at = seq[1]
+    while (at < seq[3]) {
+      int[] ext = Der.next(der, at)
+      if (ext[0] != Der.SEQUENCE) {
+        throw new CertificateParsingException("extension is not a SEQUENCE")
+      }
+      int[] oidTlv = Der.next(der, ext[1])
+      if (oidTlv[0] != Der.OID) {
+        throw new CertificateParsingException("extension has no OID")
+      }
+      int[] valueTlv = Der.next(der, oidTlv[3])
+      if (valueTlv[0] == 0x01) {
+        valueTlv = Der.next(der, valueTlv[3])
+      }
+      if (valueTlv[0] != Der.OCTET_STRING || valueTlv[3] != ext[3]) {
+        throw new CertificateParsingException("extension has no OCTET STRING value")
+      }
+      if (CertificateDer.oid(der, oidTlv).equals("2.5.29.17")) {
+        sans = parseSans(Der.body(der, valueTlv))
+      }
+      at = ext[3]
+    }
+    return sans
+  }
+
+  /* SubjectAltName ::= SEQUENCE OF GeneralName. Context tags 1, 2, 6 and 7
+     are the string and address forms above; any other GeneralName is a
+     named refusal, not a skipped entry. */
+  private static ArrayList<ArrayList<Object>> parseSans(byte[] der) {
+    int[] seq = Der.next(der, 0)
+    if (seq[0] != Der.SEQUENCE || seq[3] != der.length) {
+      throw new CertificateParsingException("bad subjectAltName value")
+    }
+    ArrayList<ArrayList<Object>> out = new ArrayList<ArrayList<Object>>()
+    int at = seq[1]
+    while (at < seq[3]) {
+      int[] name = Der.next(der, at)
+      ArrayList<Object> entry = new ArrayList<Object>()
+      if (name[0] == 0x81) {
+        entry.add(Integer.valueOf(1))
+        entry.add(new String(Der.body(der, name)))
+      } else if (name[0] == 0x82) {
+        entry.add(Integer.valueOf(2))
+        entry.add(new String(Der.body(der, name)))
+      } else if (name[0] == 0x86) {
+        entry.add(Integer.valueOf(6))
+        entry.add(new String(Der.body(der, name)))
+      } else if (name[0] == 0x87) {
+        entry.add(Integer.valueOf(7))
+        entry.add(Der.body(der, name))
+      } else {
+        throw new CertificateParsingException("unsupported GeneralName tag " + name[0])
+      }
+      out.add(entry)
+      at = name[3]
+    }
+    return out
+  }
+
+  private static int intValue(byte[] body) {
+    int v = 0
+    for (int i = 0 : i < body.length : i++) {
+      v = (v << 8) | (body[i] & 255)
+    }
+    return v
+  }
+}
