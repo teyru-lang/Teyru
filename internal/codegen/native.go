@@ -139,7 +139,13 @@ var nativeTable = map[string]nativeFn{
 	"Object.wait0(Object,J)": {fn: "ty_mon_wait", recv: "void*"},
 	"Object.notify()":        {fn: "ty_mon_notify", recv: "void*"},
 	"Object.notifyAll()":     {fn: "ty_mon_notify_all", recv: "void*"},
-	"Class.getName()":        {fn: "ty_class_name", recv: "void*"},
+	// The stack trace captured at the first throw (tyrt.c): the count and
+	// the class and method name of one filtered frame, which
+	// Throwable.getStackTrace assembles into StackTraceElements.
+	"Throwable.traceCount0()":   {fn: "ty_trace_count", recv: "void*"},
+	"Throwable.traceClass0(I)":  {fn: "ty_trace_class", recv: "void*"},
+	"Throwable.traceMethod0(I)": {fn: "ty_trace_method", recv: "void*"},
+	"Class.getName()":           {fn: "ty_class_name", recv: "void*"},
 
 	// ---- java.lang.Thread
 	//

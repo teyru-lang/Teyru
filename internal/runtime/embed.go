@@ -72,6 +72,15 @@ var TLS string
 //go:embed src/tyrt_nio.c
 var NIO string
 
+// Sqlite is tyrt_sqlite.c: the C half of lib/69_sql.teyru's java.sql surface.
+// It is a file of its own because it is the one part of the runtime that
+// opens a database file, and because it loads libsqlite3 with dlopen at run
+// time rather than linking it, so a program that never names a JDBC URL
+// still says what the load would have needed only by carrying the loader.
+
+//go:embed src/tyrt_sqlite.c
+var Sqlite string
+
 // Proc is tyrt_proc.c: starting another program and talking to it over pipes —
 // the C half of java.lang.ProcessBuilder. It is a file of its own for the same
 // reason Net is: a program that never starts a child should not have to read

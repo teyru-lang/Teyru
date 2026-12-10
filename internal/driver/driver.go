@@ -706,6 +706,7 @@ func runtimeHash(tgt *target) string {
 		{Name: "tyrt_reflect.c", Data: []byte(tyrt.Reflect)},
 		{Name: "tyrt_thread.c", Data: []byte(tyrt.Thread)},
 		{Name: "tyrt_tls.c", Data: []byte(tyrt.TLS)},
+		{Name: "tyrt_sqlite.c", Data: []byte(tyrt.Sqlite)},
 		{Name: tgt.platSrc, Data: []byte(tgt.platText)},
 	})
 }
@@ -1514,6 +1515,10 @@ func writeRuntime(dir string, tgt *target, link codegen.Link) string {
 	// Selector is written on.
 	c11 := filepath.Join(dir, "tyrt_nio.c")
 	must(os.WriteFile(c11, []byte(tyrt.NIO), 0o644))
+	// The SQLite half: dlopen-based, so unlike the TLS file it links nothing
+	// and is compiled with every program (see tyrt_sqlite.c's header).
+	c12 := filepath.Join(dir, "tyrt_sqlite.c")
+	must(os.WriteFile(c12, []byte(tyrt.Sqlite), 0o644))
 	// The Unicode tables: data, not code, and generated (internal/tools/
 	// genunicode). They are compiled with every program because a program that
 	// touches a string at all may reach one of their readers, and the linker
@@ -1525,7 +1530,7 @@ func writeRuntime(dir string, tgt *target, link codegen.Link) string {
 	// business rather than the C compiler's.
 	c6 := filepath.Join(dir, tgt.platSrc)
 	must(os.WriteFile(c6, []byte(tgt.platText), 0o644))
-	files := c1 + " " + c2 + " " + c3 + " " + c4 + " " + c5 + " " + c6 + " " + c9 + " " + c10 + " " + c11
+	files := c1 + " " + c2 + " " + c3 + " " + c4 + " " + c5 + " " + c6 + " " + c9 + " " + c10 + " " + c11 + " " + c12
 	// The TLS file is the one part of the runtime a build may leave out, and
 	// leaving it out is the whole point of it being a file: it includes
 	// OpenSSL's headers and calls OpenSSL's functions, so a translation unit

@@ -286,6 +286,16 @@ extern _Thread_local tycatch *ty_cur_catch;
 void ty_throw(void *e) __attribute__((noreturn));
 void ty_uncaught(void *e) __attribute__((noreturn));
 
+/* Stack traces: addresses captured once, at the first throw of an object
+   (tyrt.c's ty_trace_capture, from ty_throw), resolved lazily here. The
+   count and the per-frame class and method names are what
+   Throwable.getStackTrace (lib/06_errors.teyru) builds
+   StackTraceElements from; an index is into the filtered trace, which
+   holds generated (M_*) frames only, innermost first. */
+int64_t ty_trace_count(void *e);
+tystr *ty_trace_class(void *e, int64_t i);
+tystr *ty_trace_method(void *e, int64_t i);
+
 /* Preallocated exception classes (filled by generated code at startup). */
 extern tyclass *TY_NPE, *TY_AIOOBE, *TY_SIOOBE, *TY_ARITH, *TY_CCE, *TY_NEGARR, *TY_ASSERT,
     *TY_ILLARG, *TY_ILLSTATE, *TY_NOSUCHELEM, *TY_UNSUP, *TY_ARRAYSTORE,

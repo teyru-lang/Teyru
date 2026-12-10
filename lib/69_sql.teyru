@@ -1,0 +1,572 @@
+package teyru
+
+// java.sql, scoped to SQLite: DriverManager.getConnection("jdbc:sqlite:<path>"),
+// Connection, Statement, PreparedStatement and ResultSet, with the C half in
+// internal/runtime/src/tyrt_sqlite.c.
+//
+// The shape is JDBC's because a program ported from Java already says
+// createStatement, prepareStatement and getString. The scope is narrower
+// than JDBC and the narrowness is named here rather than discovered:
+//
+//   - Only jdbc:sqlite: URLs are accepted. Any other URL is refused by name
+//     ("no suitable driver for JDBC URL: ..."), the answer JDBC itself gives
+//     when no driver claims a URL. There is one database engine here.
+//   - The path after the prefix is handed to sqlite3_open as it stands, so
+//     jdbc:sqlite::memory: is an in-memory database and an ordinary path is
+//     a file. An empty path is refused: sqlite would read it as a private
+//     temporary database, which is a different promise than an empty name.
+//   - ResultSet has no scrollable or updatable cursor, no metadata beyond
+//     column-index and label lookup, and no getObject type mapping beyond
+//     INTEGER to Integer/Long, REAL to Double, TEXT to String and BLOB to
+//     byte[].
+//   - Transactions are setAutoCommit, commit and rollback passed through to
+//     BEGIN/COMMIT/ROLLBACK, which is all SQLite has. There are no savepoints
+//     and no isolation levels to set.
+//   - PreparedStatement.setNull takes no SQL type code: SQLite bindings are
+//     typeless, so the Types half of JDBC's setNull(int, int) would be an
+//     argument read by nobody.
+//   - SQLException is this library's Exception subclass, not java.sql's; a
+//     caller catches the name either way.
+//
+// The C library is loaded at run time with dlopen (libsqlite3.so.0), never
+// linked, because many build machines have the shared library without a
+// header. When it is absent every entry point throws the SQLException whose
+// message says so. On Windows the load is not attempted -- there is no POSIX
+// dlopen in that build -- and the same named rejection is thrown.
+//
+// tests/programs/t352_sqlite is the end-to-end check. There is no JDK twin
+// for jdbc:sqlite (the JDK ships no SQLite driver), so its .expected is
+// hand-derived and its header says so; the values it prints are the ones
+// SQLite itself returns, read back through this surface.
+class SQLException extends Exception {
+  public SQLException() {}
+  public SQLException(String message) {
+    super(message)
+  }
+}
+
+// ---------------------------------------------------------------- the C surface
+
+/* The C surface, in the shape lib/50_process.teyru uses: every native is a
+   static with a throwing body in one final class, substituted with a direct
+   call by internal/codegen/native_sql.go. Handles are the small integer ids
+   the C registries key on; a pointer never crosses this boundary. A
+   negative answer is a failure and the message comes back through err0
+   (the handle's own text: sqlite's errmsg where SQLite failed) or lastErr0
+   for a load/open failure that has no handle yet. */
+final class Sql {
+  public static final int MODE_QUERY = 0
+  public static final int MODE_UPDATE = 1
+  public static final int MODE_AUTO = 2
+
+  public static String lastErr0() {
+    throw new IllegalStateException("Sql.lastErr0 is implemented in C")
+  }
+  // kind: 0 global text, 1 connection, 2 statement, 3 result set.
+  public static String err0(int kind, long id) {
+    throw new IllegalStateException("Sql.err0 is implemented in C")
+  }
+  public static SQLException err(int kind, long id) {
+    return new SQLException(err0(kind, id))
+  }
+
+  public static int open0(String path, long[] out) {
+    throw new IllegalStateException("Sql.open0 is implemented in C")
+  }
+  public static int closeConn0(long id) {
+    throw new IllegalStateException("Sql.closeConn0 is implemented in C")
+  }
+  public static int execConn0(long id, String sql) {
+    throw new IllegalStateException("Sql.execConn0 is implemented in C")
+  }
+  public static int prepareStmt0(long conn, String sql, long[] out) {
+    throw new IllegalStateException("Sql.prepareStmt0 is implemented in C")
+  }
+  // 1 with out[0] a result-set id, 0 with out[0] the change count, -1 on error.
+  public static int stmtRun0(long stmt, int mode, long[] out) {
+    throw new IllegalStateException("Sql.stmtRun0 is implemented in C")
+  }
+  public static int stmtClose0(long stmt) {
+    throw new IllegalStateException("Sql.stmtClose0 is implemented in C")
+  }
+  public static int bindText0(long stmt, int idx, String v) {
+    throw new IllegalStateException("Sql.bindText0 is implemented in C")
+  }
+  public static int bindLong0(long stmt, int idx, long v) {
+    throw new IllegalStateException("Sql.bindLong0 is implemented in C")
+  }
+  public static int bindDouble0(long stmt, int idx, double v) {
+    throw new IllegalStateException("Sql.bindDouble0 is implemented in C")
+  }
+  public static int bindNull0(long stmt, int idx) {
+    throw new IllegalStateException("Sql.bindNull0 is implemented in C")
+  }
+  public static int bindObject0(long stmt, int idx, Object v) {
+    throw new IllegalStateException("Sql.bindObject0 is implemented in C")
+  }
+  // 1 a row is current, 0 the end, -1 on error.
+  public static int rsNext0(long rs) {
+    throw new IllegalStateException("Sql.rsNext0 is implemented in C")
+  }
+  public static int rsCheckRow0(long rs) {
+    throw new IllegalStateException("Sql.rsCheckRow0 is implemented in C")
+  }
+  public static int rsColIndex0(long rs, String label, long[] out) {
+    throw new IllegalStateException("Sql.rsColIndex0 is implemented in C")
+  }
+  public static int rsCheckCol0(long rs, int col) {
+    throw new IllegalStateException("Sql.rsCheckCol0 is implemented in C")
+  }
+  public static String rsGetString0(long rs, int col) {
+    throw new IllegalStateException("Sql.rsGetString0 is implemented in C")
+  }
+  public static long rsGetLong0(long rs, int col) {
+    throw new IllegalStateException("Sql.rsGetLong0 is implemented in C")
+  }
+  public static double rsGetDouble0(long rs, int col) {
+    throw new IllegalStateException("Sql.rsGetDouble0 is implemented in C")
+  }
+  public static Object rsGetObject0(long rs, int col) {
+    throw new IllegalStateException("Sql.rsGetObject0 is implemented in C")
+  }
+  public static boolean rsWasNull0(long rs) {
+    throw new IllegalStateException("Sql.rsWasNull0 is implemented in C")
+  }
+  public static int rsClose0(long rs) {
+    throw new IllegalStateException("Sql.rsClose0 is implemented in C")
+  }
+}
+
+// ---------------------------------------------------------------- DriverManager
+class DriverManager {
+  private DriverManager() {}
+
+  /* The one URL this library answers for is jdbc:sqlite:<path>. Anything
+     else -- including a null URL -- is a SQLException naming what was
+     asked for, which is the answer JDBC gives when no driver claims a URL. */
+  public static Connection getConnection(String url) {
+    if (url == null) {
+      throw new SQLException("JDBC URL is null")
+    }
+    String prefix = "jdbc:sqlite:"
+    if (!url.startsWith(prefix)) {
+      throw new SQLException("no suitable driver for JDBC URL: " + url)
+    }
+    String path = url.substring(prefix.length())
+    if (path.length() == 0) {
+      throw new SQLException("empty database path in JDBC URL: " + url)
+    }
+    long[] out = new long[1]
+    int code = Sql.open0(path, out)
+    if (code < 0) {
+      throw new SQLException(Sql.lastErr0())
+    }
+    return new Connection(out[0])
+  }
+}
+
+// ---------------------------------------------------------------- Connection
+class Connection {
+  long id
+  private boolean closedFlag = false
+  private boolean autoCommit = true
+
+  Connection(long id) {
+    this.id = id
+  }
+
+  void ensureOpen() {
+    if (closedFlag) {
+      throw new SQLException("connection is closed")
+    }
+  }
+
+  public Statement createStatement() {
+    ensureOpen()
+    return new Statement(this)
+  }
+
+  public PreparedStatement prepareStatement(String sql) {
+    ensureOpen()
+    if (sql == null) {
+      throw new SQLException("sql is null")
+    }
+    long[] out = new long[1]
+    int code = Sql.prepareStmt0(id, sql, out)
+    if (code < 0) {
+      throw Sql.err(1, id)
+    }
+    return new PreparedStatement(this, out[0])
+  }
+
+  /* Idempotent, as JDBC requires. Closing finalizes the connection's
+     statements in C; this object's own statements learn their connection is
+     closed from ensureOpen and refuse with the same message. */
+  public void close() {
+    if (closedFlag) {
+      return
+    }
+    closedFlag = true
+    Sql.closeConn0(id)
+  }
+
+  public boolean isClosed() {
+    return closedFlag
+  }
+
+  public boolean getAutoCommit() {
+    return autoCommit
+  }
+
+  /* Turning auto-commit on commits the transaction auto-commit off began;
+     turning it off begins one. Both are the BEGIN/COMMIT text SQLite wants,
+     and both go through the one exec path so their failures carry sqlite's
+     own message. */
+  public void setAutoCommit(boolean ac) {
+    ensureOpen()
+    if (ac == autoCommit) {
+      return
+    }
+    execOrThrow(ac ? "COMMIT" : "BEGIN")
+    autoCommit = ac
+  }
+
+  public void commit() {
+    ensureOpen()
+    if (autoCommit) {
+      throw new SQLException("commit called with auto-commit on")
+    }
+    execOrThrow("COMMIT")
+    execOrThrow("BEGIN")
+  }
+
+  public void rollback() {
+    ensureOpen()
+    if (autoCommit) {
+      throw new SQLException("rollback called with auto-commit on")
+    }
+    execOrThrow("ROLLBACK")
+    execOrThrow("BEGIN")
+  }
+
+  private void execOrThrow(String sql) {
+    int code = Sql.execConn0(id, sql)
+    if (code < 0) {
+      throw Sql.err(1, id)
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Statement
+class Statement {
+  Connection conn
+  long stmtId = 0
+  private boolean closedFlag = false
+  private ResultSet lastRs = null
+  private int lastUpdate = -1
+
+  Statement(Connection conn) {
+    this.conn = conn
+  }
+
+  void ensureStmtOpen() {
+    if (closedFlag) {
+      throw new SQLException("statement is closed")
+    }
+    conn.ensureOpen()
+  }
+
+  /* A plain Statement prepares its SQL afresh for every call: the one
+     statement handle it holds is replaced, and a result set from the earlier
+     SQL is invalidated with it in C. A PreparedStatement never comes here --
+     its String forms refuse below. */
+  void prepareFresh(String sql) {
+    if (sql == null) {
+      throw new SQLException("sql is null")
+    }
+    if (stmtId != 0) {
+      Sql.stmtClose0(stmtId)
+      stmtId = 0
+      lastRs = null
+    }
+    long[] out = new long[1]
+    int code = Sql.prepareStmt0(conn.id, sql, out)
+    if (code < 0) {
+      throw Sql.err(1, conn.id)
+    }
+    stmtId = out[0]
+  }
+
+  ResultSet runQuery() {
+    long[] out = new long[1]
+    int code = Sql.stmtRun0(stmtId, Sql.MODE_QUERY, out)
+    if (code < 0) {
+      throw Sql.err(2, stmtId)
+    }
+    lastRs = new ResultSet(out[0])
+    lastUpdate = -1
+    return lastRs
+  }
+
+  int runUpdate() {
+    long[] out = new long[1]
+    int code = Sql.stmtRun0(stmtId, Sql.MODE_UPDATE, out)
+    if (code < 0) {
+      throw Sql.err(2, stmtId)
+    }
+    lastRs = null
+    lastUpdate = (int) out[0]
+    return lastUpdate
+  }
+
+  boolean runExecute() {
+    long[] out = new long[1]
+    int code = Sql.stmtRun0(stmtId, Sql.MODE_AUTO, out)
+    if (code < 0) {
+      throw Sql.err(2, stmtId)
+    }
+    if (code == 1) {
+      lastRs = new ResultSet(out[0])
+      lastUpdate = -1
+      return true
+    }
+    lastRs = null
+    lastUpdate = (int) out[0]
+    return false
+  }
+
+  public ResultSet executeQuery(String sql) {
+    ensureStmtOpen()
+    prepareFresh(sql)
+    return runQuery()
+  }
+
+  public int executeUpdate(String sql) {
+    ensureStmtOpen()
+    prepareFresh(sql)
+    return runUpdate()
+  }
+
+  public boolean execute(String sql) {
+    ensureStmtOpen()
+    prepareFresh(sql)
+    return runExecute()
+  }
+
+  public ResultSet getResultSet() {
+    if (closedFlag) {
+      throw new SQLException("statement is closed")
+    }
+    return lastRs
+  }
+
+  public int getUpdateCount() {
+    return lastUpdate
+  }
+
+  public void close() {
+    if (closedFlag) {
+      return
+    }
+    closedFlag = true
+    if (lastRs != null) {
+      lastRs.close()
+    }
+    if (stmtId != 0) {
+      Sql.stmtClose0(stmtId)
+    }
+  }
+
+  public boolean isClosed() {
+    return closedFlag
+  }
+}
+
+// ---------------------------------------------------------------- PreparedStatement
+class PreparedStatement extends Statement {
+  PreparedStatement(Connection conn, long stmtId) {
+    super(conn)
+    this.stmtId = stmtId
+  }
+
+  private void bindOrThrow(int code) {
+    if (code < 0) {
+      throw Sql.err(2, stmtId)
+    }
+  }
+
+  public void setString(int index, String v) {
+    ensureStmtOpen()
+    bindOrThrow(Sql.bindText0(stmtId, index, v))
+  }
+
+  public void setInt(int index, int v) {
+    ensureStmtOpen()
+    bindOrThrow(Sql.bindLong0(stmtId, index, v))
+  }
+
+  public void setLong(int index, long v) {
+    ensureStmtOpen()
+    bindOrThrow(Sql.bindLong0(stmtId, index, v))
+  }
+
+  public void setDouble(int index, double v) {
+    ensureStmtOpen()
+    bindOrThrow(Sql.bindDouble0(stmtId, index, v))
+  }
+
+  public void setNull(int index) {
+    ensureStmtOpen()
+    bindOrThrow(Sql.bindNull0(stmtId, index))
+  }
+
+  /* Binds by the boxed type -- String, Integer, Long, Double, Float,
+     Boolean, Byte, Short, Character -- or SQL NULL for a null reference.
+     Anything else is refused in C by name; stringifying an arbitrary object
+     into the database would be a silent type change. */
+  public void setObject(int index, Object v) {
+    ensureStmtOpen()
+    bindOrThrow(Sql.bindObject0(stmtId, index, v))
+  }
+
+  public ResultSet executeQuery() {
+    ensureStmtOpen()
+    return runQuery()
+  }
+
+  public int executeUpdate() {
+    ensureStmtOpen()
+    return runUpdate()
+  }
+
+  public boolean execute() {
+    ensureStmtOpen()
+    return runExecute()
+  }
+
+  /* The String forms this class inherits would re-prepare SQL the caller
+     already bound parameters for. Refusing them by name -- as the SQLite
+     JDBC driver does -- is worth more than letting them run unbound. */
+  public ResultSet executeQuery(String sql) {
+    throw new SQLException("executeQuery(String) is not supported on a PreparedStatement; use executeQuery()")
+  }
+
+  public int executeUpdate(String sql) {
+    throw new SQLException("executeUpdate(String) is not supported on a PreparedStatement; use executeUpdate()")
+  }
+
+  public boolean execute(String sql) {
+    throw new SQLException("execute(String) is not supported on a PreparedStatement; use execute()")
+  }
+}
+
+// ---------------------------------------------------------------- ResultSet
+class ResultSet {
+  private long id
+  private boolean closedFlag = false
+
+  ResultSet(long id) {
+    this.id = id
+  }
+
+  private void checkRow() {
+    if (closedFlag) {
+      throw new SQLException("result set is closed")
+    }
+    int code = Sql.rsCheckRow0(id)
+    if (code < 0) {
+      throw Sql.err(3, id)
+    }
+  }
+
+  private int colByIndex(int index) {
+    checkRow()
+    int code = Sql.rsCheckCol0(id, index)
+    if (code < 0) {
+      throw Sql.err(3, id)
+    }
+    return index
+  }
+
+  private int colByLabel(String label) {
+    checkRow()
+    if (label == null) {
+      throw new SQLException("column label is null")
+    }
+    long[] out = new long[1]
+    int code = Sql.rsColIndex0(id, label, out)
+    if (code < 0) {
+      throw Sql.err(3, id)
+    }
+    return (int) out[0]
+  }
+
+  public boolean next() {
+    if (closedFlag) {
+      throw new SQLException("result set is closed")
+    }
+    int r = Sql.rsNext0(id)
+    if (r < 0) {
+      throw Sql.err(3, id)
+    }
+    return r == 1
+  }
+
+  public String getString(int index) {
+    return Sql.rsGetString0(id, colByIndex(index))
+  }
+
+  public String getString(String label) {
+    return Sql.rsGetString0(id, colByLabel(label))
+  }
+
+  public int getInt(int index) {
+    return (int) Sql.rsGetLong0(id, colByIndex(index))
+  }
+
+  public int getInt(String label) {
+    return (int) Sql.rsGetLong0(id, colByLabel(label))
+  }
+
+  public long getLong(int index) {
+    return Sql.rsGetLong0(id, colByIndex(index))
+  }
+
+  public long getLong(String label) {
+    return Sql.rsGetLong0(id, colByLabel(label))
+  }
+
+  public double getDouble(int index) {
+    return Sql.rsGetDouble0(id, colByIndex(index))
+  }
+
+  public double getDouble(String label) {
+    return Sql.rsGetDouble0(id, colByLabel(label))
+  }
+
+  public Object getObject(int index) {
+    return Sql.rsGetObject0(id, colByIndex(index))
+  }
+
+  public Object getObject(String label) {
+    return Sql.rsGetObject0(id, colByLabel(label))
+  }
+
+  /* True when the value the last getter read was SQL NULL. The C side sets
+     it inside every getter, so a getter here never has to reason about it. */
+  public boolean wasNull() {
+    return Sql.rsWasNull0(id)
+  }
+
+  public void close() {
+    if (closedFlag) {
+      return
+    }
+    closedFlag = true
+    Sql.rsClose0(id)
+  }
+
+  public boolean isClosed() {
+    return closedFlag
+  }
+}

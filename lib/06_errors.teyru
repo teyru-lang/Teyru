@@ -3,8 +3,7 @@ package teyru
 class Throwable extends Object {
   public String message
   public Throwable cause
-  public Throwable() {
-  }
+  public Throwable() {}
   public Throwable(String message) {
     this.message = message
   }
@@ -17,6 +16,50 @@ class Throwable extends Object {
   }
   public Throwable getCause() {
     return cause
+  }
+  /* The trace captured in ty_throw at the first throw of this object, as
+     StackTraceElements (lib/68_stacktrace.teyru). The natives answer from
+     the addresses taken there; the assembly into elements is here because
+     the runtime cannot name the generated StackTraceElement class.
+     A throwable that was never thrown has no captured trace and answers
+     an empty array, where the JDK fills one at construction. */
+  private native int traceCount0()
+  private native String traceClass0(int i)
+  private native String traceMethod0(int i)
+  public StackTraceElement[] getStackTrace() {
+    int n = traceCount0()
+    StackTraceElement[] out = new StackTraceElement[n]
+    for (int i = 0 : i < n : i++) {
+      out[i] = new StackTraceElement(traceClass0(i), traceMethod0(i))
+    }
+    return out
+  }
+  public void printStackTrace() {
+    printStackTrace(System.err)
+  }
+  /* The JDK's shape: this throwable's toString, one "\tat <frame>" line per
+     frame, then the cause chain under "Caused by: " headers. The chain
+     walk is bounded because cause is a public field a program can point
+     at itself, which the JDK refuses at construction instead. */
+  public void printStackTrace(PrintStream s) {
+    Throwable t = this
+    boolean first = true
+    for (int depth = 0 : depth < 32 : depth++) {
+      if (t == null) {
+        return
+      }
+      if (first) {
+        s.println(t.toString())
+      } else {
+        s.println("Caused by: " + t.toString())
+      }
+      StackTraceElement[] frames = t.getStackTrace()
+      for (int i = 0 : i < frames.length : i++) {
+        s.println("\tat " + frames[i].toString())
+      }
+      t = t.cause
+      first = false
+    }
   }
   public String getMessage() {
     return message
@@ -43,8 +86,7 @@ class Throwable extends Object {
 }
 
 class Exception extends Throwable {
-  public Exception() {
-  }
+  public Exception() {}
   public Exception(String message) {
     super(message)
   }
@@ -57,8 +99,7 @@ class Exception extends Throwable {
 }
 
 class RuntimeException extends Exception {
-  public RuntimeException() {
-  }
+  public RuntimeException() {}
   public RuntimeException(String message) {
     super(message)
   }
@@ -71,8 +112,7 @@ class RuntimeException extends Exception {
 }
 
 class NullPointerException extends RuntimeException {
-  public NullPointerException() {
-  }
+  public NullPointerException() {}
   public NullPointerException(String message) {
     super(message)
   }
@@ -86,16 +126,14 @@ class NullPointerException extends RuntimeException {
    one a subclass of RuntimeException directly, which is how this file had it,
    leaves that catch unfired and the program takes a wider branch or dies. */
 class IndexOutOfBoundsException extends RuntimeException {
-  public IndexOutOfBoundsException() {
-  }
+  public IndexOutOfBoundsException() {}
   public IndexOutOfBoundsException(String message) {
     super(message)
   }
 }
 
 class ArrayIndexOutOfBoundsException extends IndexOutOfBoundsException {
-  public ArrayIndexOutOfBoundsException() {
-  }
+  public ArrayIndexOutOfBoundsException() {}
   public ArrayIndexOutOfBoundsException(String message) {
     super(message)
   }
@@ -104,32 +142,28 @@ class ArrayIndexOutOfBoundsException extends IndexOutOfBoundsException {
 /* Thrown by the string reads whose index is out of range: charAt, substring and
    the buffer methods, which is what the runtime's ty_sioobe raises. */
 class StringIndexOutOfBoundsException extends IndexOutOfBoundsException {
-  public StringIndexOutOfBoundsException() {
-  }
+  public StringIndexOutOfBoundsException() {}
   public StringIndexOutOfBoundsException(String message) {
     super(message)
   }
 }
 
 class ArithmeticException extends RuntimeException {
-  public ArithmeticException() {
-  }
+  public ArithmeticException() {}
   public ArithmeticException(String message) {
     super(message)
   }
 }
 
 class ClassCastException extends RuntimeException {
-  public ClassCastException() {
-  }
+  public ClassCastException() {}
   public ClassCastException(String message) {
     super(message)
   }
 }
 
 class IllegalArgumentException extends RuntimeException {
-  public IllegalArgumentException() {
-  }
+  public IllegalArgumentException() {}
   public IllegalArgumentException(String message) {
     super(message)
   }
@@ -139,18 +173,19 @@ class IllegalArgumentException extends RuntimeException {
    the way it raises the exceptions above (there is no TY_ handle for it in the
    generated startup), so every throw of one happens in Teyru code. */
 class NumberFormatException extends IllegalArgumentException {
-  public NumberFormatException() {
-  }
+  public NumberFormatException() {}
   public NumberFormatException(String message) {
     super(message)
   }
 }
 
 class IllegalStateException extends RuntimeException {
-  public IllegalStateException() {
-  }
+  public IllegalStateException() {}
   public IllegalStateException(String message) {
     super(message)
+  }
+  public IllegalStateException(String message, Throwable cause) {
+    super(message, cause)
   }
 }
 
@@ -158,8 +193,7 @@ class IllegalStateException extends RuntimeException {
    thread has already been started. It is an IllegalArgumentException in the JDK
    and is one here too, so a program that catches the parent keeps working. */
 class IllegalThreadStateException extends IllegalArgumentException {
-  public IllegalThreadStateException() {
-  }
+  public IllegalThreadStateException() {}
   public IllegalThreadStateException(String message) {
     super(message)
   }
@@ -172,8 +206,7 @@ class IllegalThreadStateException extends IllegalArgumentException {
    blocking native call answers "interrupted" and the Teyru wrapper throws --
    so it needs no TY_ class handle in the generated startup. */
 class InterruptedException extends Exception {
-  public InterruptedException() {
-  }
+  public InterruptedException() {}
   public InterruptedException(String message) {
     super(message)
   }
@@ -183,48 +216,42 @@ class InterruptedException extends Exception {
    the monitor of the object it names -- java.lang's exception for exactly that,
    and the one the runtime throws (tyrt_thread.c). */
 class IllegalMonitorStateException extends RuntimeException {
-  public IllegalMonitorStateException() {
-  }
+  public IllegalMonitorStateException() {}
   public IllegalMonitorStateException(String message) {
     super(message)
   }
 }
 
 class NoSuchElementException extends RuntimeException {
-  public NoSuchElementException() {
-  }
+  public NoSuchElementException() {}
   public NoSuchElementException(String message) {
     super(message)
   }
 }
 
 class NegativeArraySizeException extends RuntimeException {
-  public NegativeArraySizeException() {
-  }
+  public NegativeArraySizeException() {}
   public NegativeArraySizeException(String message) {
     super(message)
   }
 }
 
 class AssertionError extends RuntimeException {
-  public AssertionError() {
-  }
+  public AssertionError() {}
   public AssertionError(String message) {
     super(message)
   }
 }
 
 class ArrayStoreException extends RuntimeException {
-  public ArrayStoreException() {
-  }
+  public ArrayStoreException() {}
   public ArrayStoreException(String message) {
     super(message)
   }
 }
 
 class UnsupportedOperationException extends RuntimeException {
-  public UnsupportedOperationException() {
-  }
+  public UnsupportedOperationException() {}
   public UnsupportedOperationException(String message) {
     super(message)
   }
@@ -241,8 +268,7 @@ class UnsupportedOperationException extends RuntimeException {
    other Error, AssertionError, is still on RuntimeException in this file and
    is a compatibility gap of its own). */
 class Error extends Throwable {
-  public Error() {
-  }
+  public Error() {}
   public Error(String message) {
     super(message)
   }
@@ -257,8 +283,7 @@ class Error extends Throwable {
 /* The parent Java gives the errors the virtual machine raises when a resource
    runs out: a stack, a heap. */
 class VirtualMachineError extends Error {
-  public VirtualMachineError() {
-  }
+  public VirtualMachineError() {}
   public VirtualMachineError(String message) {
     super(message)
   }
@@ -271,8 +296,7 @@ class VirtualMachineError extends Error {
    is what every use after that sees, because JLS 12.4.2 leaves such a class
    erroneous rather than letting it be initialised again. */
 class LinkageError extends Error {
-  public LinkageError() {
-  }
+  public LinkageError() {}
   public LinkageError(String message) {
     super(message)
   }
@@ -282,8 +306,7 @@ class LinkageError extends Error {
 }
 
 class ExceptionInInitializerError extends LinkageError {
-  public ExceptionInInitializerError() {
-  }
+  public ExceptionInInitializerError() {}
   public ExceptionInInitializerError(String message) {
     super(message)
   }
@@ -293,8 +316,7 @@ class ExceptionInInitializerError extends LinkageError {
 }
 
 class NoClassDefFoundError extends LinkageError {
-  public NoClassDefFoundError() {
-  }
+  public NoClassDefFoundError() {}
   public NoClassDefFoundError(String message) {
     super(message)
   }
@@ -306,8 +328,7 @@ class NoClassDefFoundError extends LinkageError {
    is thrown from has the margin left and nothing else, and the throw path may
    not allocate. */
 class StackOverflowError extends VirtualMachineError {
-  public StackOverflowError() {
-  }
+  public StackOverflowError() {}
   public StackOverflowError(String message) {
     super(message)
   }

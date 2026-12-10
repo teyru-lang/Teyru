@@ -1,0 +1,54 @@
+package teyru
+
+/* One frame of a Throwable's stack trace (lib/06_errors.teyru).
+
+   There is no source file or line to name: generated code is C, and the
+   trace is recovered from the C call stack, so getFileName answers null and
+   getLineNumber answers -2 -- the JDK's value for a native method, which
+   these frames are in every sense that matters here. toString follows the
+   JDK's shape for that combination, so a frame prints as
+   `StackTraceTest.innermost(Native Method)` rather than with a file it does
+   not have. */
+class StackTraceElement extends Object {
+  private String className
+  private String methodName
+
+  StackTraceElement(String className, String methodName) {
+    this.className = className
+    this.methodName = methodName
+  }
+
+  public String getClassName() {
+    return className
+  }
+
+  public String getMethodName() {
+    return methodName
+  }
+
+  public String getFileName() {
+    return null
+  }
+
+  public int getLineNumber() {
+    return -2
+  }
+
+  public boolean isNativeMethod() {
+    return getLineNumber() == -2
+  }
+
+  public String toString() {
+    if (getLineNumber() == -2) {
+      return getClassName() + "." + getMethodName() + "(Native Method)"
+    }
+    String fileName = getFileName()
+    if (fileName == null) {
+      return getClassName() + "." + getMethodName() + "(Unknown Source)"
+    }
+    if (getLineNumber() < 0) {
+      return getClassName() + "." + getMethodName() + "(" + fileName + ")"
+    }
+    return getClassName() + "." + getMethodName() + "(" + fileName + ":" + getLineNumber() + ")"
+  }
+}

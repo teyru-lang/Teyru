@@ -1824,7 +1824,344 @@ void ty_uncaught_thread(void *e, tythread *t) {
   print_uncaught(e, name ? TY_STR_DATA(name) : "main", name ? (int)name->blen : 4);
 }
 
+/* ------------------------------------------------------------------ stack traces */
+
+/* A throwable's trace is captured once, at its first throw, as raw return
+   addresses in a fixed side table keyed by the object pointer. There is no
+   existing side table to reuse, and the collector never moves objects, so
+   the pointer is a stable key for the object's whole life; what the table
+   costs for that stability is that a new object allocated at a dead
+   object's address, of the same class, inherits its slot until the ring
+   wraps -- bounded, and only ever a reused trace, never a crash. The ring
+   holds plain addresses, not GC objects, so the collector has nothing in
+   it to trace or free: 128 slots overwrite the oldest, which is what makes
+   the storage bounded without a free list. Capturing here, in ty_throw, is
+   what puts the throwing Teyru method first, constructor frames already
+   exited, as the JDK's fillInStackTrace does. */
+#define TY_TRACE_MAX 64
+#define TY_TRACE_SLOTS 128
+#if defined(__linux__) && defined(__ELF__)
+/* backtrace(3) and the ELF symbol table src is Linux/glibc only. Windows
+   and macOS have neither: there the capture records an empty trace (n = 0
+   in a real slot, so the object is still "captured once") and every getter
+   answers 0 / "", which is the degradation getStackTrace reports there. */
+#define TY_TRACE_LINUX 1
+#include <elf.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+typedef struct tytrace_slot {
+  void *obj;
+  tyclass *cls;
+  int32_t n;
+  void *addrs[TY_TRACE_MAX];
+} tytrace_slot;
+
+static tytrace_slot ty_traces[TY_TRACE_SLOTS];
+static int32_t ty_trace_next = 0;
+static typlat_mutex ty_trace_lock = TYPLAT_MUTEX_INITIALIZER;
+
+/* Copy a captured trace out under the lock; the resolution below runs
+   unlocked on the copy, because it allocates and reads the symbol table. */
+static int32_t ty_trace_copy(void *e, void **out) {
+  if (!e) return 0;
+  tyobj *o = (tyobj *)e;
+  int32_t n = 0;
+  typlat_mutex_lock(&ty_trace_lock);
+  for (int32_t i = 0; i < TY_TRACE_SLOTS; i++) {
+    if (ty_traces[i].obj == e && ty_traces[i].cls == o->cls) {
+      n = ty_traces[i].n;
+      memcpy(out, ty_traces[i].addrs, (size_t)n * sizeof(void *));
+      break;
+    }
+  }
+  typlat_mutex_unlock(&ty_trace_lock);
+  return n;
+}
+
+#ifdef TY_TRACE_LINUX
+/* One frame of our own below ty_throw, so the unwind sees a call it can
+   walk; the frame itself is filtered out at resolution like every other
+   runtime frame. */
+__attribute__((noinline)) static int32_t ty_trace_capture_bt(void **buf) {
+  return backtrace(buf, TY_TRACE_MAX);
+}
+#endif
+
+static void ty_trace_capture(void *e) {
+  void *buf[TY_TRACE_MAX];
+  int32_t n = 0;
+  typlat_mutex_lock(&ty_trace_lock);
+  for (int32_t i = 0; i < TY_TRACE_SLOTS; i++) {
+    if (ty_traces[i].obj == e) {
+      typlat_mutex_unlock(&ty_trace_lock);
+      return; /* captured at the first throw; a rethrow keeps that trace */
+    }
+  }
+  typlat_mutex_unlock(&ty_trace_lock);
+#ifdef TY_TRACE_LINUX
+  n = ty_trace_capture_bt(buf);
+  if (n < 0) n = 0;
+  if (n > TY_TRACE_MAX) n = TY_TRACE_MAX;
+#endif
+  typlat_mutex_lock(&ty_trace_lock);
+  for (int32_t i = 0; i < TY_TRACE_SLOTS; i++) {
+    if (ty_traces[i].obj == e) {
+      typlat_mutex_unlock(&ty_trace_lock);
+      return;
+    }
+  }
+  tytrace_slot *s = &ty_traces[ty_trace_next];
+  ty_trace_next = (ty_trace_next + 1) % TY_TRACE_SLOTS;
+  s->obj = e;
+  s->cls = ((tyobj *)e)->cls;
+  s->n = n;
+  memcpy(s->addrs, buf, (size_t)n * sizeof(void *));
+  typlat_mutex_unlock(&ty_trace_lock);
+}
+
+#ifdef TY_TRACE_LINUX
+/* Resolution reads the executable's own ELF symbol table. dladdr cannot be
+   used instead: it only sees the dynamic symbol table, and these programs
+   link without -rdynamic, so a generated method's symbol is invisible to
+   it. The symtab is present because nothing strips these binaries; a
+   stripped one simply has no SHT_SYMTAB and the trace resolves to empty,
+   the same degradation as a platform with no backtrace at all. Loaded once,
+   lazily, on the first getter -- never in the throw path. */
+typedef struct tysym {
+  char *name;
+  uintptr_t value;
+  uintptr_t size;
+} tysym;
+
+static tysym *ty_syms = NULL;
+static int32_t ty_nsyms = 0;
+static int ty_syms_tried = 0;
+static uintptr_t ty_sym_delta = 0;
+static typlat_mutex ty_sym_lock = TYPLAT_MUTEX_INITIALIZER;
+
+static int ty_read_full(int fd, void *buf, size_t len, uint64_t off) {
+  char *p = (char *)buf;
+  while (len > 0) {
+    ssize_t r = pread(fd, p, len, (off_t)off);
+    if (r <= 0) return 0;
+    p += r;
+    len -= (size_t)r;
+    off += (uint64_t)r;
+  }
+  return 1;
+}
+
+static int ty_sym_cmp(const void *a, const void *b) {
+  uintptr_t x = ((const tysym *)a)->value, y = ((const tysym *)b)->value;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void ty_load_syms(void) {
+  int fd = open("/proc/self/exe", O_RDONLY);
+  if (fd < 0) return;
+  Elf64_Ehdr eh;
+  Elf64_Shdr symsh, strsh;
+  char *symbuf = NULL, *strbuf = NULL;
+  int have = 0;
+  if (!ty_read_full(fd, &eh, sizeof eh, 0) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_shentsize != sizeof(Elf64_Shdr) ||
+      eh.e_shnum == 0 || eh.e_shoff == 0)
+    goto done;
+  memset(&symsh, 0, sizeof symsh);
+  for (int i = 0; i < eh.e_shnum; i++) {
+    Elf64_Shdr sh;
+    if (!ty_read_full(fd, &sh, sizeof sh, eh.e_shoff + (uint64_t)i * sizeof sh)) goto done;
+    if (sh.sh_type == SHT_SYMTAB) { symsh = sh; have = 1; break; }
+  }
+  if (!have || symsh.sh_entsize != sizeof(Elf64_Sym) || symsh.sh_size == 0) goto done;
+  if (!ty_read_full(fd, &strsh, sizeof strsh,
+                    eh.e_shoff + (uint64_t)symsh.sh_link * sizeof strsh) ||
+      strsh.sh_size == 0 || strsh.sh_size > (64u << 20) || symsh.sh_size > (64u << 20))
+    goto done;
+  symbuf = (char *)malloc(symsh.sh_size);
+  strbuf = (char *)malloc(strsh.sh_size);
+  if (!symbuf || !strbuf) goto done;
+  if (!ty_read_full(fd, symbuf, symsh.sh_size, symsh.sh_offset) ||
+      !ty_read_full(fd, strbuf, strsh.sh_size, strsh.sh_offset))
+    goto done;
+  {
+    int32_t total = (int32_t)(symsh.sh_size / sizeof(Elf64_Sym));
+    int32_t count = 0;
+    for (int32_t i = 0; i < total; i++) {
+      Elf64_Sym *s = (Elf64_Sym *)(symbuf + (size_t)i * sizeof(Elf64_Sym));
+      uint64_t t = ELF64_ST_TYPE(s->st_info);
+      if (s->st_value == 0 || s->st_name >= strsh.sh_size ||
+          (t != STT_FUNC && t != STT_NOTYPE))
+        continue;
+      count++;
+    }
+    ty_syms = (tysym *)malloc((size_t)(count > 0 ? count : 1) * sizeof(tysym));
+    if (!ty_syms) goto done;
+    for (int32_t i = 0; i < total; i++) {
+      Elf64_Sym *s = (Elf64_Sym *)(symbuf + (size_t)i * sizeof(Elf64_Sym));
+      uint64_t t = ELF64_ST_TYPE(s->st_info);
+      if (ty_nsyms >= count || s->st_value == 0 || s->st_name >= strsh.sh_size ||
+          (t != STT_FUNC && t != STT_NOTYPE))
+        continue;
+      const char *nm = strbuf + s->st_name;
+      size_t ln = strlen(nm);
+      /* An LTO clone suffix (.part.3, .constprop.0) names the same method's
+         spill code; truncating at the dot keeps the mangled name whole,
+         because a mangled name never contains one. */
+      const char *dot = strchr(nm, '.');
+      if (dot) ln = (size_t)(dot - nm);
+      char *copy = (char *)malloc(ln + 1);
+      if (!copy) continue;
+      memcpy(copy, nm, ln);
+      copy[ln] = '\0';
+      ty_syms[ty_nsyms].name = copy;
+      ty_syms[ty_nsyms].value = (uintptr_t)s->st_value;
+      ty_syms[ty_nsyms].size = (uintptr_t)s->st_size;
+      ty_nsyms++;
+    }
+    qsort(ty_syms, (size_t)ty_nsyms, sizeof(tysym), ty_sym_cmp);
+    for (int32_t i = 0; i < ty_nsyms; i++) {
+      if (strcmp(ty_syms[i].name, "ty_throw") == 0) {
+        /* Link-time address to runtime address, for a PIE executable. */
+        ty_sym_delta = (uintptr_t)(void *)ty_throw - ty_syms[i].value;
+        break;
+      }
+    }
+  }
+done:
+  free(symbuf);
+  free(strbuf);
+  close(fd);
+}
+
+static const char *ty_sym_for(uintptr_t runtime_addr) {
+  if (!ty_syms_tried) {
+    typlat_mutex_lock(&ty_sym_lock);
+    if (!ty_syms_tried) {
+      ty_load_syms();
+      ty_syms_tried = 1;
+    }
+    typlat_mutex_unlock(&ty_sym_lock);
+  }
+  if (!ty_syms || ty_nsyms == 0) return NULL;
+  uintptr_t a = runtime_addr - ty_sym_delta;
+  int32_t lo = 0, hi = ty_nsyms - 1, best = -1;
+  while (lo <= hi) {
+    int32_t mid = lo + (hi - lo) / 2;
+    if (ty_syms[mid].value <= a) { best = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  if (best < 0) return NULL;
+  /* Aliases share a value; prefer a generated name among them. */
+  int32_t j = best;
+  while (j >= 0 && ty_syms[j].value == ty_syms[best].value) {
+    if (ty_syms[j].name[0] == 'M' && ty_syms[j].name[1] == '_') {
+      if (ty_syms[j].size == 0 || a < ty_syms[j].value + ty_syms[j].size)
+        return ty_syms[j].name;
+    }
+    j--;
+  }
+  if (ty_syms[best].size != 0 && a >= ty_syms[best].value + ty_syms[best].size)
+    return NULL;
+  return ty_syms[best].name;
+}
+
+/* The symbol at a return address, retrying one byte down: a call can be
+   the last instruction of a function, putting the return address exactly
+   at the end of its range. */
+static const char *ty_frame_symbol(void *addr) {
+  const char *s = ty_sym_for((uintptr_t)addr);
+  if (!s && addr) s = ty_sym_for((uintptr_t)addr - 1);
+  return s;
+}
+
+/* M_<mangled class>_<mangled method>_<index>: the index is stripped, then
+   the split is the last underscore, so a method name carrying an
+   underscore puts its head onto the class name -- the mangling has no
+   separator left to split on, and a wrong split still names a real frame.
+   Class underscores become dots, which renders a lib class as
+   teyru.Throwable and a nested class as Outer.Inner where the JDK writes
+   Outer$Inner. */
+static void ty_demangle(const char *sym, char *cls, size_t clcap, char *meth, size_t mecap) {
+  char tmp[256];
+  size_t len = strlen(sym + 2);
+  if (len >= sizeof tmp) len = sizeof tmp - 1;
+  memcpy(tmp, sym + 2, len);
+  tmp[len] = '\0';
+  size_t end = len, i = end;
+  while (i > 0 && tmp[i - 1] >= '0' && tmp[i - 1] <= '9') i--;
+  if (i < end && i > 0 && tmp[i - 1] == '_') end = i - 1;
+  tmp[end] = '\0';
+  size_t split = (size_t)-1;
+  for (size_t k = 0; k < end; k++)
+    if (tmp[k] == '_') split = k;
+  if (split == (size_t)-1) {
+    if (clcap > 0) cls[0] = '\0';
+    snprintf(meth, mecap, "%s", tmp);
+    return;
+  }
+  size_t cn = split < clcap - 1 ? split : clcap - 1;
+  for (size_t k = 0; k < cn; k++) cls[k] = tmp[k] == '_' ? '.' : tmp[k];
+  cls[cn] = '\0';
+  const char *m = tmp + split + 1;
+  if (strcmp(m, "_init_") == 0) m = "<init>";
+  snprintf(meth, mecap, "%s", m);
+}
+
+/* The i-th generated frame's symbol, or NULL past the end. Keeping only
+   M_* names is the whole of the runtime-frame skip: ty_throw, the helpers
+   that built the exception, libc and the C entry point never match, so
+   the filtered trace starts at the throwing Teyru method. */
+static const char *ty_trace_frame(void **addrs, int32_t n, int64_t want) {
+  int64_t seen = 0;
+  for (int32_t i = 0; i < n; i++) {
+    const char *s = ty_frame_symbol(addrs[i]);
+    if (!s || s[0] != 'M' || s[1] != '_') continue;
+    if (seen == want) return s;
+    seen++;
+  }
+  return NULL;
+}
+#endif /* TY_TRACE_LINUX */
+
+int64_t ty_trace_count(void *e) {
+  void *addrs[TY_TRACE_MAX];
+  int32_t n = e ? ty_trace_copy(e, addrs) : 0;
+  int64_t count = 0;
+#ifdef TY_TRACE_LINUX
+  for (int32_t i = 0; i < n; i++) {
+    const char *s = ty_frame_symbol(addrs[i]);
+    if (s && s[0] == 'M' && s[1] == '_') count++;
+  }
+#else
+  (void)n;
+#endif
+  return count;
+}
+
+static tystr *ty_trace_name(void *e, int64_t i, int want_class) {
+#ifdef TY_TRACE_LINUX
+  void *addrs[TY_TRACE_MAX];
+  int32_t n = e ? ty_trace_copy(e, addrs) : 0;
+  const char *s = ty_trace_frame(addrs, n, i);
+  if (!s) return ty_str_intern("");
+  char cls[256], meth[256];
+  ty_demangle(s, cls, sizeof cls, meth, sizeof meth);
+  const char *v = want_class ? cls : meth;
+  return ty_str_new(v, (int64_t)strlen(v));
+#else
+  (void)e; (void)i; (void)want_class;
+  return ty_str_intern("");
+#endif
+}
+
+tystr *ty_trace_class(void *e, int64_t i) { return ty_trace_name(e, i, 1); }
+tystr *ty_trace_method(void *e, int64_t i) { return ty_trace_name(e, i, 0); }
+
 void ty_throw(void *e) {
+  if (e) ty_trace_capture(e);
   if (!ty_cur_catch) ty_uncaught(e);
   ty_cur_catch->ex = (tyobj*)e;
   /* The landing frame's map, not the call's. longjmp drops every frame between
