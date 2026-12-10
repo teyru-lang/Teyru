@@ -1,0 +1,909 @@
+package teyru
+
+/* java.util.Date, java.util.Calendar and java.util.GregorianCalendar, over the
+   java.time zone layer of lib/46_timezone.teyru, plus the slice of
+   java.util.TimeZone those three need to name a zone in Java's spelling.
+
+   The one decision this file has to make, and the one lib/46_timezone.teyru
+   left open when it declined to implement java.util.TimeZone, is which zone
+   a bare Date or Calendar lives in. Java's answer is the default zone, read by
+   the JVM from the host; this library's answer is ZoneId.systemDefault() --
+   TZ, then /etc/localtime, then UTC, or whatever ZoneId.setSystemDefault was
+   handed -- read again on every call for Date (as Java re-reads its default
+   zone on every getter) and captured when a Calendar is built (as Java
+   captures its TimeZone then). TimeZone.setDefault here is
+   ZoneId.setSystemDefault under Java's name, so a program, and the twin test
+   in tests/programs/t368_datecalendar, pins the zone the same way in both
+   languages: TimeZone.setDefault(TimeZone.getTimeZone("America/New_York")).
+
+   Date is a millisecond count with no zone of its own, exactly as in Java:
+   getTime and setTime never look at a zone, and every other getter and setter
+   (the deprecated ones included) works in the default zone at the moment of
+   the call. Its toString is Java's "EEE MMM dd HH:mm:ss zzz yyyy" in that
+   zone, where zzz is the zone's abbreviation for the instant.
+   java.util.Calendar carries its zone with it instead: getInstance(TimeZone)
+   builds a GregorianCalendar in that zone, and its fields are that zone's
+   wall clock.
+
+   What subset this is, field by field. All of the field constants of Calendar
+   are here (ERA through FIELD_COUNT, with ZONE_OFFSET and DST_OFFSET answered
+   from the zone's rules -- ZONE_OFFSET is the standard offset, so the two
+   together are the offset in force), and get(field) answers every one of
+   them. set and add understand YEAR, MONTH, DATE (DAY_OF_MONTH is the same
+   field),
+   DAY_OF_YEAR, DAY_OF_WEEK, DAY_OF_WEEK_IN_MONTH, WEEK_OF_YEAR, WEEK_OF_MONTH,
+   AM_PM, HOUR, HOUR_OF_DAY, MINUTE, SECOND, MILLISECOND and ERA. The week
+   fields are the American ones Java's default locale builds:
+   firstDayOfWeek Sunday, minimalDaysInFirstWeek 1, so WEEK_OF_YEAR 1 is the
+   Sunday-starting week that contains January 1, MONTH is 0-based, and a late
+   December date can be WEEK_OF_YEAR 1 of the next year. When several of
+   DATE, DAY_OF_YEAR, DAY_OF_WEEK, WEEK_OF_YEAR, WEEK_OF_MONTH and
+   DAY_OF_WEEK_IN_MONTH are set before the calendar is read, the one set last
+   decides the date, which is Java's stamp rule; HOUR_OF_DAY and HOUR (with
+   AM_PM) settle their contest the same way. No locale is carried, so there
+   is no Buddhist or Japanese calendar: getInstance always builds the
+   Gregorian one. getMinimum, getMaximum and their kin are not here.
+
+   Lenient is Java's default true, and lenient normalization is the cheap
+   kind: overflow rolls (MONTH 12 is next January, DATE 0 is the last day of
+   the month before, MINUTE 90 is an hour and a half) by way of the epoch
+   day and the millisecond of day, and a February 31 becomes a March 2 or 3.
+   With lenient false an out-of-range field is refused with
+   IllegalArgumentException when the calendar is next read -- by get, by
+   getTimeInMillis, by getTime -- which is when Java refuses it, and the
+   refusal sticks until the field is set again. add is eager where Java is:
+   YEAR and MONTH add on the wall clock and clamp the day of the month
+   (January 31 plus a month is February 28), the day and week fields add
+   wall-clock days, AM_PM adds twelve wall hours, and HOUR, HOUR_OF_DAY,
+   MINUTE, SECOND and MILLISECOND add to the instant, so the spring-forward
+   day is 23 hours long for DATE and 24 for HOUR_OF_DAY. A local time in a
+   spring gap is moved through it and one in a fall overlap takes the earlier
+   offset, by way of ZonedDateTime.of, as in Java.
+
+   Deliberate deviations, each named rather than hidden.
+
+   * The calendar is proleptic Gregorian for every date. Java's
+     GregorianCalendar is the Julian calendar before its cutover of
+     1582-10-15 (getGregorianChange), so field values for earlier dates
+     differ from a JVM's by the growing Julian drift. There is no cutover to
+     set or read: GregorianCalendar.getGregorianChange throws
+     UnsupportedOperationException.
+   * clear(), clear(int) and roll(int, int) throw
+     UnsupportedOperationException. Nothing else is left unimplemented by
+     throwing: clone() copies, and the deprecated Date constructors and
+     setters are implemented leniently, as Java implements them.
+   * An unknown field number is IllegalArgumentException here. Java's get
+     reaches an array index and answers ArrayIndexOutOfBoundsException; the
+     exception type is the JVM's accident, and this file answers with the
+     intention instead.
+   * Date's abbreviation is the tzfile designation (lib/46's
+     ZoneRules.getAbbreviation), where Java's Date.toString takes its
+     abbreviation from its own zone data. For the zones and eras t368 pins
+     (UTC, America/New_York, Asia/Taipei in 2021) the two agree; for an era
+     where the file's designation is a numeric string like "+0545" they do
+     not, and the file's answer is this library's.
+   * TimeZone is the subset Date and Calendar need: getTimeZone(String)
+     (unknown ids fall back to GMT, as in Java, rather than refusing),
+     getDefault and setDefault, getID, getRawOffset, getOffset(long),
+     inDaylightTime(Date), equals and hashCode. There is no
+     getDSTSavings, no display name and none of the customizable-TimeZone
+     machinery, and its toString is the zone id where Java prints a
+     ZoneInfo debug string. TimeZone(ZoneId) and the getZoneId methods on
+     TimeZone and Calendar are this library's bridge additions, in the shape
+     of ZoneId.setSystemDefault.
+   * Date.parse, toGMTString and toLocaleString are not here, being
+     deprecated in Java and unspecifiable in the way this library specifies
+     things; they are omitted rather than answered wrongly.
+
+   Which test pins which claim: tests/programs/t368_datecalendar.teyru is the
+   same program as the javac 21 program in t368_datecalendar.java.ref, with
+   t368_datecalendar.expected that program's output. It fixes the default
+   zone first, then reads fixed instants (the epoch, a millisecond before
+   it, a spring-forward morning in New York) through Date's getters and
+   Calendar's fields, sets and adds across the same boundaries, and checks
+   the lenient rollovers and the strict refusals. Nothing reads the clock:
+   every instant is a literal, so the two runs differ only where this file
+   says they may. */
+
+// ---------------------------------------------------------------- TimeZone
+
+/* The slice of java.util.TimeZone in Java's spelling for naming a zone: it
+   wraps a ZoneId from lib/46 and answers the offset questions of an instant.
+   An unknown id is GMT, as Java answers it, and not an exception: the
+   ZoneRulesException lib/46 raises for a missing zone is caught here and
+   turned into the fallback, because that is the contract this class has. */
+class TimeZone {
+  private ZoneId zoneId
+
+  /* This library's bridge constructor: Java has no public TimeZone
+     constructor, and a Teyru program that holds a ZoneId needs some way to
+     hand it to a Calendar. */
+  public TimeZone(ZoneId zone) {
+    if (zone == null) {
+      throw new NullPointerException("zone")
+    }
+    this.zoneId = zone
+  }
+
+  public static TimeZone getTimeZone(String id) {
+    if (id == null) {
+      throw new NullPointerException("id")
+    }
+    try {
+      return new TimeZone(ZoneId.of(id))
+    } catch (RuntimeException e) {
+      return new TimeZone(ZoneId.of("GMT"))
+    }
+  }
+
+  public static TimeZone getDefault() {
+    return new TimeZone(ZoneId.systemDefault())
+  }
+
+  public static void setDefault(TimeZone zone) {
+    if (zone == null) {
+      ZoneId.setSystemDefault(null)
+    } else {
+      ZoneId.setSystemDefault(zone.zoneId)
+    }
+  }
+
+  /* This library's bridge back: the ZoneId this TimeZone names. */
+  public ZoneId getZoneId() {
+    return zoneId
+  }
+
+  public String getID() {
+    return zoneId.getId()
+  }
+
+  // The standard (non-DST) offset at the present instant, which for a zone
+  // whose standard offset has never moved is simply its raw offset.
+  public int getRawOffset() {
+    return zoneId.getRules().getStandardOffset(Instant.now()).getTotalSeconds() * 1000
+  }
+
+  public int getOffset(long date) {
+    return zoneId.getRules().getOffset(Instant.ofEpochMilli(date)).getTotalSeconds() * 1000
+  }
+
+  public boolean inDaylightTime(Date date) {
+    if (date == null) {
+      throw new NullPointerException("date")
+    }
+    return zoneId.getRules().isDaylightSavings(Instant.ofEpochMilli(date.getTime()))
+  }
+
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true
+    }
+    if (o instanceof TimeZone == false) {
+      return false
+    }
+    return zoneId.equals(((TimeZone) o).zoneId)
+  }
+
+  public int hashCode() {
+    return zoneId.hashCode()
+  }
+
+  public String toString() {
+    return getID()
+  }
+}
+
+// ---------------------------------------------------------------- Date
+
+/* java.util.Date: milliseconds since 1970-01-01T00:00:00Z and nothing else.
+   The zone lives nowhere in the value; the legacy getters and setters read
+   ZoneId.systemDefault() at the moment they run, as Java re-reads its
+   default zone. */
+class Date implements Comparable<Date>, Cloneable {
+  private long fastTime
+
+  public Date() {
+    this.fastTime = System.currentTimeMillis()
+  }
+
+  public Date(long date) {
+    this.fastTime = date
+  }
+
+  /* The deprecated constructor: a year counted from 1900, a 0-based month
+     and a wall-clock time in the default zone, leniently normalized, as
+     Java normalizes it through a lenient calendar. */
+  public Date(int year, int month, int day, int hr, int min, int sec) {
+    Calendar c = Calendar.getInstance()
+    c.set(Calendar.ERA, GregorianCalendar.AD)
+    c.set(Calendar.YEAR, year + 1900)
+    c.set(Calendar.MONTH, month)
+    c.set(Calendar.DATE, day)
+    c.set(Calendar.HOUR_OF_DAY, hr)
+    c.set(Calendar.MINUTE, min)
+    c.set(Calendar.SECOND, sec)
+    c.set(Calendar.MILLISECOND, 0)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public static Date from(Instant instant) {
+    if (instant == null) {
+      throw new NullPointerException("instant")
+    }
+    return new Date(instant.toEpochMilli())
+  }
+
+  public Instant toInstant() {
+    return Instant.ofEpochMilli(fastTime)
+  }
+
+  public long getTime() {
+    return fastTime
+  }
+
+  public void setTime(long time) {
+    this.fastTime = time
+  }
+
+  private ZonedDateTime zoned() {
+    return ZonedDateTime.ofInstant(Instant.ofEpochMilli(fastTime), ZoneId.systemDefault())
+  }
+
+  private Calendar asCalendar() {
+    Calendar c = Calendar.getInstance()
+    c.setTimeInMillis(fastTime)
+    return c
+  }
+
+  // The YEAR field's spelling of an astronomical year: 1 for 1 AD, 1 for
+  // 1 BC (astronomical 0), and so on, which is what Calendar.get(YEAR) and
+  // the printed year of toString both answer.
+  private static int calYear(int astroYear) {
+    if (astroYear >= 1) {
+      return astroYear
+    }
+    return 1 - astroYear
+  }
+
+  public int getYear() {
+    return calYear(zoned().getYear()) - 1900
+  }
+
+  public int getMonth() {
+    return zoned().getMonthValue() - 1
+  }
+
+  public int getDate() {
+    return zoned().getDayOfMonth()
+  }
+
+  // Java's day of the week with Sunday first: 0 for Sunday through 6.
+  public int getDay() {
+    return zoned().getDayOfWeek().getValue() % 7
+  }
+
+  public int getHours() {
+    return zoned().getHour()
+  }
+
+  public int getMinutes() {
+    return zoned().getMinute()
+  }
+
+  public int getSeconds() {
+    return zoned().getSecond()
+  }
+
+  public void setYear(int year) {
+    Calendar c = asCalendar()
+    c.set(Calendar.YEAR, year + 1900)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public void setMonth(int month) {
+    Calendar c = asCalendar()
+    c.set(Calendar.MONTH, month)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public void setDate(int date) {
+    Calendar c = asCalendar()
+    c.set(Calendar.DATE, date)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public void setHours(int hours) {
+    Calendar c = asCalendar()
+    c.set(Calendar.HOUR_OF_DAY, hours)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public void setMinutes(int minutes) {
+    Calendar c = asCalendar()
+    c.set(Calendar.MINUTE, minutes)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public void setSeconds(int seconds) {
+    Calendar c = asCalendar()
+    c.set(Calendar.SECOND, seconds)
+    this.fastTime = c.getTimeInMillis()
+  }
+
+  public boolean before(Date when) {
+    return fastTime < when.fastTime
+  }
+
+  public boolean after(Date when) {
+    return fastTime > when.fastTime
+  }
+
+  public int compareTo(Date another) {
+    if (fastTime < another.fastTime) {
+      return -1
+    }
+    return fastTime > another.fastTime ? 1 : 0
+  }
+
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true
+    }
+    if (o instanceof Date == false) {
+      return false
+    }
+    return fastTime == ((Date) o).fastTime
+  }
+
+  public int hashCode() {
+    return (int) (fastTime ^ (fastTime >>> 32))
+  }
+
+  public Object clone() {
+    return new Date(fastTime)
+  }
+
+  /* Java's shape: "EEE MMM dd HH:mm:ss zzz yyyy" in the default zone. The
+     abbreviation is the zone file's designation for the instant (see the
+     header), the day is padded to two digits and the year is the YEAR
+     field's plain number, unpadded: the year 999 prints as "999". */
+  public String toString() {
+    ZonedDateTime z = zoned()
+    String[] dowNames = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+    String[] monNames = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+    StringBuilder b = new StringBuilder()
+    b.append(dowNames[z.getDayOfWeek().getValue() % 7])
+    b.append(" ")
+    b.append(monNames[z.getMonthValue() - 1])
+    b.append(" ")
+    b.append(TimeMath.pad(z.getDayOfMonth(), 2))
+    b.append(" ")
+    b.append(TimeMath.pad(z.getHour(), 2))
+    b.append(":")
+    b.append(TimeMath.pad(z.getMinute(), 2))
+    b.append(":")
+    b.append(TimeMath.pad(z.getSecond(), 2))
+    b.append(" ")
+    b.append(ZoneId.systemDefault().getRules().getAbbreviation(Instant.ofEpochMilli(fastTime)))
+    b.append(" ")
+    b.append(calYear(z.getYear()))
+    return b.toString()
+  }
+}
+
+// ---------------------------------------------------------------- Calendar
+
+/* java.util.Calendar in its GregorianCalendar form: a zone, an instant, and
+   a set of fields lazily computed from one another. The representation is
+   Java's in miniature: timeInMillis is the instant, fields is the last
+   computed set of field values, and set(field, value) writes into fields
+   and marks the instant stale until the calendar is next read, at which
+   point the fields are normalized (or refused, when not lenient) into an
+   instant and the fields are computed back out of it. The stamps remember
+   which of the date fields was set last, because that is the one Java
+   believes when two of them disagree. */
+abstract class Calendar implements Cloneable {
+  public static final int ERA = 0
+  public static final int YEAR = 1
+  public static final int MONTH = 2
+  public static final int WEEK_OF_YEAR = 3
+  public static final int WEEK_OF_MONTH = 4
+  public static final int DATE = 5
+  public static final int DAY_OF_MONTH = 5
+  public static final int DAY_OF_YEAR = 6
+  public static final int DAY_OF_WEEK = 7
+  public static final int DAY_OF_WEEK_IN_MONTH = 8
+  public static final int AM_PM = 9
+  public static final int HOUR = 10
+  public static final int HOUR_OF_DAY = 11
+  public static final int MINUTE = 12
+  public static final int SECOND = 13
+  public static final int MILLISECOND = 14
+  public static final int ZONE_OFFSET = 15
+  public static final int DST_OFFSET = 16
+  public static final int FIELD_COUNT = 17
+
+  public static final int SUNDAY = 1
+  public static final int MONDAY = 2
+  public static final int TUESDAY = 3
+  public static final int WEDNESDAY = 4
+  public static final int THURSDAY = 5
+  public static final int FRIDAY = 6
+  public static final int SATURDAY = 7
+
+  public static final int AM = 0
+  public static final int PM = 1
+
+  private ZoneId zoneId
+  private long timeInMillis
+  private boolean lenient
+  private int[] fields
+  private boolean[] fieldIsSet
+  private int[] stamps
+  private int stampCounter
+  private boolean dirty
+
+  protected Calendar() {
+    this.zoneId = ZoneId.systemDefault()
+    this.lenient = true
+    this.fields = new int[17]
+    this.fieldIsSet = new boolean[17]
+    this.stamps = new int[17]
+    this.stampCounter = 0
+    this.dirty = false
+    setTimeInMillis(System.currentTimeMillis())
+  }
+
+  protected Calendar(TimeZone zone) {
+    if (zone == null) {
+      throw new NullPointerException("timeZone")
+    }
+    this.zoneId = zone.getZoneId()
+    this.lenient = true
+    this.fields = new int[17]
+    this.fieldIsSet = new boolean[17]
+    this.stamps = new int[17]
+    this.stampCounter = 0
+    this.dirty = false
+    setTimeInMillis(System.currentTimeMillis())
+  }
+
+  public static Calendar getInstance() {
+    return new GregorianCalendar()
+  }
+
+  public static Calendar getInstance(TimeZone zone) {
+    return new GregorianCalendar(zone)
+  }
+
+  // ---- the week arithmetic, Sunday first and minimalDaysInFirstWeek 1 ----
+
+  // The day of the week of an epoch day with Sunday as 0: 1970-01-01, a
+  // Thursday, is 4.
+  private static int dowSun0(long epochDay) {
+    return (int) Math.floorMod(epochDay + 4, 7)
+  }
+
+  private static long firstWeekStartOfYear(int astroYear) {
+    long jan1 = TimeMath.daysFromCivil(astroYear, 1, 1)
+    return jan1 - dowSun0(jan1)
+  }
+
+  private static int weeksInWeekYear(int astroYear) {
+    return (int) ((firstWeekStartOfYear(astroYear + 1) - firstWeekStartOfYear(astroYear)) / 7)
+  }
+
+  private static long firstWeekStartOfMonth(int astroYear, int month) {
+    long first = TimeMath.daysFromCivil(astroYear, month, 1)
+    return first - dowSun0(first)
+  }
+
+  private static int weeksInMonth(int astroYear, int month) {
+    int nextYear = astroYear
+    int nextMonth = month + 1
+    if (nextMonth > 12) {
+      nextMonth = 1
+      nextYear = astroYear + 1
+    }
+    return (int) ((firstWeekStartOfMonth(nextYear, nextMonth) - firstWeekStartOfMonth(astroYear, month)) / 7)
+  }
+
+  // ---- computing the fields out of the instant ----
+  private void computeFields() {
+    ZonedDateTime z = ZonedDateTime.ofInstant(Instant.ofEpochMilli(timeInMillis), zoneId)
+    LocalDate date = z.toLocalDate()
+    int astroYear = date.getYear()
+    long epochDay = date.toEpochDay()
+    int dom = date.getDayOfMonth()
+    fields[ERA] = astroYear >= 1 ? 1 : 0
+    fields[YEAR] = astroYear >= 1 ? astroYear : 1 - astroYear
+    fields[MONTH] = date.getMonthValue() - 1
+    long weekStart = epochDay - dowSun0(epochDay)
+    int weekYear = astroYear
+    if (weekStart >= firstWeekStartOfYear(astroYear + 1)) {
+      weekYear = astroYear + 1
+    } else if (weekStart < firstWeekStartOfYear(astroYear)) {
+      weekYear = astroYear - 1
+    }
+    fields[WEEK_OF_YEAR] = (int) ((weekStart - firstWeekStartOfYear(weekYear)) / 7) + 1
+    fields[WEEK_OF_MONTH] = (int) ((weekStart - firstWeekStartOfMonth(astroYear, date.getMonthValue())) / 7) + 1
+    fields[DATE] = dom
+    fields[DAY_OF_YEAR] = (int) (epochDay - TimeMath.daysFromCivil(astroYear, 1, 1)) + 1
+    fields[DAY_OF_WEEK] = dowSun0(epochDay) + 1
+    fields[DAY_OF_WEEK_IN_MONTH] = (dom - 1) / 7 + 1
+    fields[AM_PM] = z.getHour() >= 12 ? 1 : 0
+    fields[HOUR] = z.getHour() % 12
+    fields[HOUR_OF_DAY] = z.getHour()
+    fields[MINUTE] = z.getMinute()
+    fields[SECOND] = z.getSecond()
+    fields[MILLISECOND] = z.getNano() / 1000000
+    Instant instant = Instant.ofEpochMilli(timeInMillis)
+    ZoneRules rules = zoneId.getRules()
+    fields[ZONE_OFFSET] = rules.getStandardOffset(instant).getTotalSeconds() * 1000
+    if (rules.isDaylightSavings(instant)) {
+      fields[DST_OFFSET] = (rules.getOffset(instant).getTotalSeconds() - rules.getStandardOffset(instant).getTotalSeconds()) * 1000
+    } else {
+      fields[DST_OFFSET] = 0
+    }
+  }
+
+  private void clearSetFlags() {
+    for (int i = 0 : i < 17 : i++) {
+      fieldIsSet[i] = false
+      stamps[i] = 0
+    }
+    stampCounter = 0
+    dirty = false
+  }
+
+  private static void checkField(int field) {
+    if (field < 0 || field >= 17) {
+      throw new IllegalArgumentException("Invalid field: " + field)
+    }
+  }
+
+  private void refuse(String name, long value) {
+    throw new IllegalArgumentException(name + ": " + value)
+  }
+
+  private void checkRange(int field, int lo, int hi, String name) {
+    if (lenient == false && fieldIsSet[field] && (fields[field] < lo || fields[field] > hi)) {
+      refuse(name, fields[field])
+    }
+  }
+
+  // The astronomical year a (ERA, YEAR) pair names: AD 1 is 1, BC 1 is 0,
+  // and AD 0 -- which a lenient calendar can be handed -- is also 0.
+  private int astroYear() {
+    if (fields[ERA] == GregorianCalendar.BC) {
+      return 1 - fields[YEAR]
+    }
+    return fields[YEAR]
+  }
+
+  /* The fields, normalized or refused, as an instant. The date is decided
+     by the date field set last; the time of day is decided by HOUR_OF_DAY
+     or by HOUR with AM_PM, again by stamp. Lenient overflow is carried by
+     the epoch day and the millisecond of day at the end, which is what
+     makes MONTH 12, DATE 0 and MINUTE -1 all the same code path. */
+  private void computeTime() {
+    checkRange(ERA, 0, 1, "ERA")
+    checkRange(AM_PM, 0, 1, "AM_PM")
+    checkRange(HOUR, 0, 11, "HOUR")
+    checkRange(HOUR_OF_DAY, 0, 23, "HOUR_OF_DAY")
+    checkRange(MINUTE, 0, 59, "MINUTE")
+    checkRange(SECOND, 0, 59, "SECOND")
+    checkRange(MILLISECOND, 0, 999, "MILLISECOND")
+    checkRange(DAY_OF_WEEK, 1, 7, "DAY_OF_WEEK")
+    int year = astroYear()
+    long totalMonths = (long) year * 12 + fields[MONTH]
+    int normYear = (int) Math.floorDiv(totalMonths, 12)
+    int normMonth = (int) Math.floorMod(totalMonths, 12) + 1
+
+    int bestField = DATE
+    int bestStamp = -1
+    if (fieldIsSet[DATE] && stamps[DATE] > bestStamp) {
+      bestStamp = stamps[DATE]
+      bestField = DATE
+    }
+    if (fieldIsSet[DAY_OF_YEAR] && stamps[DAY_OF_YEAR] > bestStamp) {
+      bestStamp = stamps[DAY_OF_YEAR]
+      bestField = DAY_OF_YEAR
+    }
+    if (fieldIsSet[DAY_OF_WEEK] && stamps[DAY_OF_WEEK] > bestStamp) {
+      bestStamp = stamps[DAY_OF_WEEK]
+      bestField = DAY_OF_WEEK
+    }
+    if (fieldIsSet[DAY_OF_WEEK_IN_MONTH] && stamps[DAY_OF_WEEK_IN_MONTH] > bestStamp) {
+      bestStamp = stamps[DAY_OF_WEEK_IN_MONTH]
+      bestField = DAY_OF_WEEK_IN_MONTH
+    }
+    if (fieldIsSet[WEEK_OF_YEAR] && stamps[WEEK_OF_YEAR] > bestStamp) {
+      bestStamp = stamps[WEEK_OF_YEAR]
+      bestField = WEEK_OF_YEAR
+    }
+    if (fieldIsSet[WEEK_OF_MONTH] && stamps[WEEK_OF_MONTH] > bestStamp) {
+      bestStamp = stamps[WEEK_OF_MONTH]
+      bestField = WEEK_OF_MONTH
+    }
+
+    long epochDay
+    if (bestField == DAY_OF_YEAR) {
+      if (lenient == false) {
+        int diy = TimeMath.isLeapYear(year) ? 366 : 365
+        if (fields[DAY_OF_YEAR] < 1 || fields[DAY_OF_YEAR] > diy) {
+          refuse("DAY_OF_YEAR", fields[DAY_OF_YEAR])
+        }
+      }
+      epochDay = TimeMath.daysFromCivil(year, 1, 1) + (fields[DAY_OF_YEAR] - 1)
+    } else if (bestField == WEEK_OF_YEAR) {
+      int dow = Math.floorMod(fields[DAY_OF_WEEK] - 1, 7)
+      if (lenient == false && (fields[WEEK_OF_YEAR] < 1 || fields[WEEK_OF_YEAR] > weeksInWeekYear(year))) {
+        refuse("WEEK_OF_YEAR", fields[WEEK_OF_YEAR])
+      }
+      epochDay = firstWeekStartOfYear(year) + (long) (fields[WEEK_OF_YEAR] - 1) * 7 + dow
+    } else if (bestField == WEEK_OF_MONTH) {
+      int dow = Math.floorMod(fields[DAY_OF_WEEK] - 1, 7)
+      if (lenient == false) {
+        checkRange(MONTH, 0, 11, "MONTH")
+        if (fields[WEEK_OF_MONTH] < 1 || fields[WEEK_OF_MONTH] > weeksInMonth(normYear, normMonth)) {
+          refuse("WEEK_OF_MONTH", fields[WEEK_OF_MONTH])
+        }
+      }
+      epochDay = firstWeekStartOfMonth(normYear, normMonth) + (long) (fields[WEEK_OF_MONTH] - 1) * 7 + dow
+    } else if (bestField == DAY_OF_WEEK_IN_MONTH) {
+      int dow = Math.floorMod(fields[DAY_OF_WEEK] - 1, 7)
+      if (lenient == false) {
+        checkRange(MONTH, 0, 11, "MONTH")
+        if (fields[DAY_OF_WEEK_IN_MONTH] < 1 || fields[DAY_OF_WEEK_IN_MONTH] > 5) {
+          refuse("DAY_OF_WEEK_IN_MONTH", fields[DAY_OF_WEEK_IN_MONTH])
+        }
+      }
+      long first = TimeMath.daysFromCivil(normYear, normMonth, 1)
+      long occ = first + Math.floorMod(dow - dowSun0(first), 7) + (long) (fields[DAY_OF_WEEK_IN_MONTH] - 1) * 7
+      if (lenient == false) {
+        long[] c = TimeMath.civilFromDays(occ)
+        if (c[0] != normYear || c[1] != normMonth) {
+          refuse("DAY_OF_WEEK_IN_MONTH", fields[DAY_OF_WEEK_IN_MONTH])
+        }
+      }
+      epochDay = occ
+    } else if (bestField == DAY_OF_WEEK) {
+      checkRange(MONTH, 0, 11, "MONTH")
+      if (lenient == false && (fields[DATE] < 1 || fields[DATE] > TimeMath.daysInMonth(normYear, normMonth))) {
+        refuse("DATE", fields[DATE])
+      }
+      long anchor = TimeMath.daysFromCivil(normYear, normMonth, 1) + (fields[DATE] - 1)
+      int dow = Math.floorMod(fields[DAY_OF_WEEK] - 1, 7)
+      epochDay = anchor + (dow - dowSun0(anchor))
+    } else {
+      if (lenient == false) {
+        checkRange(MONTH, 0, 11, "MONTH")
+        if (fields[DATE] < 1 || fields[DATE] > TimeMath.daysInMonth(normYear, normMonth)) {
+          refuse("MONTH", fields[MONTH])
+        }
+      }
+      epochDay = TimeMath.daysFromCivil(normYear, normMonth, 1) + (fields[DATE] - 1)
+    }
+
+    long hodRaw
+    if (fieldIsSet[HOUR_OF_DAY] && (fieldIsSet[HOUR] == false || stamps[HOUR_OF_DAY] > stamps[HOUR])) {
+      hodRaw = fields[HOUR_OF_DAY]
+    } else if (fieldIsSet[HOUR] || fieldIsSet[AM_PM]) {
+      hodRaw = (long) fields[AM_PM] * 12 + fields[HOUR]
+    } else {
+      hodRaw = fields[HOUR_OF_DAY]
+    }
+    long millisOfDayRaw = (((hodRaw * 60 + fields[MINUTE]) * 60 + fields[SECOND]) * 1000) + fields[MILLISECOND]
+    epochDay = epochDay + Math.floorDiv(millisOfDayRaw, 86400000L)
+    long millisOfDay = Math.floorMod(millisOfDayRaw, 86400000L)
+    long secondOfDay = millisOfDay / 1000
+    LocalDateTime local = LocalDateTime.of(LocalDate.ofEpochDay(epochDay),
+      LocalTime.of((int) (secondOfDay / 3600), (int) ((secondOfDay % 3600) / 60), (int) (secondOfDay % 60), (int) ((millisOfDay % 1000) * 1000000)))
+    this.timeInMillis = ZonedDateTime.of(local, zoneId).toInstant().toEpochMilli()
+  }
+
+  private void ensureComputed() {
+    if (dirty == false) {
+      return
+    }
+    computeTime()
+    computeFields()
+    clearSetFlags()
+  }
+
+  // ---- reading and setting the instant ----
+  public long getTimeInMillis() {
+    ensureComputed()
+    return timeInMillis
+  }
+
+  public void setTimeInMillis(long millis) {
+    this.timeInMillis = millis
+    computeFields()
+    clearSetFlags()
+  }
+
+  public Date getTime() {
+    return new Date(getTimeInMillis())
+  }
+
+  public void setTime(Date date) {
+    if (date == null) {
+      throw new NullPointerException("date")
+    }
+    setTimeInMillis(date.getTime())
+  }
+
+  // ---- fields ----
+  public int get(int field) {
+    checkField(field)
+    ensureComputed()
+    return fields[field]
+  }
+
+  public void set(int field, int value) {
+    checkField(field)
+    fields[field] = value
+    fieldIsSet[field] = true
+    stampCounter = stampCounter + 1
+    stamps[field] = stampCounter
+    dirty = true
+  }
+
+  public void set(int year, int month, int date) {
+    set(YEAR, year)
+    set(MONTH, month)
+    set(DATE, date)
+  }
+
+  public void set(int year, int month, int date, int hourOfDay, int minute, int second) {
+    set(YEAR, year)
+    set(MONTH, month)
+    set(DATE, date)
+    set(HOUR_OF_DAY, hourOfDay)
+    set(MINUTE, minute)
+    set(SECOND, second)
+  }
+
+  public boolean isSet(int field) {
+    checkField(field)
+    if (dirty == false) {
+      return true
+    }
+    return fieldIsSet[field]
+  }
+
+  public boolean isLenient() {
+    return lenient
+  }
+
+  public void setLenient(boolean lenient) {
+    this.lenient = lenient
+  }
+
+  /* add a field by amount, eagerly: the pending fields are computed first,
+     then the amount is applied in the field's own arithmetic -- calendar
+     arithmetic for the date fields (clamping the day of the month for YEAR
+     and MONTH), wall hours for AM_PM, and instant arithmetic for HOUR
+     through MILLISECOND. */
+  public void add(int field, int amount) {
+    checkField(field)
+    if (field == ERA || field == ZONE_OFFSET || field == DST_OFFSET) {
+      throw new IllegalArgumentException("Cannot add to field " + field)
+    }
+    ensureComputed()
+    if (amount == 0) {
+      return
+    }
+    ZonedDateTime z = ZonedDateTime.ofInstant(Instant.ofEpochMilli(timeInMillis), zoneId)
+    ZonedDateTime r
+    if (field == YEAR) {
+      r = z.plusYears(amount)
+    } else if (field == MONTH) {
+      r = z.plusMonths(amount)
+    } else if (field == WEEK_OF_YEAR || field == WEEK_OF_MONTH) {
+      r = z.plusDays((long) amount * 7)
+    } else if (field == DATE || field == DAY_OF_WEEK || field == DAY_OF_YEAR) {
+      r = z.plusDays(amount)
+    } else if (field == AM_PM) {
+      r = ZonedDateTime.of(TzMath.plusSeconds(z.toLocalDateTime(), (long) amount * 12 * 3600), zoneId)
+    } else if (field == HOUR || field == HOUR_OF_DAY) {
+      r = z.plusHours(amount)
+    } else if (field == MINUTE) {
+      r = z.plusMinutes(amount)
+    } else if (field == SECOND) {
+      r = z.plusSeconds(amount)
+    } else {
+      r = z.plusMillis(amount)
+    }
+    this.timeInMillis = r.toInstant().toEpochMilli()
+    computeFields()
+    clearSetFlags()
+  }
+
+  public void roll(int field, int amount) {
+    throw new UnsupportedOperationException("roll is not implemented in this calendar")
+  }
+
+  public void clear() {
+    throw new UnsupportedOperationException("clear is not implemented in this calendar")
+  }
+
+  public void clear(int field) {
+    throw new UnsupportedOperationException("clear is not implemented in this calendar")
+  }
+
+  // ---- the zone ----
+  public TimeZone getTimeZone() {
+    return new TimeZone(zoneId)
+  }
+
+  public void setTimeZone(TimeZone zone) {
+    if (zone == null) {
+      throw new NullPointerException("timeZone")
+    }
+    this.zoneId = zone.getZoneId()
+    computeFields()
+    clearSetFlags()
+  }
+
+  /* This library's bridge back: the ZoneId this calendar works in. */
+  public ZoneId getZoneId() {
+    return zoneId
+  }
+
+  public Object clone() {
+    GregorianCalendar copy = new GregorianCalendar(getTimeZone())
+    copy.timeInMillis = this.timeInMillis
+    copy.lenient = this.lenient
+    for (int i = 0 : i < 17 : i++) {
+      copy.fields[i] = this.fields[i]
+      copy.fieldIsSet[i] = this.fieldIsSet[i]
+      copy.stamps[i] = this.stamps[i]
+    }
+    copy.stampCounter = this.stampCounter
+    copy.dirty = this.dirty
+    return copy
+  }
+}
+
+// ---------------------------------------------------------------- GregorianCalendar
+
+/* The calendar getInstance builds: Gregorian, proleptic for every date (see
+   the header on the cutover). Its constructors set fields on a calendar
+   whose instant is now, so the six-argument form pins the millisecond to
+   zero, as Java's does. */
+class GregorianCalendar extends Calendar {
+  public static final int AD = 1
+  public static final int BC = 0
+
+  public GregorianCalendar() {
+    super()
+  }
+
+  public GregorianCalendar(TimeZone zone) {
+    super(zone)
+  }
+
+  public GregorianCalendar(int year, int month, int day) {
+    super()
+    set(year, month, day)
+  }
+
+  public GregorianCalendar(int year, int month, int day, int hour, int minute, int second) {
+    super()
+    set(year, month, day, hour, minute, second)
+    set(Calendar.MILLISECOND, 0)
+  }
+
+  public static final long DEFAULT_GREGORIAN_CUTOVER = -12219292800000L
+
+  public Date getGregorianChange() {
+    throw new UnsupportedOperationException("the Gregorian cutover is not modelled; this calendar is proleptic Gregorian for every date")
+  }
+
+  public boolean isLeapYear(int year) {
+    return TimeMath.isLeapYear(year)
+  }
+}

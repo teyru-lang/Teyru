@@ -1,0 +1,558 @@
+package teyru
+
+/* java.text.Collator: locale-sensitive string ordering at the JDK's four
+   strengths.
+
+   The model is the Unicode collation algorithm's level structure with a
+   deliberately small table:
+
+     - PRIMARY compares base letters only. Accents, case and the variable
+       characters (space and the dashes) do not count yet. A small set of
+       letters expand here -- ß is "ss", æ is "ae", œ is "oe" and þ is "th" --
+       which is what the JDK's root collator does, while other special
+       letters (ø, ł, đ, ſ, the ligatures) keep a primary weight of their
+       own, past the end of the basic alphabet -- the JDK puts ø after z,
+       with the upper-case form of such a letter before the lower-case --
+       so they sort after their base letter and after z alike. Eth (ð) is
+       the exception: it sits just after d, the same weight in both cases.
+     - SECONDARY compares accents. Each accented letter carries the weight
+       the JDK's root collator gives its combining mark, ordered
+       acute < grave < breve < circumflex < caron < ring < diaeresis <
+       double acute < tilde < dot above < macron < cedilla < ogonek. Space
+       and the dashes, ignored at the primary level, count here, space
+       first.
+     - TERTIARY compares case: lower case before upper case. An expanding
+       letter counts once here and above both cases of its expansion, which
+       is why "ß" sorts after "ss" and after "SS" at this strength.
+     - IDENTICAL compares the original code points when every level above
+       is equal, so a precomposed é and the decomposed e + acute differ
+       here and only here.
+
+   The folding table covers Latin-1 and Latin Extended-A (U+00C0..U+017F):
+   it was derived at authoring time from the Unicode canonical
+   decompositions of those letters (`unicodedata` NFD) and is written below
+   as accent groups -- the lowercase letters carrying each mark, with the
+   base letter beside each. Upper-case counterparts fold through their
+   lower-case pair. Letters outside that range, and letters inside it with
+   no decomposition, fold by lower-casing the code point itself, which
+   keeps scripts this file does not claim (Greek, CJK, Cyrillic) comparing
+   in code-point order after folding.
+
+   Locale: there is exactly one set of rules here, the root rules above,
+   and every locale -- ROOT, en, de, fr, zh, or one this library has never
+   heard of -- gets them. That matches the JDK on the corpus in
+   t369_collator (for Latin text the root, en_US, de_DE and fr_FR collators
+   agree), and it is also the stated limit: exotic tailorings are not
+   claimed. The German phonebook order (ä as "ae" at the primary level),
+   pinyin ordering for Chinese, and the JDK's Greek convention of ordering
+   upper case before lower case at the tertiary level will all differ from
+   a JDK collator built for those locales. A collator here never pretends
+   otherwise, because getInstance(Locale) still answers the root rules and
+   would be lying if an ignored locale changed the result silently in
+   some other way.
+
+   Two named deviations in the JDK's surface: there is no case-level switch
+   (OpenJDK 21's Collator has none to mirror), and the decomposition mode
+   is stored and reported but comparison always uses the canonical
+   decomposition of precomposed letters -- with the mode the JDK defaults
+   to, NO_DECOMPOSITION, a JDK collator still equates precomposed and
+   decomposed forms below IDENTICAL, as this one does.
+
+   Data cross-checked against OpenJDK 21.0.11+10; t369_collator prints this
+   library's answers beside the JDK's for the same pairs. */
+class Collator extends Object implements Comparator<Object> {
+  public static final int PRIMARY = 0
+  public static final int SECONDARY = 1
+  public static final int TERTIARY = 2
+  public static final int IDENTICAL = 3
+  public static final int NO_DECOMPOSITION = 0
+  public static final int CANONICAL_DECOMPOSITION = 1
+  public static final int FULL_DECOMPOSITION = 2
+
+  private int strength = TERTIARY
+  private int decomposition = NO_DECOMPOSITION
+  private String localeTag = ""
+
+  Collator(String tag) {
+    localeTag = tag == null ? "" : tag
+  }
+
+  public static Collator getInstance() {
+    return getInstance(Locale.getDefault())
+  }
+
+  public static Collator getInstance(Locale locale) {
+    if (locale == null) {
+      throw new NullPointerException("locale")
+    }
+    /* The root rules for every locale: see the header. The tag is kept so
+       equals and hashCode can tell two collators apart honestly. */
+    return new Collator(locale.toLanguageTag())
+  }
+
+  /* The locales this library carries data for -- the same answer Locale
+     gives, which is a shorter list than the JDK's CLDR. */
+  public static Locale[] getAvailableLocales() {
+    return Locale.getAvailableLocales()
+  }
+
+  public int compare(String a, String b) {
+    return compareAt(a, b, strength)
+  }
+
+  public int compare(Object a, Object b) {
+    return compare((String) a, (String) b)
+  }
+
+  /* Collator equality is comparison equality at the current strength: at
+     PRIMARY, "resume" equals "résumé"; at TERTIARY it does not. */
+  public boolean equals(String a, String b) {
+    return compareAt(a, b, strength) == 0
+  }
+
+  public boolean equals(Object o) {
+    if (!(o instanceof Collator)) {
+      return false
+    }
+    Collator other = (Collator) o
+    return strength == other.strength && decomposition == other.decomposition && localeTag.equals(other.localeTag)
+  }
+
+  public int hashCode() {
+    return localeTag.hashCode() * 31 + strength * 7 + decomposition
+  }
+
+  public Object clone() {
+    Collator copy = new Collator(localeTag)
+    copy.strength = strength
+    copy.decomposition = decomposition
+    return copy
+  }
+
+  public CollationKey getCollationKey(String source) {
+    return new CollationKey(source, this)
+  }
+
+  public synchronized int getStrength() {
+    return strength
+  }
+
+  public synchronized void setStrength(int newStrength) {
+    if (newStrength < PRIMARY || newStrength > IDENTICAL) {
+      throw new IllegalArgumentException("Incorrect comparison level.")
+    }
+    strength = newStrength
+  }
+
+  public synchronized int getDecomposition() {
+    return decomposition
+  }
+
+  public synchronized void setDecomposition(int mode) {
+    if (mode < NO_DECOMPOSITION || mode > FULL_DECOMPOSITION) {
+      throw new IllegalArgumentException("Wrong decomposition mode.")
+    }
+    decomposition = mode
+  }
+
+  /* ---------------------------------------------------------- comparison */
+
+  /* The three level sequences of one string, compared level by level up to
+     the strength asked for, IDENTICAL falling back to the code points. */
+  private static int compareAt(String a, String b, int level) {
+    int[][] sa = levels(a)
+    int[][] sb = levels(b)
+    int r = compareSeq(sa[0], sb[0])
+    if (r != 0 || level == PRIMARY) {
+      return r
+    }
+    r = compareSeq(sa[1], sb[1])
+    if (r != 0 || level == SECONDARY) {
+      return r
+    }
+    r = compareSeq(sa[2], sb[2])
+    if (r != 0 || level == TERTIARY) {
+      return r
+    }
+    return compareSeq(codePoints(a), codePoints(b))
+  }
+
+  private static int compareSeq(int[] x, int[] y) {
+    int n = x.length < y.length ? x.length : y.length
+    for (int i = 0 : i < n : i++) {
+      if (x[i] != y[i]) {
+        return x[i] < y[i] ? -1 : 1
+      }
+    }
+    if (x.length == y.length) {
+      return 0
+    }
+    return x.length < y.length ? -1 : 1
+  }
+
+  private static int[] codePoints(String s) {
+    int n = s.length()
+    int[] tmp = new int[s.codePointCount(0, n) + 1]
+    int count = 0
+    int i = 0
+    while (i < n) {
+      int cp = s.codePointAt(i)
+      tmp[count] = cp
+      count = count + 1
+      i = i + Character.charCount(cp)
+    }
+    int[] out = new int[count]
+    for (int k = 0 : k < count : k++) {
+      out[k] = tmp[k]
+    }
+    return out
+  }
+
+  /* The primary, secondary and tertiary sequences of s, as three arrays.
+     Sizes: at most two primary elements per code point (the expansions),
+     one secondary per code point plus marks folded into their base, and
+     one tertiary per primary cluster, so each buffer holds the code
+     point count doubled is enough and the tails are cut at the end. */
+  private static int[][] levels(String s) {
+    int n = s.length()
+    int cap = s.codePointCount(0, n) * 2 + 2
+    int[] prim = new int[cap]
+    int[] sec = new int[cap]
+    int[] tert = new int[cap]
+    int np = 0
+    int ns = 0
+    int nt = 0
+    int[] marks = new int[8]
+    int i = 0
+    while (i < n) {
+      int cp = s.codePointAt(i)
+      int width = Character.charCount(cp)
+      int j = i + width
+      int markCount = 0
+      while (j < n) {
+        int m = s.codePointAt(j)
+        if (!isMark(m)) {
+          break
+        }
+        if (markCount < marks.length) {
+          marks[markCount] = m
+        }
+        markCount = markCount + 1
+        j = j + Character.charCount(m)
+      }
+      if (isMark(cp)) {
+        /* A combining mark with no base of its own: no primary or tertiary
+           weight, and its accent weight alone. The marks after it are not
+           folded in -- each stands as its own cluster here. */
+        sec[ns] = markWeight(cp)
+        ns = ns + 1
+        i = i + width
+        continue
+      }
+      if (isVariable(cp)) {
+        /* Space and the dashes: skipped at the primary level, counted at
+           the secondary, space before hyphen before the other dashes. */
+        sec[ns] = cp == 0x20 ? 1 : cp == 0x2D ? 2 : 3
+        ns = ns + 1
+        tert[nt] = cp
+        nt = nt + 1
+        i = j
+        continue
+      }
+      int[] fold = foldOf(cp)
+      if (fold != null && fold[0] == 3) {
+        /* An expanding letter: two primary elements and two zero accents,
+           but a single tertiary weight above both cases of the expansion. */
+        prim[np] = fold[1]
+        np = np + 1
+        prim[np] = fold[2]
+        np = np + 1
+        sec[ns] = 0
+        ns = ns + 1
+        sec[ns] = 0
+        ns = ns + 1
+        tert[nt] = Character.isUpperCase(cp) ? 0x50 : 0x40
+        nt = nt + 1
+        i = j
+        continue
+      }
+      if (fold != null) {
+        prim[np] = fold[1]
+        np = np + 1
+        sec[ns] = accentOf(fold[3], marks, markCount)
+        ns = ns + 1
+        tert[nt] = fold[4]
+        nt = nt + 1
+        i = j
+        continue
+      }
+      if (Character.isLetter(cp) || Character.isDigit(cp) || Character.getType(cp) == Character.LETTER_NUMBER || Character.getType(cp) == Character.OTHER_NUMBER) {
+        prim[np] = Character.toLowerCase(cp) * 16
+        np = np + 1
+        sec[ns] = accentOf(0, marks, markCount)
+        ns = ns + 1
+        tert[nt] = caseWeight(cp)
+        nt = nt + 1
+        i = j
+        continue
+      }
+      /* Everything else -- punctuation, symbols, controls: a primary
+         weight of its own code point, which puts punctuation below the
+         letters, as the root collator does. */
+      prim[np] = cp * 16
+      np = np + 1
+      sec[ns] = 0
+      ns = ns + 1
+      tert[nt] = cp
+      nt = nt + 1
+      i = j
+    }
+    return new int[][] { trim(prim, np), trim(sec, ns), trim(tert, nt) }
+  }
+
+  private static int[] trim(int[] a, int count) {
+    int[] out = new int[count]
+    for (int i = 0 : i < count : i++) {
+      out[i] = a[i]
+    }
+    return out
+  }
+
+  /* The accent weight of a cluster: its own mark folded with each
+     combining mark that follows it, each step shifting the weights already
+     collected up, so "a" + acute + grave sorts after plain acute. */
+  private static int accentOf(int own, int[] marks, int markCount) {
+    int v = own
+    for (int i = 0 : i < markCount : i++) {
+      if (i >= 8) {
+        break
+      }
+      int w = markWeight(marks[i])
+      v = v == 0 ? w : v * 32 + w
+    }
+    return v
+  }
+
+  private static boolean isMark(int cp) {
+    int t = Character.getType(cp)
+    return t == Character.NON_SPACING_MARK || t == Character.ENCLOSING_MARK || t == Character.COMBINING_SPACING_MARK
+  }
+
+  private static boolean isVariable(int cp) {
+    if (cp == 0x2D || cp == 0x2010 || cp == 0x2011 || cp == 0x2012 || cp == 0x2013 || cp == 0x2014 || cp == 0x2015 || cp == 0x2212) {
+      return true
+    }
+    return cp == 0xA0 || Character.isWhitespace(cp)
+  }
+
+  private static int caseWeight(int cp) {
+    if (Character.isUpperCase(cp)) {
+      return 0x20
+    }
+    if (Character.isTitleCase(cp)) {
+      return 0x30
+    }
+    return 0x10
+  }
+
+  /* The JDK root collator's secondary order for combining marks, read out
+     of OpenJDK 21 by comparing "a" + mark against "a" + mark at SECONDARY
+     strength. Marks outside the list share the last weight. */
+  private static int markWeight(int cp) {
+    if (cp == 0x0301) return 1
+    if (cp == 0x0300) return 2
+    if (cp == 0x0306) return 3
+    if (cp == 0x0302) return 4
+    if (cp == 0x030C) return 5
+    if (cp == 0x030A) return 6
+    if (cp == 0x0308) return 7
+    if (cp == 0x030B) return 8
+    if (cp == 0x0303) return 9
+    if (cp == 0x0307) return 10
+    if (cp == 0x0304) return 11
+    if (cp == 0x0327) return 12
+    if (cp == 0x0328) return 13
+    if (cp == 0x0332) return 14
+    if (cp == 0x0313) return 15
+    if (cp == 0x0343) return 16
+    if (cp == 0x0314) return 17
+    if (cp == 0x0331) return 18
+    if (cp == 0x0338) return 19
+    if (cp == 0x0342) return 20
+    if (cp == 0x0344) return 21
+    return 22
+  }
+
+  /* ------------------------------------------------------------ the table */
+
+  /* One row per accent, in ascending secondary weight: the lower-case
+     letters that decompose to a base letter plus this mark, and the base
+     letter for each, in the same order. Derived from the Unicode
+     canonical decompositions of Latin-1 and Latin Extended-A at authoring
+     time; the test beside this file checks every letter in the range
+     against the JDK. */
+  private static final String[] ACCENT_LETTERS = {
+    "\u00e1\u00e9\u00ed\u00f3\u00fa\u00fd\u0107\u013a\u0144\u0155\u015b\u017a",
+    "\u00e0\u00e8\u00ec\u00f2\u00f9",
+    "\u0103\u0115\u011f\u012d\u014f\u016d",
+    "\u00e2\u00ea\u00ee\u00f4\u00fb\u0109\u011d\u0125\u0135\u015d\u0175\u0177",
+    "\u010d\u010f\u011b\u013e\u0148\u0159\u0161\u0165\u017e",
+    "\u00e5\u016f",
+    "\u00e4\u00eb\u00ef\u00f6\u00fc\u00ff",
+    "\u0151\u0171",
+    "\u00e3\u00f1\u00f5\u0129\u0169",
+    "\u010b\u0117\u0121\u017c",
+    "\u0101\u0113\u012b\u014d\u016b",
+    "\u00e7\u0123\u0137\u013c\u0146\u0157\u015f\u0163",
+    "\u0105\u0119\u012f\u0173"
+  }
+  private static final String[] ACCENT_BASES = {
+    "aeiouyclnrsz",
+    "aeiou",
+    "aegiou",
+    "aeioucghjswy",
+    "cdelnrstz",
+    "au",
+    "aeiouy",
+    "ou",
+    "anoiu",
+    "cegz",
+    "aeiou",
+    "cgklnrst",
+    "aeiu"
+  }
+
+  /* foldOf(cp) answers null, or a five-element row:
+       kind 1: an accented letter -- primary base*16, accent weight, case
+       kind 2: a special letter with no decomposition -- primary weight
+               just after its base, accent 0, case
+       kind 3: an expanding letter -- the two primary letters, both
+               accents 0, case unused (the caller weights it above case)
+     Upper-case letters fold through the row of their lower-case pair,
+     which in Latin-1 is cp+32 and in Latin Extended-A is cp+1. */
+  private static int[] foldOf(int cp) {
+    int[] e = expansionOf(cp)
+    if (e != null) {
+      return e
+    }
+    int sp = specialPrimary(cp)
+    if (sp >= 0) {
+      return new int[] { 2, sp, 0, 0, caseWeight(cp) }
+    }
+    if (cp == 0x130) {
+      return new int[] { 1, (int) 'i' * 16, 0, 10, caseWeight(cp) }
+    }
+    if (cp == 0x178) {
+      return new int[] { 1, (int) 'y' * 16, 0, 7, caseWeight(cp) }
+    }
+    int[] row = accentRow(cp)
+    if (row != null) {
+      row[4] = caseWeight(cp)
+      return row
+    }
+    row = accentRow(cp + 1)
+    if (row != null) {
+      row[4] = caseWeight(cp)
+      return row
+    }
+    row = accentRow(cp + 32)
+    if (row != null) {
+      row[4] = caseWeight(cp)
+      return row
+    }
+    return null
+  }
+
+  private static int[] accentRow(int cp) {
+    for (int g = 0 : g < ACCENT_LETTERS.length : g++) {
+      String letters = ACCENT_LETTERS[g]
+      for (int i = 0 : i < letters.length() : i++) {
+        if ((int) letters.charAt(i) == cp) {
+          return new int[] { 1, (int) ACCENT_BASES[g].charAt(i) * 16, 0, g + 1, 0x10 }
+        }
+      }
+    }
+    return null
+  }
+
+  private static int[] expansionOf(int cp) {
+    if (cp == 0xDF) return new int[] { 3, (int) 's' * 16, (int) 's' * 16, 0, 0 }
+    if (cp == 0xC6 || cp == 0xE6) return new int[] { 3, (int) 'a' * 16, (int) 'e' * 16, 0, 0 }
+    if (cp == 0x152 || cp == 0x153) return new int[] { 3, (int) 'o' * 16, (int) 'e' * 16, 0, 0 }
+    if (cp == 0xDE || cp == 0xFE) return new int[] { 3, (int) 't' * 16, (int) 'h' * 16, 0, 0 }
+    return null
+  }
+
+  /* The primary weight of a letter with no canonical decomposition.
+     In the JDK's root collator these sit past 'z', in code point order,
+     the upper-case forms in a block below the lower-case ones: Ø sorts
+     before ø, and both sort after z. Two blocks encode that -- upper
+     case at 0x8000, the rest at 0x10000, code point scaled inside each --
+     which keeps a special letter after its base letter too. -1 when cp
+     is not such a letter. */
+  private static int specialPrimary(int cp) {
+    if (cp == 0xD0 || cp == 0xF0) {
+      return (int) 'd' * 16 + 8
+    }
+    if (!isSpecialLetter(cp)) {
+      return -1
+    }
+    if (Character.isUpperCase(cp)) {
+      return 0x8000 + cp * 16
+    }
+    return 0x10000 + cp * 16
+  }
+
+  private static boolean isSpecialLetter(int cp) {
+    if (cp == 0xD0 || cp == 0xF0 || cp == 0x110 || cp == 0x111) return true
+    if (cp == 0xD8 || cp == 0xF8) return true
+    if (cp == 0x126 || cp == 0x127) return true
+    if (cp == 0x131 || cp == 0x132 || cp == 0x133) return true
+    if (cp == 0x138) return true
+    if (cp == 0x13F || cp == 0x140 || cp == 0x141 || cp == 0x142) return true
+    if (cp == 0x149 || cp == 0x14A || cp == 0x14B) return true
+    if (cp == 0x166 || cp == 0x167) return true
+    if (cp == 0x17F || cp == 0x1E9E) return true
+    return false
+  }
+}
+
+/* The sort key a Collator computes for one string. Java's keys are opaque
+   byte strings; this one keeps the string and its collator and compares
+   through them, so compareTo answers what the JDK's key comparison
+   answers without inventing a byte format two collators could disagree
+   about. Keys from different collators are not interchangeable here --
+   the JDK's compareTo on a foreign key is unspecified too. */
+class CollationKey extends Object implements Comparable<CollationKey> {
+  private String source
+  private Collator owner
+
+  CollationKey(String source, Collator owner) {
+    this.source = source
+    this.owner = owner
+  }
+
+  public String getSourceString() {
+    return source
+  }
+
+  public int compareTo(CollationKey other) {
+    return owner.compare(source, other.source)
+  }
+
+  public boolean equals(Object o) {
+    if (!(o instanceof CollationKey)) {
+      return false
+    }
+    CollationKey k = (CollationKey) o
+    return source.equals(k.source) && owner.equals(k.owner)
+  }
+
+  public int hashCode() {
+    return source.hashCode() ^ owner.hashCode()
+  }
+
+  public String toString() {
+    return source
+  }
+}

@@ -1,0 +1,280 @@
+package teyru
+
+/* java.util.ResourceBundle and java.util.MissingResourceException, loading
+   .properties files.
+
+   A bundle here is a table, not a class hierarchy. The JDK's ResourceBundle
+   is abstract: PropertyResourceBundle parses a .properties stream into a
+   table, ListResourceBundle wraps a String[][] a subclass returns from
+   getContents(), and both inherit getString/getObject walking a parent chain
+   through handleGetObject. This library has the first of those and the walk:
+
+     - getBundle(baseName[, locale]) looks for `<base>_<lang>_<country>.properties`
+       (a '.' in the base name is a directory separator, as in a package name)
+       on the filesystem relative to the working directory -- the classpath of
+       a JVM program, the current directory of a Teyru one -- and parses it
+       with Properties.load(InputStream), which is the JDK's ISO-8859-1 reader
+       with unicode escapes.
+     - The candidate chain is the JDK's: trimmed forms of the requested locale
+       (lang_country_variant, lang_country, lang), then trimmed forms of the
+       default locale when it differs, then the root bundle (`<base>.properties`).
+       Every candidate that exists becomes one link of a parent chain, first
+       found first, so a key missing from de_DE is answered by de, by the
+       default locale's bundle, and only then by the root -- which is why a
+       program that gets `getBundle("msgs", fr_FR)` on an en_US machine reads
+       the en bundle, exactly as the JDK program does.
+     - getString casts handleGetObject's answer to String, getStringArray
+       casts it to String[] -- so for a properties bundle, whose values are
+       Strings, getStringArray throws ClassCastException, as it does in the
+       JDK; only a subclass whose handleGetObject returns a String[] (the
+       ListResourceBundle shape) can answer it.
+     - handleGetObject(key) is the override point, as in the JDK: it answers
+       this bundle's own table (or null) here, and a subclass that overrides
+       it gets its answers through getString/getObject/getStringArray and the
+       parent walk for free. A subclass that conjures keys its table does not
+       have must also override getKeys/containsKey, again as in the JDK, whose
+       default getKeys enumerates table keys up the parent chain.
+
+   Deviations from the JDK, each visible only where named:
+
+   - Only .properties bundles are loaded. The JDK also tries a compiled
+     <base>_<locale> class (ListResourceBundle); there is no classloading of
+     bundle classes here, and a base name that names only such a class is
+     "can't find bundle".
+   - The JDK searches the classpath (and, through a caller frame, the
+     caller's loader); this searches the working directory and nothing else.
+   - The missing-key message names java.util.PropertyResourceBundle because
+     getBundle here only ever builds properties bundles; a hand-made subclass
+     that throws through getObject gets that same name rather than its own.
+   - ResourceBundleControl (candidate-locale customization, TTL format
+     probes) is not present; the candidate list above is fixed.
+
+   Verified by tests/programs/t367_resourcebundle.teyru, whose twin is
+   t367_resourcebundle.java.ref run on OpenJDK 21: both write the same
+   properties files into the working directory, read them back through the
+   fallback chain, and clean up. */
+class MissingResourceException extends RuntimeException {
+  private final String bundleClassName
+  private final String resourceKey
+
+  public MissingResourceException(String message, String className, String key) {
+    super(message)
+    this.bundleClassName = className
+    this.resourceKey = key
+  }
+
+  /* The JDK's two-argument form: the key is the empty string. */
+  public MissingResourceException(String message, String className) {
+    super(message)
+    this.bundleClassName = className
+    this.resourceKey = ""
+  }
+
+  public String getClassName() {
+    return bundleClassName
+  }
+
+  public String getKey() {
+    return resourceKey
+  }
+}
+
+class ResourceBundle {
+  private final Locale bundleLocale
+  private final String baseName
+  private final HashMap<String, Object> table
+  private ResourceBundle parent
+
+  /* The constructor a subclass calls when it brings its own handleGetObject;
+     the loader below uses the four-argument form. */
+  protected ResourceBundle() {
+    this.bundleLocale = Locale.ROOT
+    this.baseName = ""
+    this.table = new HashMap<String, Object>()
+    this.parent = null
+  }
+
+  ResourceBundle(String baseName, Locale locale, HashMap<String, Object> table, ResourceBundle parent) {
+    this.bundleLocale = locale
+    this.baseName = baseName
+    this.table = table
+    this.parent = parent
+  }
+
+  public static ResourceBundle getBundle(String baseName) {
+    return getBundle(baseName, Locale.getDefault())
+  }
+
+  public static ResourceBundle getBundle(String baseName, Locale locale) {
+    if (baseName == null) {
+      throw new NullPointerException("baseName")
+    }
+    if (locale == null) {
+      throw new NullPointerException("locale")
+    }
+    List<Locale> candidates = candidateLocales(locale)
+    /* Load every candidate that exists and link them first-found first, so
+       the returned bundle's parent is the next candidate bundle -- the
+       chain getString walks. No candidate at all is the JDK's missing-bundle
+       exception, whose className is baseName + "_" + locale. */
+    ResourceBundle first = null
+    ResourceBundle last = null
+    for (int i = 0; i < candidates.size(); i++) {
+      ResourceBundle b = load(baseName, candidates.get(i))
+      if (b == null) {
+        continue
+      }
+      if (first == null) {
+        first = b
+      } else {
+        last.parent = b
+      }
+      last = b
+    }
+    if (first == null) {
+      throw new MissingResourceException("Can't find bundle for base name " + baseName + ", locale " + locale,
+        baseName + "_" + locale, "")
+    }
+    return first
+  }
+
+  private static List<Locale> candidateLocales(Locale requested) {
+    List<Locale> out = new ArrayList<Locale>()
+    addTrimmed(out, requested)
+    Locale dflt = Locale.getDefault()
+    if (!dflt.equals(requested)) {
+      addTrimmed(out, dflt)
+    }
+    addCandidate(out, Locale.ROOT)
+    return out
+  }
+
+  /* lang_country_variant, lang_country, lang -- each only when the part it
+     needs is there, so en_US adds two and ROOT adds none (the root candidate
+     is appended unconditionally by the caller). */
+  private static void addTrimmed(List<Locale> out, Locale loc) {
+    if (loc.variant.length() > 0) {
+      addCandidate(out, new Locale(loc.language, loc.country, loc.variant))
+    }
+    if (loc.country.length() > 0) {
+      addCandidate(out, new Locale(loc.language, loc.country, ""))
+    }
+    if (loc.language.length() > 0) {
+      addCandidate(out, new Locale(loc.language, "", ""))
+    }
+  }
+
+  private static void addCandidate(List<Locale> out, Locale loc) {
+    for (int i = 0; i < out.size(); i++) {
+      if (out.get(i).equals(loc)) {
+        return
+      }
+    }
+    out.add(loc)
+  }
+
+  /* One candidate file, or null when it is not there. Reading it is
+     Properties.load over the raw bytes, which is the ISO-8859-1 reader the
+     JDK's PropertyResourceBundle uses. */
+  private static ResourceBundle load(String baseName, Locale candidate) {
+    String path = baseName.replace('.', '/')
+    String tag = tagOf(candidate)
+    if (tag.length() > 0) {
+      path = path + "_" + tag
+    }
+    path = path + ".properties"
+    if (!Files.exists(path)) {
+      return null
+    }
+    Properties p = new Properties()
+    p.load(new ByteArrayInputStream(Files.readAllBytes(path)))
+    HashMap<String, Object> table = new HashMap<String, Object>()
+    for (Object k : p.keySet()) {
+      String key = (String) k
+      table.put(key, p.get(key))
+    }
+    return new ResourceBundle(baseName, candidate, table, null)
+  }
+
+  /* The file-name tag for a candidate, built from its parts rather than
+     toString so an empty language with a country still names its bundle
+     (<base>__US is not it; <base>_US is, with the empty language dropped
+     the way the JDK drops it from the candidate name). */
+  private static String tagOf(Locale loc) {
+    String tag = loc.language
+    if (loc.country.length() > 0 || loc.variant.length() > 0) {
+      tag = tag + "_" + loc.country
+    }
+    if (loc.variant.length() > 0) {
+      tag = tag + "_" + loc.variant
+    }
+    if (tag.startsWith("_")) {
+      tag = tag.substring(1)
+    }
+    return tag
+  }
+
+  /* The override point: answer this bundle's own value for key, or null when
+     this bundle has none and the parent should be asked. */
+  protected Object handleGetObject(String key) {
+    return table.get(key)
+  }
+
+  public Object getObject(String key) {
+    Object value = handleGetObject(key)
+    if (value != null) {
+      return value
+    }
+    ResourceBundle p = parent
+    while (p != null) {
+      value = p.handleGetObject(key)
+      if (value != null) {
+        return value
+      }
+      p = p.parent
+    }
+    throw new MissingResourceException("Can't find resource for bundle java.util.PropertyResourceBundle, key " + key,
+      "java.util.PropertyResourceBundle", key)
+  }
+
+  public String getString(String key) {
+    return (String) getObject(key)
+  }
+
+  /* The cast is the JDK's: a properties value is a String, so this throws
+     ClassCastException for every key a .properties bundle holds. */
+  public String[] getStringArray(String key) {
+    return (String[]) getObject(key)
+  }
+
+  public boolean containsKey(String key) {
+    if (handleGetObject(key) != null) {
+      return true
+    }
+    ResourceBundle p = parent
+    while (p != null) {
+      if (p.handleGetObject(key) != null) {
+        return true
+      }
+      p = p.parent
+    }
+    return false
+  }
+
+  /* Every key this bundle and its parents hold, each once. */
+  public Enumeration<String> getKeys() {
+    Set<String> keys = new HashSet<String>()
+    ResourceBundle b = this
+    while (b != null) {
+      for (String k : b.table.keySet()) {
+        keys.add(k)
+      }
+      b = b.parent
+    }
+    return new SetEnumeration<String>(keys)
+  }
+
+  public Locale getLocale() {
+    return bundleLocale
+  }
+}

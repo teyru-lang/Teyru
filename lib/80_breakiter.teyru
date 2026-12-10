@@ -1,0 +1,597 @@
+package teyru
+
+/* java.text.BreakIterator: the boundary positions of characters, words and
+   sentences in a string, under simplified forms of the Unicode text
+   segmentation rules (UAX #29). The iterator walks a precomputed list of
+   boundary offsets, in UTF-16 code units as Java counts them, and the
+   three kinds differ only in how that list is built.
+
+   Character boundaries pair a base with what extends it: combining and
+   enclosing marks, emoji modifiers and variation selectors attach to the
+   preceding character, a carriage return and line feed stay together,
+   regional indicators pair up two by two, and an emoji ZWJ sequence (a
+   pictographic character, U+200D, another pictographic character) stays
+   whole. Hangul jamo sequences are not kept together. Every other code
+   point is its own segment.
+
+   Word boundaries treat letters and digits as one class, so "abc123" is
+   one word. Inside a word, the middle characters join the two sides:
+   '.' between two letters or two digits ("e.g.", "3.14") and before a
+   digit with no left operand (".5"), ',' between digits only ("1,000"
+   but "a,bc" breaks), the apostrophe and the hyphen and dashes between
+   two letters or, for the apostrophe, two digits ("don't", "o'clock",
+   "6'2", "word-word"), and '_' between letters or digits. A currency
+   symbol before a digit and '%' after one ("$5.00", "5%") stay with the
+   number. Everything else -- spaces, other punctuation, symbols -- is a
+   segment of its own per code point. The deviations from the JDK are
+   the ones the simplifications above name: ':' does not join ("12:30"
+   breaks either side of the colon), the middle dot and the curly
+   apostrophe do not join, and no language dictionary is consulted, so
+   the breaks stay the same in every locale.
+
+   Sentence boundaries follow terminal punctuation. A run of '.', '!' or
+   '?' (or the ellipsis character) ends a sentence, together with any
+   closing quotes or brackets attached to it and the spaces behind those:
+   "Wow!! Next." breaks after the spaces following "!!", and "First!Second"
+   breaks right after the '!'. One exception, matching the JDK: a single
+   '.' does not end a sentence when the next non-space character is a
+   lower-case letter or a digit, so "e.g. stuff here." and "I am here.
+   you there." are single sentences while "Mr. Smith went home." breaks
+   (the next word is capitalised). Newlines alone do not end sentences.
+
+   The locale argument is accepted and ignored -- the rules above are the
+   root ones -- and getAvailableLocales answers Locale's list, as Collator
+   does. getLineInstance is not provided: line breaking needs the
+   line-break class table, which is a data set of its own, and a stub that
+   returned word breaks would be worse than the compile error. The
+   CharacterIterator forms are provided for strings (see
+   StringCharacterIterator below); setText with a CharacterIterator that
+   is not one throws UnsupportedOperationException.
+
+   Cross-checked against OpenJDK 21.0.11+10 on the corpus in t370_breakiter,
+   which is chosen where these rules and the JDK's agree; the header above
+   is the list of places they are known not to. */
+abstract class BreakIterator extends Object {
+  public static final int DONE = -1
+
+  static final int KIND_CHARACTER = 1
+  static final int KIND_WORD = 2
+  static final int KIND_SENTENCE = 3
+
+  protected String text = ""
+  protected int[] bounds = new int[] { 0 }
+  protected int pos = 0
+  protected int kind = KIND_CHARACTER
+
+  protected BreakIterator() {}
+
+  public static BreakIterator getCharacterInstance() {
+    return getCharacterInstance(Locale.getDefault())
+  }
+
+  public static BreakIterator getCharacterInstance(Locale locale) {
+    return make(KIND_CHARACTER, locale)
+  }
+
+  public static BreakIterator getWordInstance() {
+    return getWordInstance(Locale.getDefault())
+  }
+
+  public static BreakIterator getWordInstance(Locale locale) {
+    return make(KIND_WORD, locale)
+  }
+
+  public static BreakIterator getSentenceInstance() {
+    return getSentenceInstance(Locale.getDefault())
+  }
+
+  public static BreakIterator getSentenceInstance(Locale locale) {
+    return make(KIND_SENTENCE, locale)
+  }
+
+  private static BreakIterator make(int kind, Locale locale) {
+    if (locale == null) {
+      throw new NullPointerException("locale")
+    }
+    SimpleBreakIterator it = new SimpleBreakIterator()
+    it.kind = kind
+    return it
+  }
+
+  public static Locale[] getAvailableLocales() {
+    return Locale.getAvailableLocales()
+  }
+
+  public void setText(String newText) {
+    if (newText == null) {
+      throw new NullPointerException("text")
+    }
+    text = newText
+    bounds = computeBounds(text, kind)
+    pos = 0
+  }
+
+  public void setText(CharacterIterator it) {
+    if (it instanceof StringCharacterIterator) {
+      setText(((StringCharacterIterator) it).textString())
+      return
+    }
+    throw new UnsupportedOperationException("setText requires a StringCharacterIterator")
+  }
+
+  public CharacterIterator getText() {
+    return new StringCharacterIterator(text, bounds[pos])
+  }
+
+  public Object clone() {
+    SimpleBreakIterator copy = new SimpleBreakIterator()
+    copy.kind = kind
+    copy.setText(text)
+    copy.pos = pos
+    return copy
+  }
+
+  public int first() {
+    pos = 0
+    return bounds[0]
+  }
+
+  public int last() {
+    pos = bounds.length - 1
+    return bounds[pos]
+  }
+
+  public int next() {
+    if (pos + 1 < bounds.length) {
+      pos = pos + 1
+      return bounds[pos]
+    }
+    return DONE
+  }
+
+  public int next(int n) {
+    if (n == 0) {
+      return bounds[pos]
+    }
+    if (n < 0) {
+      for (int i = 0 : i < -n : i++) {
+        int r = previous()
+        if (r == DONE) {
+          return DONE
+        }
+      }
+      return bounds[pos]
+    }
+    for (int i = 0 : i < n : i++) {
+      int r = next()
+      if (r == DONE) {
+        return DONE
+      }
+    }
+    return bounds[pos]
+  }
+
+  public int previous() {
+    if (pos > 0) {
+      pos = pos - 1
+      return bounds[pos]
+    }
+    return DONE
+  }
+
+  public int following(int offset) {
+    checkOffset(offset)
+    for (int i = 0 : i < bounds.length : i++) {
+      if (bounds[i] > offset) {
+        pos = i
+        return bounds[i]
+      }
+    }
+    pos = bounds.length - 1
+    return DONE
+  }
+
+  public int preceding(int offset) {
+    checkOffset(offset)
+    for (int i = bounds.length - 1 : i >= 0 : i--) {
+      if (bounds[i] < offset) {
+        pos = i
+        return bounds[i]
+      }
+    }
+    pos = 0
+    return DONE
+  }
+
+  public boolean isBoundary(int offset) {
+    checkOffset(offset)
+    for (int i = 0 : i < bounds.length : i++) {
+      if (bounds[i] == offset) {
+        return true
+      }
+    }
+    return false
+  }
+
+  public int current() {
+    return bounds[pos]
+  }
+
+  private void checkOffset(int offset) {
+    if (offset < 0 || offset > text.length()) {
+      throw new IllegalArgumentException("offset out of bounds")
+    }
+  }
+
+  /* -------------------------------------------------------- boundaries */
+
+  private static int[] computeBounds(String s, int kind) {
+    int[] cps = codePoints(s)
+    int[] offs = new int[cps.length + 1]
+    int at = 0
+    for (int i = 0 : i < cps.length : i++) {
+      offs[i] = at
+      at = at + Character.charCount(cps[i])
+    }
+    offs[cps.length] = at
+    if (kind == KIND_CHARACTER) {
+      return charBounds(cps, offs)
+    }
+    if (kind == KIND_WORD) {
+      return wordBounds(cps, offs)
+    }
+    return sentenceBounds(cps, offs)
+  }
+
+  private static int[] codePoints(String s) {
+    int n = s.length()
+    int[] tmp = new int[s.codePointCount(0, n) + 1]
+    int count = 0
+    int i = 0
+    while (i < n) {
+      int cp = s.codePointAt(i)
+      tmp[count] = cp
+      count = count + 1
+      i = i + Character.charCount(cp)
+    }
+    int[] out = new int[count]
+    for (int k = 0 : k < count : k++) {
+      out[k] = tmp[k]
+    }
+    return out
+  }
+
+  private static boolean isMark(int cp) {
+    int t = Character.getType(cp)
+    return t == Character.NON_SPACING_MARK || t == Character.ENCLOSING_MARK || t == Character.COMBINING_SPACING_MARK
+  }
+
+  /* A growing list of boundary offsets, as an int array with a count the
+     caller trims -- the buffers are sized by the code point count, never
+     grown char by char in the inner loops. */
+  private static int[] charBounds(int[] cps, int[] offs) {
+    int[] out = new int[cps.length + 2]
+    int count = 0
+    out[count] = 0
+    count = count + 1
+    for (int i = 1 : i < cps.length : i++) {
+      if (!charBreakBefore(cps, i)) {
+        continue
+      }
+      out[count] = offs[i]
+      count = count + 1
+    }
+    if (out[count - 1] != offs[cps.length]) {
+      out[count] = offs[cps.length]
+      count = count + 1
+    }
+    return trimmed(out, count)
+  }
+
+  private static boolean charBreakBefore(int[] cps, int i) {
+    int prev = cps[i - 1]
+    int cur = cps[i]
+    if (prev == 0x0D && cur == 0x0A) {
+      return false
+    }
+    if (isMark(cur)) {
+      return false
+    }
+    if (cur >= 0x1F3FB && cur <= 0x1F3FF) {
+      return false
+    }
+    if (cur == 0x200D) {
+      return false
+    }
+    if (prev == 0x200D && i >= 2 && isPictographic(cps[i - 2]) && isPictographic(cur)) {
+      return false
+    }
+    if (cur >= 0x1F1E6 && cur <= 0x1F1FF && prev >= 0x1F1E6 && prev <= 0x1F1FF) {
+      /* Count the regional indicators ending at prev: cur joins them
+         when that count is odd, making cur the second half of a pair. */
+      int run = 0
+      for (int k = i - 1 : k >= 0 && cps[k] >= 0x1F1E6 && cps[k] <= 0x1F1FF : k--) {
+        run = run + 1
+      }
+      return run % 2 == 0
+    }
+    return true
+  }
+
+  private static boolean isPictographic(int cp) {
+    if (cp >= 0x1F000 && cp <= 0x1FAFF) {
+      return true
+    }
+    if (cp >= 0x2600 && cp <= 0x27BF) {
+      return true
+    }
+    if (cp >= 0x2300 && cp <= 0x23FF) {
+      return true
+    }
+    return cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 || cp == 0x3030 || cp == 0x303D || cp == 0x3297 || cp == 0x3299
+  }
+
+  /* Word classes: 1 letter, 2 digit, 0 anything else. */
+
+  private static int wordClass(int cp) {
+    if (Character.isDigit(cp)) {
+      return 2
+    }
+    if (Character.isLetter(cp) || Character.getType(cp) == Character.LETTER_NUMBER || Character.getType(cp) == Character.OTHER_NUMBER) {
+      return 1
+    }
+    return 0
+  }
+
+  private static int[] wordBounds(int[] cps, int[] offs) {
+    int[] out = new int[cps.length + 2]
+    int count = 0
+    out[count] = 0
+    count = count + 1
+    for (int i = 1 : i < cps.length : i++) {
+      if (wordBreakBetween(cps, i)) {
+        out[count] = offs[i]
+        count = count + 1
+      }
+    }
+    if (out[count - 1] != offs[cps.length]) {
+      out[count] = offs[cps.length]
+      count = count + 1
+    }
+    return trimmed(out, count)
+  }
+
+  private static boolean wordBreakBetween(int[] cps, int i) {
+    int cur = cps[i]
+    if (isMark(cur)) {
+      return false
+    }
+    /* The effective previous character: combining marks belong to the
+       character before them, so "a" + acute + "b" is still letter-letter
+       at the break in front of b. */
+    int p = i - 1
+    while (p > 0 && isMark(cps[p])) {
+      p = p - 1
+    }
+    int prev = cps[p]
+    int pc = wordClass(prev)
+    int cc = wordClass(cur)
+    if (pc != 0 && cc != 0) {
+      return false
+    }
+    if (prev == 0x2E && cc == 2) {
+      return false
+    }
+    if (cc != 0 && p >= 1 && midJoins(cps[p - 1], prev, cur)) {
+      return false
+    }
+    if (pc != 0 && i + 1 < cps.length && midJoins(prev, cur, cps[i + 1])) {
+      return false
+    }
+    if (Character.getType(prev) == Character.CURRENCY_SYMBOL && cc == 2) {
+      return false
+    }
+    if (pc == 2 && cur == 0x25) {
+      return false
+    }
+    return true
+  }
+
+  /* Whether the middle character joins its two neighbours into one word:
+     the rules differ per character, see the header. */
+  private static boolean midJoins(int left, int mid, int right) {
+    int lc = wordClass(left)
+    int rc = wordClass(right)
+    if (mid == 0x2E) {
+      return lc != 0 && lc == rc
+    }
+    if (mid == 0x2C) {
+      return lc == 2 && rc == 2
+    }
+    if (mid == 0x27) {
+      return lc != 0 && lc == rc
+    }
+    if (mid == 0x2D || mid == 0x2010 || mid == 0x2011 || mid == 0x2013 || mid == 0x2014) {
+      return lc == 1 && rc == 1
+    }
+    if (mid == 0x5F) {
+      return lc != 0 && rc != 0
+    }
+    return false
+  }
+
+  private static boolean isSentenceTerminal(int cp) {
+    return cp == 0x2E || cp == 0x21 || cp == 0x3F || cp == 0x2026
+  }
+
+  private static boolean isCloser(int cp) {
+    return cp == 0x22 || cp == 0x27 || cp == 0x29 || cp == 0x5D || cp == 0x7D || cp == 0x2019 || cp == 0x201D || cp == 0xBB || cp == 0x3009 || cp == 0x300B
+  }
+
+  private static boolean isOpener(int cp) {
+    return cp == 0x22 || cp == 0x27 || cp == 0x2018 || cp == 0x201C || cp == 0xAB
+  }
+
+  private static boolean isSentenceSpace(int cp) {
+    return cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D
+  }
+
+  private static int[] sentenceBounds(int[] cps, int[] offs) {
+    int n = cps.length
+    int[] out = new int[n + 2]
+    int count = 0
+    out[count] = 0
+    count = count + 1
+    int i = 0
+    while (i < n) {
+      if (!isSentenceTerminal(cps[i])) {
+        i = i + 1
+        continue
+      }
+      int runStart = i
+      while (i < n && isSentenceTerminal(cps[i])) {
+        i = i + 1
+      }
+      boolean singleDot = i - runStart == 1 && cps[runStart] == 0x2E
+      int p = i
+      while (p < n && isCloser(cps[p])) {
+        p = p + 1
+      }
+      int q = p
+      while (q < n && isSentenceSpace(cps[q])) {
+        q = q + 1
+      }
+      if (singleDot) {
+        int r = q
+        while (r < n && isOpener(cps[r])) {
+          r = r + 1
+        }
+        if (r < n && (Character.isLowerCase(cps[r]) || Character.isDigit(cps[r]))) {
+          continue
+        }
+      }
+      int cand = offs[q]
+      if (cand > out[count - 1]) {
+        out[count] = cand
+        count = count + 1
+      }
+    }
+    if (out[count - 1] != offs[n]) {
+      out[count] = offs[n]
+      count = count + 1
+    }
+    return trimmed(out, count)
+  }
+
+  private static int[] trimmed(int[] a, int count) {
+    int[] out = new int[count]
+    for (int i = 0 : i < count : i++) {
+      out[i] = a[i]
+    }
+    return out
+  }
+}
+
+/* The one concrete BreakIterator: the boundary list is computed by the
+   base class from the kind recorded here. */
+class SimpleBreakIterator extends BreakIterator {
+  SimpleBreakIterator() {
+    super()
+  }
+}
+
+/* A CharacterIterator over a String: the text a BreakIterator was set
+   from, with a cursor. Only the string form exists, which is why
+   BreakIterator.setText(CharacterIterator) accepts only this class. */
+interface CharacterIterator {
+  int getBeginIndex()
+  int getEndIndex()
+  int getIndex()
+  char first()
+  char last()
+  char next()
+  char previous()
+  char setIndex(int position)
+  char current()
+}
+
+class StringCharacterIterator extends Object implements CharacterIterator {
+  public static final char DONE = '\uFFFF'
+
+  private String text
+  private int pos
+
+  public StringCharacterIterator(String text) {
+    this(text, 0)
+  }
+
+  public StringCharacterIterator(String text, int pos) {
+    if (text == null) {
+      throw new NullPointerException("text")
+    }
+    this.text = text
+    setIndex(pos)
+  }
+
+  public String textString() {
+    return text
+  }
+
+  public int getBeginIndex() {
+    return 0
+  }
+
+  public int getEndIndex() {
+    return text.length()
+  }
+
+  public int getIndex() {
+    return pos
+  }
+
+  public char first() {
+    pos = 0
+    return current()
+  }
+
+  public char last() {
+    pos = text.length() == 0 ? 0 : text.length() - 1
+    return current()
+  }
+
+  public char next() {
+    if (pos < text.length() - 1) {
+      pos = pos + 1
+      return text.charAt(pos)
+    }
+    pos = text.length()
+    return DONE
+  }
+
+  public char previous() {
+    if (pos > 0) {
+      pos = pos - 1
+      return text.charAt(pos)
+    }
+    return DONE
+  }
+
+  public char setIndex(int position) {
+    if (position < 0 || position > text.length()) {
+      throw new IllegalArgumentException("offset out of bounds")
+    }
+    pos = position
+    return current()
+  }
+
+  public char current() {
+    if (pos < text.length()) {
+      return text.charAt(pos)
+    }
+    return DONE
+  }
+
+  public String toString() {
+    return text
+  }
+}

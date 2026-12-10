@@ -1,0 +1,646 @@
+package teyru
+
+// A small annotation-driven object/relational mapper over the JDBC subset
+// of lib/69_sql.teyru: a Teyru-shaped layer, not a JDK API, because the JDK
+// ships JDBC but no annotation entity mapping in its standard library, and
+// JPA's shape (entities, persistence contexts, transactions) is far more
+// than this layer is. A mapper is handed a Connection -- an ordinary one or
+// a pooled one from lib/72_pool.teyru, which is a Connection -- and it reads
+// the entity class with java.lang.reflect, the way Gson reads a class for
+// JSON (lib/27_json_binding.teyru): fields are made accessible, read and
+// written by Field, and the mapping is checked when the mapper is built,
+// not at the first statement.
+//
+//   @Table("people")   on the class: the table name. `name = "people"`
+//                      spells the same thing. Without @Table the table is
+//                      the class's simple name.
+//   @Id                on the one integer field that is the primary key.
+//                      It is an auto-generated rowid (an INTEGER PRIMARY
+//                      KEY column), returned by insert and written back
+//                      into the field.
+//   @Column("full_name") on a field: the column name. `name = "full_name"`
+//                      spells the same thing. Without it the column is the
+//                      field's own name.
+//
+// The limits are these, and they are the whole list:
+//
+//   - One @Id, of type int, long, Integer or Long. No composite keys, no
+//     assigned or natural keys, and no statement shape but the ones Mapper
+//     names: insert, update by id, delete by id, find by id, find all and
+//     findWhere with a caller-written WHERE condition whose parameters are
+//     bound, never spliced into the SQL text. An entity whose only field
+//     is its @Id has no column to persist and is refused when the mapper
+//     is built.
+//   - Column types are String (TEXT), int/long and their boxes (INTEGER),
+//     double and Double (REAL), boolean and Boolean (INTEGER 0/1) and an
+//     enum type (TEXT, the constant's name). A field of any other type is
+//     refused when the mapper is built, naming the field, as are a missing
+//     or duplicated @Id, a non-integer @Id, and a table or column name that
+//     is not a plain identifier -- names go into the SQL text, so they are
+//     checked rather than quoted.
+//   - No relations: no foreign keys, joins, collections or nested entities,
+//     and no inherited fields -- the fields of the entity class itself are
+//     the columns, static and transient fields aside.
+//   - An entity is built through its no-argument constructor when a row is
+//     read, so an entity without one cannot be read back.
+//   - createTable issues CREATE TABLE IF NOT EXISTS and nothing more: it
+//     does not alter a table that already exists, check its shape, or
+//     interact with migrations (lib/72_pool.teyru). Changing a mapping for
+//     a database that already holds the old table is the caller's SQL.
+//   - A SQL NULL read into a String, boxed or enum field stays null; read
+//     into a primitive field it is the primitive's zero value, because a
+//     primitive has no null to hold.
+//
+// tests/programs/t373_orm.teyru is the end-to-end check. There is no JDK
+// twin for it, so its .expected is hand-derived from the operations below,
+// the way t352_sqlite's is.
+
+// @Table names the table a class maps to, as @Table("people") or as
+// @Table(name = "people"); the two spellings are read the same way.
+@interface Table {
+  String value() default ""
+  String name() default ""
+}
+
+// @Id marks the one auto-generated integer primary-key field of an entity.
+@interface Id {}
+
+// @Column names the column a field maps to, as @Column("full_name") or as
+// @Column(name = "full_name"); the two spellings are read the same way.
+@interface Column {
+  String value() default ""
+  String name() default ""
+}
+
+// ---------------------------------------------------------------- Orm
+
+/* Orm is a connection plus the one entry point: forClass builds the Mapper
+   for an entity class, checking its mapping on the way. The type parameter
+   is the caller's, the way Gson's fromJson(json, Person.class) needs no
+   cast: `Mapper<Person> people = orm.forClass(Person.class)`. */
+class Orm {
+  private final Connection conn
+
+  public Orm(Connection conn) {
+    if (conn == null) {
+      throw new IllegalArgumentException("orm connection is null")
+    }
+    this.conn = conn
+  }
+
+  public < T > Mapper<T> forClass(Class type) {
+    return new Mapper<T>(conn, type)
+  }
+}
+
+// ---------------------------------------------------------------- Mapper
+
+/* Mapper<T> is one entity class bound to one table on one connection. The
+   mapping -- table, columns, the @Id field -- is read and checked in the
+   constructor, so a class that cannot be mapped is refused by forClass
+   with an IllegalArgumentException naming the field at fault, before any
+   SQL runs. */
+class Mapper<T> {
+  private final Connection conn
+  private final Class type
+  private final String table
+  private final Field[] fields
+  private final String[] columns
+  private final Field idField
+  private final String idColumn
+
+  public Mapper(Connection conn, Class type) {
+    if (conn == null) {
+      throw new IllegalArgumentException("mapper connection is null")
+    }
+    if (type == null) {
+      throw new IllegalArgumentException("entity class is null")
+    }
+    this.conn = conn
+    this.type = type
+    this.table = tableOf(type)
+
+    Field[] all = type.getDeclaredFields()
+    Field[] kept = new Field[all.length]
+    String[] keptCols = new String[all.length]
+    int keep = 0
+    Field foundId = null
+    String foundIdCol = null
+    for (int i = 0 : i < all.length : i++) {
+      Field f = all[i]
+      // A static field belongs to the class, a transient one is marked as
+      // not persisted, and a synthetic one (an inner class's enclosing
+      // instance) is the compiler's bookkeeping: none of them is a column,
+      // the same exclusions the JSON binding makes.
+      if (Modifier.isStatic(f.getModifiers()) || Modifier.isTransient(f.getModifiers())) {
+        continue
+      }
+      if (f.getName().indexOf("$") >= 0) {
+        continue
+      }
+      Class ft = f.getType()
+      if (!isSupported(ft)) {
+        throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+          " has unsupported type " + ft.getName() + " for ORM mapping (supported: String, int, long, double, boolean and enum types)")
+      }
+      String col = columnOf(f)
+      if (!isIdentifier(col)) {
+        throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+          " maps to '" + col + "', which is not a plain column name")
+      }
+      for (int k = 0 : k < keep : k++) {
+        if (keptCols[k].equals(col)) {
+          throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+            " and field '" + kept[k].getName() + "' both map to column '" + col + "'")
+        }
+      }
+      if (f.isAnnotationPresent(Id.class)) {
+        if (foundId != null) {
+          throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+            " is a second @Id; field '" + foundId.getName() + "' already is the @Id")
+        }
+        if (!isIdType(ft)) {
+          throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+            " is @Id but of type " + ft.getName() + "; the @Id must be int, long, Integer or Long")
+        }
+        foundId = f
+        foundIdCol = col
+      }
+      f.setAccessible(true)
+      kept[keep] = f
+      keptCols[keep] = col
+      keep = keep + 1
+    }
+    if (foundId == null) {
+      throw new IllegalArgumentException("no @Id field in " + type.getName() +
+        "; exactly one field must carry @Id")
+    }
+    int dataFields = 0
+    for (int i = 0 : i < keep : i++) {
+      if (!kept[i].getName().equals(foundId.getName())) {
+        dataFields = dataFields + 1
+      }
+    }
+    if (dataFields == 0) {
+      throw new IllegalArgumentException("entity " + type.getName() +
+        " has no mapped field besides its @Id field '" + foundId.getName() +
+        "'; an entity needs a column to persist")
+    }
+    Field[] mapped = new Field[keep]
+    String[] mappedCols = new String[keep]
+    for (int i = 0 : i < keep : i++) {
+      mapped[i] = kept[i]
+      mappedCols[i] = keptCols[i]
+    }
+    this.fields = mapped
+    this.columns = mappedCols
+    this.idField = foundId
+    this.idColumn = foundIdCol
+  }
+
+  // tableOf is the class's table: @Table's name when it gives one, else the
+  // class's simple name. A name that is not a plain identifier is refused
+  // naming the class, because it goes into the SQL text as it stands.
+  private static String tableOf(Class type) {
+    String named = ""
+    Annotation a = type.getAnnotation(Table.class)
+    if (a != null) {
+      if (a.has("name")) {
+        named = a.stringValue("name")
+      } else if (a.has("value")) {
+        named = a.stringValue("value")
+      }
+    }
+    String table = named.length() > 0 ? named : type.getSimpleName()
+    if (!isIdentifier(table)) {
+      throw new IllegalArgumentException("class " + type.getName() + " maps to table '" + table +
+        "', which is not a plain table name")
+    }
+    return table
+  }
+
+  // columnOf is a field's column: @Column's name when it gives one, else
+  // the field's own name.
+  private static String columnOf(Field f) {
+    Annotation a = f.getAnnotation(Column.class)
+    if (a != null) {
+      if (a.has("name")) {
+        String named = a.stringValue("name")
+        if (named.length() > 0) {
+          return named
+        }
+      } else if (a.has("value")) {
+        String named = a.stringValue("value")
+        if (named.length() > 0) {
+          return named
+        }
+      }
+    }
+    return f.getName()
+  }
+
+  private static boolean isSupported(Class t) {
+    return t.equals(String.class) ||
+      t.equals(int.class) || t.equals(Integer.class) ||
+      t.equals(long.class) || t.equals(Long.class) ||
+      t.equals(double.class) || t.equals(Double.class) ||
+      t.equals(boolean.class) || t.equals(Boolean.class) ||
+      t.isEnum()
+  }
+
+  private static boolean isIdType(Class t) {
+    return t.equals(int.class) || t.equals(Integer.class) ||
+      t.equals(long.class) || t.equals(Long.class)
+  }
+
+  private static boolean isBoxed(Class t) {
+    return t.equals(Integer.class) || t.equals(Long.class) ||
+      t.equals(Double.class) || t.equals(Boolean.class)
+  }
+
+  // isIdentifier is the only shape a table or column name may take: a
+  // letter or underscore, then letters, digits and underscores. A name
+  // outside it would have to be quoted to be safe, and a mapper that quotes
+  // whatever it is given is a mapper that splices whatever it is given.
+  private static boolean isIdentifier(String s) {
+    if (s == null || s.length() == 0) {
+      return false
+    }
+    for (int i = 0 : i < s.length() : i++) {
+      char c = s.charAt(i)
+      boolean letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+      boolean digit = c >= '0' && c <= '9'
+      if (!letter &&!(digit && i > 0)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  // sqlType is a field type's column type. The @Id column is written out
+  // separately in createTable, where INTEGER PRIMARY KEY is what makes
+  // SQLite assign the rowid.
+  private static String sqlType(Class t) {
+    if (t.equals(String.class) || t.isEnum()) {
+      return "TEXT"
+    }
+    if (t.equals(double.class) || t.equals(Double.class)) {
+      return "REAL"
+    }
+    return "INTEGER"
+  }
+
+  private boolean isId(Field f) {
+    return f.getName().equals(idField.getName())
+  }
+
+  // selectColumns is the mapped columns in declaration order, the list
+  // every read asks for by name, so a row is filled by column label and a
+  // table whose physical column order differs still reads correctly.
+  private String selectColumns() {
+    StringBuilder b = new StringBuilder()
+    for (int i = 0 : i < columns.length : i++) {
+      if (i > 0) {
+        b.append(", ")
+      }
+      b.append(columns[i])
+    }
+    return b.toString()
+  }
+
+  /* createTable makes the entity's table if it is not there: the @Id
+     column INTEGER PRIMARY KEY, which is SQLite's rowid alias and so the
+     column SQLite fills in when an insert leaves it out, and one column
+     per mapped field. An existing table is left exactly as it is --
+     IF NOT EXISTS -- whatever shape it has. */
+  public void createTable() {
+    StringBuilder b = new StringBuilder()
+    b.append("CREATE TABLE IF NOT EXISTS ")
+    b.append(table)
+    b.append(" (")
+    for (int i = 0 : i < fields.length : i++) {
+      if (i > 0) {
+        b.append(", ")
+      }
+      b.append(columns[i])
+      b.append(" ")
+      if (isId(fields[i])) {
+        b.append("INTEGER PRIMARY KEY")
+      } else {
+        b.append(sqlType(fields[i].getType()))
+      }
+    }
+    b.append(")")
+    Statement st = conn.createStatement()
+    st.executeUpdate(b.toString())
+    st.close()
+  }
+
+  /* insert writes the entity as a new row, without its @Id: SQLite assigns
+     the rowid, insert asks the connection for it (last_insert_rowid is
+     connection-scoped, and this mapper's statements all run on the one
+     connection it was built with), writes it back into the @Id field and
+     returns it. */
+  public long insert(T obj) {
+    if (obj == null) {
+      throw new IllegalArgumentException("cannot insert a null " + type.getName())
+    }
+    StringBuilder cols = new StringBuilder()
+    StringBuilder marks = new StringBuilder()
+    int at = 0
+    for (int i = 0 : i < fields.length : i++) {
+      if (isId(fields[i])) {
+        continue
+      }
+      if (at > 0) {
+        cols.append(", ")
+        marks.append(", ")
+      }
+      cols.append(columns[i])
+      marks.append("?")
+      at = at + 1
+    }
+    String sql = "INSERT INTO " + table + " (" + cols.toString() + ") VALUES (" + marks.toString() + ")"
+    PreparedStatement ps = conn.prepareStatement(sql)
+    at = 0
+    for (int i = 0 : i < fields.length : i++) {
+      if (isId(fields[i])) {
+        continue
+      }
+      at = at + 1
+      bindField(ps, at, fields[i], obj)
+    }
+    ps.executeUpdate()
+    ps.close()
+
+    Statement st = conn.createStatement()
+    ResultSet rs = st.executeQuery("SELECT last_insert_rowid()")
+    long generated = 0
+    if (rs.next()) {
+      generated = rs.getLong(1)
+    }
+    rs.close()
+    st.close()
+    writeId(obj, generated)
+    return generated
+  }
+
+  /* update writes every mapped non-@Id field of the entity back to the row
+     its @Id names, and answers how many rows it changed: 1 for a row that
+     is there, 0 for one that is not. */
+  public int update(T obj) {
+    if (obj == null) {
+      throw new IllegalArgumentException("cannot update a null " + type.getName())
+    }
+    StringBuilder sets = new StringBuilder()
+    int at = 0
+    for (int i = 0 : i < fields.length : i++) {
+      if (isId(fields[i])) {
+        continue
+      }
+      if (at > 0) {
+        sets.append(", ")
+      }
+      sets.append(columns[i])
+      sets.append(" = ?")
+      at = at + 1
+    }
+    String sql = "UPDATE " + table + " SET " + sets.toString() + " WHERE " + idColumn + " = ?"
+    PreparedStatement ps = conn.prepareStatement(sql)
+    at = 0
+    for (int i = 0 : i < fields.length : i++) {
+      if (isId(fields[i])) {
+        continue
+      }
+      at = at + 1
+      bindField(ps, at, fields[i], obj)
+    }
+    at = at + 1
+    ps.setLong(at, readId(obj))
+    int changed = ps.executeUpdate()
+    ps.close()
+    return changed
+  }
+
+  // deleteById removes the row with the given id and answers how many rows
+  // it removed: 1, or 0 when there was no such row.
+  public int deleteById(long id) {
+    PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE " + idColumn + " = ?")
+    ps.setLong(1, id)
+    int changed = ps.executeUpdate()
+    ps.close()
+    return changed
+  }
+
+  // findById reads the row with the given id as an entity, or null when
+  // there is no such row.
+  public T findById(long id) {
+    PreparedStatement ps = conn.prepareStatement("SELECT " + selectColumns() + " FROM " + table + " WHERE " + idColumn + " = ?")
+    ps.setLong(1, id)
+    ResultSet rs = ps.executeQuery()
+    T out = null
+    if (rs.next()) {
+      out = row(rs)
+    }
+    rs.close()
+    ps.close()
+    return out
+  }
+
+  // findAll reads every row, in @Id order.
+  public List<T> findAll() {
+    PreparedStatement ps = conn.prepareStatement("SELECT " + selectColumns() + " FROM " + table + " ORDER BY " + idColumn)
+    List<T> out = collect(ps)
+    return out
+  }
+
+  /* findWhere reads the rows matching a WHERE condition the caller writes:
+     the fragment is everything after WHERE -- "age > ?" -- or the same
+     condition with its WHERE spelled out, and the parameters are bound to
+     its ? placeholders in order, never spliced into the text. Results are
+     in @Id order. The condition is the caller's SQL, with a caller's
+     responsibility: this mapper checks that it is not empty and binds its
+     parameters, and SQLite judges the rest. */
+  public List<T> findWhere(String fragment, Object...params) {
+    if (fragment == null) {
+      throw new IllegalArgumentException("findWhere fragment is null for " + type.getName())
+    }
+    String where = fragment.trim()
+    if (where.length() == 0) {
+      throw new IllegalArgumentException("findWhere fragment is empty for " + type.getName())
+    }
+    if (where.startsWith("WHERE ")) {
+      where = where.substring(6)
+    } else if (where.startsWith("where ")) {
+      where = where.substring(6)
+    }
+    PreparedStatement ps = conn.prepareStatement("SELECT " + selectColumns() + " FROM " + table + " WHERE " + where + " ORDER BY " + idColumn)
+    for (int i = 0 : i < params.length : i++) {
+      bindParam(ps, i + 1, params[i])
+    }
+    return collect(ps)
+  }
+
+  // collect runs a prepared read to the end, closing both handles before
+  // it returns the entities it built.
+  private List<T> collect(PreparedStatement ps) {
+    ResultSet rs = ps.executeQuery()
+    ArrayList<T> out = new ArrayList<T>()
+    while (rs.next()) {
+      out.add(row(rs))
+    }
+    rs.close()
+    ps.close()
+    return out
+  }
+
+  private long readId(Object obj) {
+    Object v = idField.get(obj)
+    if (v == null) {
+      return 0
+    }
+    Class t = idField.getType()
+    if (t.equals(int.class) || t.equals(Integer.class)) {
+      return idField.getInt(obj)
+    }
+    return idField.getLong(obj)
+  }
+
+  private void writeId(Object obj, long id) {
+    Class t = idField.getType()
+    if (t.equals(int.class) || t.equals(Integer.class)) {
+      idField.setInt(obj, (int) id)
+    } else {
+      idField.setLong(obj, id)
+    }
+  }
+
+  // bindField binds one field of an entity to one placeholder, by the
+  // field's declared type: a null reference binds SQL NULL, a boolean
+  // binds 1 or 0, an enum binds its constant's name.
+  private void bindField(PreparedStatement ps, int index, Field f, Object obj) {
+    Object v = f.get(obj)
+    if (v == null) {
+      ps.setNull(index)
+      return
+    }
+    Class t = f.getType()
+    if (t.equals(String.class)) {
+      ps.setString(index, (String) v)
+    } else if (t.equals(int.class) || t.equals(Integer.class)) {
+      ps.setInt(index, f.getInt(obj))
+    } else if (t.equals(long.class) || t.equals(Long.class)) {
+      ps.setLong(index, f.getLong(obj))
+    } else if (t.equals(double.class) || t.equals(Double.class)) {
+      ps.setDouble(index, f.getDouble(obj))
+    } else if (t.equals(boolean.class) || t.equals(Boolean.class)) {
+      ps.setInt(index, f.getBoolean(obj) ? 1 : 0)
+    } else if (t.isEnum()) {
+      ps.setString(index, ((Enum) v).name())
+    } else {
+      // The constructor has already refused every other type, naming this
+      // field; this is the same refusal if a mapping ever reaches here.
+      throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+        " has unsupported type " + t.getName() + " for ORM mapping")
+    }
+  }
+
+  // bindParam binds one findWhere parameter by its boxed type, the way
+  // PreparedStatement.setObject does, with an enum bound by name. Anything
+  // else is refused by name rather than stringified into the query.
+  private static void bindParam(PreparedStatement ps, int index, Object v) {
+    if (v == null) {
+      ps.setNull(index)
+    } else if (v instanceof String) {
+      ps.setString(index, (String) v)
+    } else if (v instanceof Integer) {
+      ps.setInt(index, ((Integer) v).intValue())
+    } else if (v instanceof Long) {
+      ps.setLong(index, ((Long) v).longValue())
+    } else if (v instanceof Double) {
+      ps.setDouble(index, ((Double) v).doubleValue())
+    } else if (v instanceof Float) {
+      ps.setDouble(index, ((Float) v).doubleValue())
+    } else if (v instanceof Boolean) {
+      ps.setInt(index, ((Boolean) v).booleanValue() ? 1 : 0)
+    } else if (v instanceof Enum) {
+      ps.setString(index, ((Enum) v).name())
+    } else {
+      throw new IllegalArgumentException("unsupported findWhere parameter of type " + v.getClass().getName())
+    }
+  }
+
+  /* row builds one entity from the current result-set row: a fresh instance
+     through the no-argument constructor, then every field from its column,
+     read in the field's own type. A stored enum name with no matching
+     constant is refused naming the field, because the value in the
+     database is not a value of the entity's type. */
+  private T row(ResultSet rs) {
+    Object obj = null
+    try {
+      obj = type.newInstance()
+    } catch (RuntimeException ex) {
+      throw new IllegalArgumentException("cannot build a " + type.getName() +
+        " from a row; it needs a no-argument constructor: " + ex.getMessage())
+    }
+    for (int i = 0 : i < fields.length : i++) {
+      Field f = fields[i]
+      String col = columns[i]
+      Class t = f.getType()
+      if (t.equals(String.class)) {
+        f.set(obj, rs.getString(col))
+      } else if (t.equals(int.class) || t.equals(Integer.class)) {
+        int v = rs.getInt(col)
+        if (rs.wasNull() && isBoxed(t)) {
+          f.set(obj, null)
+        } else {
+          f.setInt(obj, v)
+        }
+      } else if (t.equals(long.class) || t.equals(Long.class)) {
+        long v = rs.getLong(col)
+        if (rs.wasNull() && isBoxed(t)) {
+          f.set(obj, null)
+        } else {
+          f.setLong(obj, v)
+        }
+      } else if (t.equals(double.class) || t.equals(Double.class)) {
+        double v = rs.getDouble(col)
+        if (rs.wasNull() && isBoxed(t)) {
+          f.set(obj, null)
+        } else {
+          f.setDouble(obj, v)
+        }
+      } else if (t.equals(boolean.class) || t.equals(Boolean.class)) {
+        long v = rs.getLong(col)
+        if (rs.wasNull() && isBoxed(t)) {
+          f.set(obj, null)
+        } else {
+          f.setBoolean(obj, v != 0)
+        }
+      } else if (t.isEnum()) {
+        String name = rs.getString(col)
+        if (name == null) {
+          f.set(obj, null)
+        } else {
+          f.set(obj, enumByName(f, t, name))
+        }
+      }
+    }
+    return (T) obj
+  }
+
+  // enumByName matches a stored name to its constant, the way the JSON
+  // binding matches a document string to a constant.
+  private Object enumByName(Field f, Class t, String name) {
+    Object[] all = t.getEnumConstants()
+    if (all != null) {
+      for (int i = 0 : i < all.length : i++) {
+        if (((Enum) all[i]).name().equals(name)) {
+          return all[i]
+        }
+      }
+    }
+    throw new IllegalArgumentException("field '" + f.getName() + "' of " + type.getName() +
+      ": no " + t.getName() + " constant named '" + name + "' for the stored value")
+  }
+}
