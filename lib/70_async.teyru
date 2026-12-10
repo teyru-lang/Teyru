@@ -1,0 +1,665 @@
+package teyru
+
+// java.nio.channels' asynchronous channels, over the blocking channels in
+// lib/51_nio.teyru and the executor in lib/37_executor.teyru. Java runs these
+// operations on a thread pool instead of the caller's thread, and either
+// hands the answer back through a Future or invokes a CompletionHandler on a
+// pool thread once the operation has really finished. Both forms are here and
+// they share one implementation per operation: the Future form is the task
+// itself, and the handler form runs the same task and dispatches its answer
+// or its failure to the handler, still on the pool thread that ran it.
+//
+// The waits are kernel waits, not spins. A file operation blocks its pool
+// thread in the pread/pwrite of lib/51, with no other work for that thread to
+// do meanwhile -- which is what the JDK does with a caller-supplied executor
+// too. A socket operation puts the blocking SocketChannel into blocking mode
+// and blocks its pool thread in the kernel call: a connect waits in connect(2),
+// a read waits for bytes or the end of the stream, and a write waits for room.
+// The cost of that honesty is one pool thread per operation in flight, so a
+// pool of one serializes its operations the way a single-thread executor
+// serializes any tasks; a selector loop would not, and this runtime's poller
+// is reserved for the Selector the caller drives.
+//
+// Where this differs from the JDK, and why:
+//
+//   - AsynchronousSocketChannel.open() has no AsynchronousChannelGroup here.
+//     The JDK's group is a selector thread with its own pool; this runtime has
+//     no channel group for a caller to supply, so open() makes a cached pool
+//     the channel owns (and shuts down on close()) and open(ExecutorService)
+//     uses the caller's pool, which close() leaves alone, as the JDK leaves a
+//     caller-supplied executor alone.
+//   - AsynchronousFileChannel.open takes the executor beside the options
+//     (open(Path, ExecutorService, StandardOpenOption...)) where the JDK
+//     takes a Set of options beside its executor. The option set a Teyru
+//     caller writes is a varargs list everywhere else in lib/51, and a Set
+//     would be a second spelling of the same list.
+//   - Handler attachments travel as Object. CompletionHandler<V, A> keeps
+//     Java's two type parameters, but the channel methods that take an
+//     attachment take Object, as SelectionKey.attach does: the handler a
+//     caller writes against CompletionHandler<Integer, Object> is the one
+//     this library's channels call.
+//   - Closing a socket channel whose read is blocked in the kernel does not
+//     wake that read: close(2) on a descriptor another thread is reading does
+//     not reliably interrupt the read on this platform, so the operation
+//     finishes when the peer sends, closes, or the kernel answers. The JDK
+//     answers such a read with ClosedChannelException. Closing a file channel
+//     with work queued is answered (ClosedChannelException from each queued
+//     task), because the queued work has not entered the kernel yet.
+
+/* The channel exceptions, with the JDK's parents: each is an
+   IllegalStateException there, because in every case the channel's own state
+   -- closed, wrong mode, not yet connected -- is what the caller got wrong,
+   not the operation. */
+class ClosedChannelException extends IllegalStateException {
+  public ClosedChannelException() {}
+  public ClosedChannelException(String message) {
+    super(message)
+  }
+}
+
+class NonReadableChannelException extends IllegalStateException {
+  public NonReadableChannelException() {}
+  public NonReadableChannelException(String message) {
+    super(message)
+  }
+}
+
+class NonWritableChannelException extends IllegalStateException {
+  public NonWritableChannelException() {}
+  public NonWritableChannelException(String message) {
+    super(message)
+  }
+}
+
+class NotYetConnectedException extends IllegalStateException {
+  public NotYetConnectedException() {}
+  public NotYetConnectedException(String message) {
+    super(message)
+  }
+}
+
+class AlreadyConnectedException extends IllegalStateException {
+  public AlreadyConnectedException() {}
+  public AlreadyConnectedException(String message) {
+    super(message)
+  }
+}
+
+/* A connect the kernel refused or could not route: SocketException's child,
+   as in Java, so the catch a Java caller writes for a refused loopback
+   connect is the catch that works here. */
+class ConnectException extends SocketException {
+  public ConnectException() {}
+  public ConnectException(String message) {
+    super(message)
+  }
+}
+
+/* Java's CompletionHandler: the answer, or the failure, delivered to whoever
+   the channel's pool thread is when the operation finishes, with the
+   caller's own attachment object handed back untouched. completed receives
+   the operation's result (the byte count for a read or write, null for a
+   connect); failed receives the throwable the operation itself threw -- a
+   ClosedChannelException for a channel closed before the work ran, never a
+   substitute invented by the dispatch. */
+interface CompletionHandler<V, A> {
+  void completed(V result, A attachment)
+  void failed(Throwable exc, A attachment)
+}
+
+/* One asynchronous operation, and the handler it dispatches to. The Future
+   form and the handler form run the same Callable; this Runnable is the
+   handler form's wrapper, and the answer is settled before either callback
+   runs, so a handler that reads the buffer the operation filled sees the
+   finished transfer, not a transfer in flight. A handler that throws leaves
+   this task by throwing, which is the pool's uncaught-exception path: the
+   operation's own outcome is already reported by then, and reporting it a
+   second time through failed would be a lie about what happened. */
+final class AsyncHandlerTask<V> implements Runnable {
+  private final Callable<V> op
+  private final CompletionHandler<V, Object> handler
+  private final Object attachment
+
+  public AsyncHandlerTask(Callable<V> op, CompletionHandler<V, Object> handler, Object attachment) {
+    this.op = op
+    this.handler = handler
+    this.attachment = attachment
+  }
+
+  public void run() {
+    V result = null
+    Throwable failure = null
+    try {
+      result = op.call()
+    } catch (Throwable t) {
+      failure = t
+    }
+    if (failure == null) {
+      handler.completed(result, attachment)
+    } else {
+      handler.failed(failure, attachment)
+    }
+  }
+}
+
+/* A file channel whose reads and writes run on an executor. The mode is
+   settled at open and read off the options the caller wrote -- neither READ
+   nor WRITE is a read-only open, the JDK's default -- because FileChannel
+   itself does not record which modes it was opened with and a wrong-mode
+   answer has to be given before any pool thread is involved. */
+class AsynchronousFileChannel {
+  private final FileChannel channel
+  private final ExecutorService executor
+  private final boolean ownExecutor
+  private final boolean readable
+  private final boolean writable
+
+  private AsynchronousFileChannel(FileChannel channel, ExecutorService executor, boolean ownExecutor, boolean readable, boolean writable) {
+    this.channel = channel
+    this.executor = executor
+    this.ownExecutor = ownExecutor
+    this.readable = readable
+    this.writable = writable
+  }
+
+  public static AsynchronousFileChannel open(Path path, ExecutorService executor, StandardOpenOption...options) {
+    if (path == null) {
+      throw new NullPointerException("path")
+    }
+    if (executor == null) {
+      throw new NullPointerException("executor")
+    }
+    boolean readable = false
+    boolean writable = false
+    for (int i = 0 : i < options.length : i++) {
+      if (options[i] == StandardOpenOption.READ) {
+        readable = true
+      } else if (options[i] == StandardOpenOption.WRITE) {
+        writable = true
+      }
+    }
+    if (!readable &&!writable) {
+      readable = true
+    }
+    return new AsynchronousFileChannel(FileChannel.open(path, options), executor, false, readable, writable)
+  }
+
+  /* The JDK's no-executor open: a cached pool of the channel's own, shut down
+     when the channel closes because nobody else holds a reference to shut it
+     down with. */
+  public static AsynchronousFileChannel open(Path path, StandardOpenOption...options) {
+    if (path == null) {
+      throw new NullPointerException("path")
+    }
+    boolean readable = false
+    boolean writable = false
+    for (int i = 0 : i < options.length : i++) {
+      if (options[i] == StandardOpenOption.READ) {
+        readable = true
+      } else if (options[i] == StandardOpenOption.WRITE) {
+        writable = true
+      }
+    }
+    if (!readable &&!writable) {
+      readable = true
+    }
+    return new AsynchronousFileChannel(FileChannel.open(path, options), Executors.newCachedThreadPool(), true, readable, writable)
+  }
+
+  public boolean isOpen() {
+    return channel.isOpen()
+  }
+
+  /* Close the file. Work already queued for the pool runs afterwards, finds
+     the channel shut, and fails with ClosedChannelException: the caller who
+     closes a channel with operations in flight is told so through those
+     operations, not left holding futures that never answer. A pool this
+     channel made for itself is shut down too; a caller's pool is not this
+     channel's to close. */
+  public void close() {
+    channel.close()
+    if (ownExecutor) {
+      executor.shutdown()
+    }
+  }
+
+  private void checkReadable(ByteBuffer dst, long position) {
+    if (dst == null) {
+      throw new NullPointerException("dst")
+    }
+    if (position < 0) {
+      throw new IllegalArgumentException("Negative position")
+    }
+    if (!readable) {
+      throw new NonReadableChannelException()
+    }
+  }
+
+  private void checkWritable(ByteBuffer src, long position) {
+    if (src == null) {
+      throw new NullPointerException("src")
+    }
+    if (position < 0) {
+      throw new IllegalArgumentException("Negative position")
+    }
+    if (!writable) {
+      throw new NonWritableChannelException()
+    }
+  }
+
+  /* The operation itself, on whichever pool thread runs it. The channel is
+     checked again here, not only where the call was accepted, because close
+     can land between the two and a queued read on a shut channel is a
+     ClosedChannelException whoever is holding the future. FileChannel's own
+     closed answer is an IllegalStateException; it is translated at this
+     boundary so the failure a handler or a Future.get reports is the JDK's. */
+  int readAt(ByteBuffer dst, long position) {
+    if (!channel.isOpen()) {
+      throw new ClosedChannelException()
+    }
+    try {
+      return channel.read(dst, position)
+    } catch (IllegalStateException e) {
+      if (!channel.isOpen()) {
+        throw new ClosedChannelException()
+      }
+      throw e
+    }
+  }
+
+  /* Positioned, so concurrent writes at different positions do not race a
+     shared sequential position, and looped until the buffer is drained: a
+     short kernel write is not a finished write, and the count this answers
+     is the count the caller asked for. */
+  int writeAt(ByteBuffer src, long position) {
+    if (!channel.isOpen()) {
+      throw new ClosedChannelException()
+    }
+    int total = 0
+    try {
+      while (src.hasRemaining()) {
+        int w = channel.write(src, position + total)
+        if (w <= 0) {
+          break
+        }
+        total += w
+      }
+    } catch (IllegalStateException e) {
+      if (!channel.isOpen()) {
+        throw new ClosedChannelException()
+      }
+      throw e
+    }
+    return total
+  }
+
+  public Future<Integer> read(ByteBuffer dst, long position) {
+    checkReadable(dst, position)
+    FutureTask<Integer> task = new FutureTask<Integer>(new AsyncFileTask(this, dst, position, true))
+    executor.execute(task)
+    return task
+  }
+
+  public void read(ByteBuffer dst, long position, Object attachment, CompletionHandler<Integer, Object> handler) {
+    checkReadable(dst, position)
+    if (handler == null) {
+      throw new NullPointerException("'handler' is null")
+    }
+    executor.execute(new AsyncHandlerTask<Integer>(new AsyncFileTask(this, dst, position, true), handler, attachment))
+  }
+
+  public Future<Integer> write(ByteBuffer src, long position) {
+    checkWritable(src, position)
+    FutureTask<Integer> task = new FutureTask<Integer>(new AsyncFileTask(this, src, position, false))
+    executor.execute(task)
+    return task
+  }
+
+  public void write(ByteBuffer src, long position, Object attachment, CompletionHandler<Integer, Object> handler) {
+    checkWritable(src, position)
+    if (handler == null) {
+      throw new NullPointerException("'handler' is null")
+    }
+    executor.execute(new AsyncHandlerTask<Integer>(new AsyncFileTask(this, src, position, false), handler, attachment))
+  }
+}
+
+/* One positioned file operation as a Callable, so the Future form and the
+   handler form execute literally the same code path. */
+final class AsyncFileTask implements Callable<Integer> {
+  private final AsynchronousFileChannel channel
+  private final ByteBuffer buffer
+  private final long position
+  private final boolean reading
+
+  public AsyncFileTask(AsynchronousFileChannel channel, ByteBuffer buffer, long position, boolean reading) {
+    this.channel = channel
+    this.buffer = buffer
+    this.position = position
+    this.reading = reading
+  }
+
+  public Integer call() {
+    if (reading) {
+      return channel.readAt(buffer, position)
+    }
+    return channel.writeAt(buffer, position)
+  }
+}
+
+/* A TCP channel whose connect, reads and writes run on an executor, over a
+   blocking SocketChannel held in blocking mode. The connection state is this
+   class's, guarded by this object's monitor: the connect task sets it, the
+   read and write tasks wait on it while a connect is in flight (the JDK queues
+   an operation initiated during a connect behind that connect), and close()
+   wakes any such waiter to its ClosedChannelException. */
+class AsynchronousSocketChannel {
+  private final SocketChannel channel
+  private final ExecutorService executor
+  private final boolean ownExecutor
+  private boolean connected = false
+  private boolean connecting = false
+  private boolean closed = false
+
+  private AsynchronousSocketChannel(SocketChannel channel, ExecutorService executor, boolean ownExecutor) {
+    this.channel = channel
+    this.executor = executor
+    this.ownExecutor = ownExecutor
+  }
+
+  /* The JDK's open(): no group to name, so the pool is the channel's own
+     cached pool, shut down by close(). */
+  public static AsynchronousSocketChannel open() {
+    return open(Executors.newCachedThreadPool(), true)
+  }
+
+  public static AsynchronousSocketChannel open(ExecutorService executor) {
+    if (executor == null) {
+      throw new NullPointerException("executor")
+    }
+    return open(executor, false)
+  }
+
+  private static AsynchronousSocketChannel open(ExecutorService executor, boolean own) {
+    SocketChannel ch = SocketChannel.open()
+    ch.configureBlocking(true)
+    return new AsynchronousSocketChannel(ch, executor, own)
+  }
+
+  public boolean isOpen() {
+    synchronized (this) {
+      return !closed
+    }
+  }
+
+  /* Shut the socket and wake anything waiting on a connect. A read already
+     blocked in the kernel is not woken by this (see the header), and a pool
+     this channel made for itself is shut down; a caller's pool is not. */
+  public void close() {
+    synchronized (this) {
+      closed = true
+      connected = false
+      connecting = false
+      this.notifyAll()
+    }
+    channel.close()
+    if (ownExecutor) {
+      executor.shutdown()
+    }
+  }
+
+  /* A read or write may be initiated only once the channel is connected, or
+     while its connect is still in flight (it queues). Neither is a
+     NotYetConnectedException thrown here and now, before any pool thread is
+     involved; a closed channel is not answered here at all, because the JDK
+     reports it through the operation -- the Future's ExecutionException or
+     the handler's failed -- and that is where the task below reports it. */
+  private void checkIo(ByteBuffer buffer) {
+    if (buffer == null) {
+      throw new NullPointerException("buffer")
+    }
+    synchronized (this) {
+      if (!closed &&!connected &&!connecting) {
+        throw new NotYetConnectedException()
+      }
+    }
+  }
+
+  public Future<Void> connect(InetSocketAddress addr) {
+    beginConnect(addr)
+    FutureTask<Void> task = new FutureTask<Void>(new AsyncSocketConnectTask(this, addr))
+    try {
+      executor.execute(task)
+    } catch (Throwable t) {
+      /* A refused submission must not leave the channel believing a connect
+         is in flight forever. */
+      synchronized (this) {
+        connecting = false
+        this.notifyAll()
+      }
+      throw t
+    }
+    return task
+  }
+
+  public void connect(InetSocketAddress addr, Object attachment, CompletionHandler<Void, Object> handler) {
+    if (handler == null) {
+      throw new NullPointerException("'handler' is null")
+    }
+    beginConnect(addr)
+    try {
+      executor.execute(new AsyncHandlerTask<Void>(new AsyncSocketConnectTask(this, addr), handler, attachment))
+    } catch (Throwable t) {
+      synchronized (this) {
+        connecting = false
+        this.notifyAll()
+      }
+      throw t
+    }
+  }
+
+  /* Settle the connect's admission before any pool thread is involved: a
+     second connect on a connected or connecting channel is turned away
+     synchronously, the way the JDK turns it away. Only a connect that will
+     actually run marks the channel connecting, so the read/write admission
+     above queues behind a real connect and not behind a refusal. A closed
+     channel admits the call and lets the task fail it, for the reason
+     checkIo gives. */
+  private void beginConnect(InetSocketAddress addr) {
+    if (addr == null) {
+      throw new NullPointerException("remote")
+    }
+    synchronized (this) {
+      if (closed) {
+        return
+      }
+      if (connected || connecting) {
+        throw new AlreadyConnectedException()
+      }
+      connecting = true
+    }
+  }
+
+  /* The connect itself, on a pool thread, blocked in the kernel's connect.
+     The state settles under the monitor and the waiters are woken here, so a
+     queued read or write proceeds against a connection that exists, or fails
+     as not-yet-connected against one that never arrived. A refusal is the
+     JDK's ConnectException, translated from the blocking channel's
+     ProcessException at this boundary. */
+  void connectNow(InetSocketAddress addr) {
+    synchronized (this) {
+      if (closed) {
+        if (connecting) {
+          connecting = false
+          this.notifyAll()
+        }
+        throw new ClosedChannelException()
+      }
+    }
+    try {
+      channel.connect(addr)
+    } catch (ProcessException e) {
+      synchronized (this) {
+        connecting = false
+        this.notifyAll()
+      }
+      throw new ConnectException(e.getMessage())
+    } catch (Throwable t) {
+      synchronized (this) {
+        connecting = false
+        this.notifyAll()
+      }
+      if (isClosedNow() &&!(t instanceof ClosedChannelException)) {
+        throw new ClosedChannelException()
+      }
+      throw t
+    }
+    synchronized (this) {
+      connecting = false
+      if (closed) {
+        this.notifyAll()
+        throw new ClosedChannelException()
+      }
+      connected = true
+      this.notifyAll()
+    }
+  }
+
+  private boolean isClosedNow() {
+    synchronized (this) {
+      return closed
+    }
+  }
+
+  /* Wait out an in-flight connect on this monitor. This is a wait, not a
+     spin: the connect task holds the state that ends it and notifies. */
+  private void awaitConnected() {
+    synchronized (this) {
+      while (connecting &&!closed) {
+        this.wait(-1L)
+      }
+      if (closed) {
+        throw new ClosedChannelException()
+      }
+      if (!connected) {
+        throw new NotYetConnectedException()
+      }
+    }
+  }
+
+  /* One blocking read: the count the kernel handed over, or -1 at the end of
+     the stream, which is the completion a read queued across a peer's close
+     answers in Java too. */
+  int readNow(ByteBuffer dst) {
+    awaitConnected()
+    try {
+      return channel.read(dst)
+    } catch (IllegalStateException e) {
+      if (isClosedNow()) {
+        throw new ClosedChannelException()
+      }
+      throw e
+    }
+  }
+
+  /* Looped until the buffer is drained, for the same reason the file write
+     loops: a partial kernel write is a transfer in progress, not a completed
+     one, and the count answered is the count the caller asked for. */
+  int writeNow(ByteBuffer src) {
+    awaitConnected()
+    int total = 0
+    try {
+      while (src.hasRemaining()) {
+        int w = channel.write(src)
+        if (w <= 0) {
+          break
+        }
+        total += w
+      }
+    } catch (IllegalStateException e) {
+      if (isClosedNow()) {
+        throw new ClosedChannelException()
+      }
+      throw e
+    }
+    return total
+  }
+
+  public Future<Integer> read(ByteBuffer dst) {
+    checkIo(dst)
+    FutureTask<Integer> task = new FutureTask<Integer>(new AsyncSocketIoTask(this, dst, true))
+    executor.execute(task)
+    return task
+  }
+
+  public void read(ByteBuffer dst, Object attachment, CompletionHandler<Integer, Object> handler) {
+    checkIo(dst)
+    if (handler == null) {
+      throw new NullPointerException("'handler' is null")
+    }
+    executor.execute(new AsyncHandlerTask<Integer>(new AsyncSocketIoTask(this, dst, true), handler, attachment))
+  }
+
+  public Future<Integer> write(ByteBuffer src) {
+    checkIo(src)
+    FutureTask<Integer> task = new FutureTask<Integer>(new AsyncSocketIoTask(this, src, false))
+    executor.execute(task)
+    return task
+  }
+
+  public void write(ByteBuffer src, Object attachment, CompletionHandler<Integer, Object> handler) {
+    checkIo(src)
+    if (handler == null) {
+      throw new NullPointerException("'handler' is null")
+    }
+    executor.execute(new AsyncHandlerTask<Integer>(new AsyncSocketIoTask(this, src, false), handler, attachment))
+  }
+
+  public void shutdownOutput() {
+    synchronized (this) {
+      if (closed) {
+        throw new ClosedChannelException()
+      }
+      if (!connected) {
+        throw new NotYetConnectedException()
+      }
+    }
+    channel.shutdownOutput()
+  }
+}
+
+/* The connect as a Callable, for the same reason AsyncFileTask is one: both
+   completion forms run this one code path. */
+final class AsyncSocketConnectTask implements Callable<Void> {
+  private final AsynchronousSocketChannel channel
+  private final InetSocketAddress addr
+
+  public AsyncSocketConnectTask(AsynchronousSocketChannel channel, InetSocketAddress addr) {
+    this.channel = channel
+    this.addr = addr
+  }
+
+  public Void call() {
+    channel.connectNow(addr)
+    return null
+  }
+}
+
+final class AsyncSocketIoTask implements Callable<Integer> {
+  private final AsynchronousSocketChannel channel
+  private final ByteBuffer buffer
+  private final boolean reading
+
+  public AsyncSocketIoTask(AsynchronousSocketChannel channel, ByteBuffer buffer, boolean reading) {
+    this.channel = channel
+    this.buffer = buffer
+    this.reading = reading
+  }
+
+  public Integer call() {
+    if (reading) {
+      return channel.readNow(buffer)
+    }
+    return channel.writeNow(buffer)
+  }
+}

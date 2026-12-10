@@ -21,9 +21,9 @@ package teyru
 //   - CharBuffer/ShortBuffer/IntBuffer and the view family. ByteBuffer carries
 //     the put/get methods those views exist for, and a second class that only
 //     forwards to the first would be API surface without an answer.
-//   - Asynchronous channels and CompletionHandler need an event loop this
-//     runtime does not have; a blocked file read is what the existing streams
-//     are for. FileChannel is here (below, over a plain descriptor), but file
+//   - Asynchronous channels were left out of this file only until their
+//     executor existed; they are in lib/70_async.teyru now, over the channels
+//     below. FileChannel is here (below, over a plain descriptor), but file
 //     locking is not: tryLock answers null, which is Java's "not acquired"
 //     answer, and lock() refuses rather than pretend a lock is held. A caller
 //     that must have exclusivity has to get it somewhere else.

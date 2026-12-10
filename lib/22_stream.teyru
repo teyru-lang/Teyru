@@ -3,11 +3,23 @@ package teyru
 /* java.util.stream, in Teyru.
  *
  * Stream, IntStream, LongStream, DoubleStream, Collectors, Collector,
- * Spliterator, Spliterators, StreamSupport -- the sequential half of the
- * package. There is no parallelism anywhere in this dialect (no threads), so
- * `parallel`, `parallelStream` and `StreamSupport.stream(.., true)` all hand
- * back a sequential stream and `isParallel()` is false. Everything else is the
- * JDK's contract, including laziness, which is not a detail here: a stream is
+ * Spliterator, Spliterators, StreamSupport.
+ *
+ * A stream marked `parallel()` (or built by `parallelStream` /
+ * `StreamSupport.stream(.., true)`) runs its forEach, count, reduce, collect
+ * and toList terminal operations on ForkJoinPool.commonPool(): the bounded
+ * source is materialized once, split into index ranges and folded by
+ * RecursiveTask/RecursiveAction halves, and partials are combined in
+ * encounter order, so an associative reduce and an ordered collect answer
+ * exactly what the sequential stream answers. forEach itself is unordered,
+ * as in the JDK; forEachOrdered keeps encounter order by staying sequential.
+ * An unbounded source (iterate/generate and what derives from them without
+ * a limit) has nothing finite to split, so a parallel terminal operation on
+ * one throws IllegalStateException instead of materializing forever; the
+ * sequential path -- the only path such a stream can use -- is untouched.
+ *
+ * Everything else is the JDK's contract, including laziness, which is not a
+ * detail here: a stream is
  * a pull pipeline, an intermediate operation only wraps the iterator the
  * previous stage opens, and nothing at all happens until a terminal operation
  * starts asking. `Stream.iterate(1, n -> n * 2).limit(5)` terminates because of
@@ -20,17 +32,19 @@ package teyru
  * which is this file's door in. `Streams` also spells the two entry points
  * Java reads off a collection and this dialect cannot reach that way:
  * `Streams.of(collection)` and `Streams.parallelStream(collection)` (the
- * second hands back a sequential stream, like everything here). Every other
+ * second hands back a parallel stream). Every other
  * entry point the JDK has (Stream.of, IntStream.range, StreamSupport,
  * Arrays.stream) is here under its own name.
  *
  * ------------------------------------------------------ the two extra members
  *
- * Stream is an interface with two members the JDK does not have -- source(),
- * state() -- and one nested type that it does (Stream.Builder). They are the
+ * Stream is an interface with members the JDK does not have -- source(),
+ * state(), parallelStage() and boundedStage() -- and one nested type that it
+ * does (Stream.Builder). They are the
  * seam the default methods are written against: a stream is "a way to open an
- * iterator" plus the shared state of one pipeline, and every operation in this
- * file is a default method over those two. Without them the whole file would
+ * iterator" plus the shared state of one pipeline, its parallel/bounded
+ * stage flags, and every operation in this
+ * file is a default method over those. Without them the whole file would
  * be a second copy of itself, because Teyru has no way to declare a method on
  * someone else's interface and no mixin to hang one on.
  *
@@ -106,8 +120,9 @@ package teyru
  *     consuming the source underneath it, which is the one thing a lazy
  *     pipeline may not do. Spliterators.spliterator(..) does report the size
  *     and the flags it was handed.
- *   - trySplit() returns null everywhere, with or without SIZED. There is one
- *     thread here, so there is nothing a split would be for.
+ *   - trySplit() returns null everywhere, with or without SIZED: parallel
+ *     terminal operations split the materialized list by index instead of
+ *     splitting a spliterator.
  *   - DoubleStream.sum() is a plain sum. Java's is Kahan-compensated, so a
  *     pipeline whose additions lose bits can differ in the last place.
  */
@@ -125,11 +140,9 @@ package teyru
    passes T down to `Function<T, T>`, and a lambda assigned to
    `UnaryOperator<Integer>` sees Integer -- which is what makes the ordinary
    `iterate(0, n -> n + 1)` type-check. */
-interface UnaryOperator<T> extends Function<T, T> {
-}
+interface UnaryOperator<T> extends Function<T, T> {}
 
-interface BinaryOperator<T> extends BiFunction<T, T, T> {
-}
+interface BinaryOperator<T> extends BiFunction<T, T, T> {}
 
 interface ToIntFunction<T> {
   int applyAsInt(T value)
@@ -217,9 +230,10 @@ interface DoubleSupplier {
 
 // ------------------------------------------------------ java.util.Spliterator
 
-/* The half of Spliterator that means anything without parallelism. trySplit
-   always answers null -- the JDK's own answer for "this one cannot be split",
-   and the only truthful one here -- and every characteristic is a constant on
+/* The half of Spliterator a sequential pipeline needs. trySplit
+   always answers null -- the JDK's own answer for "this one cannot be split"
+   (parallel terminals here split a materialized list, not a spliterator) --
+   and every characteristic is a constant on
    this interface, exactly as in the JDK, so `Spliterator.SIZED | ORDERED`
    reads the same in both languages. */
 interface Spliterator<T> {
@@ -235,8 +249,7 @@ interface Spliterator<T> {
   boolean tryAdvance(Consumer<? super T> action)
 
   default void forEachRemaining(Consumer<? super T> action) {
-    while (tryAdvance(action)) {
-    }
+    while (tryAdvance(action)) {}
   }
 
   Spliterator<T> trySplit()
@@ -268,7 +281,6 @@ interface Spliterator<T> {
 // Declared before the classes that implement it and before the primitive
 // streams it returns, because the C backend writes a class's interface table
 // next to the class and every supertype has to be in hand by then.
-
 interface Stream<T> extends AutoCloseable {
   /* The seam: how to open this pipeline's elements, and the state the whole
      pipeline shares. Not part of the JDK; see the header. */
@@ -276,17 +288,34 @@ interface Stream<T> extends AutoCloseable {
 
   StreamState state()
 
-  // ------------------------------------------------------------ the sources
+  /* The rest of the seam: whether this stage is parallel, and whether its
+     source is known to end. Both are per-stage, not shared pipeline state --
+     limit() makes its own stage bounded without claiming its upstream is,
+     and parallel() marks only the stage it is called on (and stages derived
+     from it, which copy the flags). Defaults keep a foreign Stream
+     implementation sequential and bounded. */
+  default boolean parallelStage() {
+    return false
+  }
 
-  static <T> Stream.Builder<T> builder() {
+  default boolean boundedStage() {
+    return true
+  }
+
+  default < R > Stream<R> stage(Supplier<Iterator<R>> src, boolean bounded) {
+    return new StreamImpl<R>(src, state(), isParallel(), bounded)
+  }
+
+  // ------------------------------------------------------------ the sources
+  static < T > Stream.Builder<T> builder() {
     return new StreamBuilder<T>()
   }
 
-  static <T> Stream<T> empty() {
+  static < T > Stream<T> empty() {
     return new StreamImpl<T>(() -> new EmptyIterator<T>(), new StreamState())
   }
 
-  static <T> Stream<T> of(T t) {
+  static < T > Stream<T> of(T t) {
     return Streams.of(Collections.singletonList(t))
   }
 
@@ -294,7 +323,7 @@ interface Stream<T> extends AutoCloseable {
      picks the first, which is what javac does too. The array is copied into a
      list rather than viewed through Arrays.asList, because a stream reads its
      source once and never writes it: the two are the same stream. */
-  static <T> Stream<T> of(T... values) {
+  static < T > Stream<T> of(T...values) {
     List<T> xs = new ArrayList<T>(values.length)
     for (int i = 0 : i < values.length : i++) {
       xs.add(values[i])
@@ -302,7 +331,7 @@ interface Stream<T> extends AutoCloseable {
     return Streams.of(xs)
   }
 
-  static <T> Stream<T> ofNullable(T t) {
+  static < T > Stream<T> ofNullable(T t) {
     if (t == null) {
       return Stream.empty()
     }
@@ -313,21 +342,23 @@ interface Stream<T> extends AutoCloseable {
      use is with limit/takeWhile/findFirst: this is a stream that answers true
      from hasNext forever, and the operations downstream of it are what stop
      the walk. */
-  static <T> Stream<T> iterate(T seed, UnaryOperator<T> f) {
-    return new StreamImpl<T>(() -> new StreamIterateIterator<T>(seed, f), new StreamState())
+  static < T > Stream<T> iterate(T seed, UnaryOperator<T> f) {
+    return new StreamImpl<T>(() -> new StreamIterateIterator<T>(seed, f), new StreamState(), false, false)
   }
 
-  static <T> Stream<T> iterate(T seed, Predicate<? super T> hasNext, UnaryOperator<T> next) {
+  static < T > Stream<T> iterate(T seed, Predicate<? super T> hasNext, UnaryOperator<T> next) {
     Predicate<T> stop = (Predicate<T>) hasNext
-    return new StreamImpl<T>(() -> new StreamIterateWhileIterator<T>(seed, stop, next), new StreamState())
+    /* The predicate may never fail, so this is unbounded until a limit
+       downstream says otherwise. */
+    return new StreamImpl<T>(() -> new StreamIterateWhileIterator<T>(seed, stop, next), new StreamState(), false, false)
   }
 
-  static <T> Stream<T> generate(Supplier<? extends T> s) {
+  static < T > Stream<T> generate(Supplier<? extends T> s) {
     Supplier<T> sup = (Supplier<T>) s
-    return new StreamImpl<T>(() -> new StreamGenerateIterator<T>(sup), new StreamState())
+    return new StreamImpl<T>(() -> new StreamGenerateIterator<T>(sup), new StreamState(), false, false)
   }
 
-  static <T> Stream<T> concat(Stream<T> a, Stream<T> b) {
+  static < T > Stream<T> concat(Stream<T> a, Stream<T> b) {
     Supplier<Iterator<T>> first = a.source()
     Supplier<Iterator<T>> second = b.source()
     StreamState shared = new StreamState()
@@ -335,21 +366,20 @@ interface Stream<T> extends AutoCloseable {
        the result's close() closes both. */
     a.state().markUsed()
     b.state().markUsed()
-    return new StreamImpl<T>(() -> new StreamConcatIterator<T>(first.get(), second.get()), shared)
+    return new StreamImpl<T>(() -> new StreamConcatIterator<T>(first.get(), second.get()), shared, a.isParallel() || b.isParallel(), a.boundedStage() && b.boundedStage())
   }
 
   // ------------------------------------------------- intermediate operations
-
   default Stream<T> filter(Predicate<? super T> predicate) {
     Predicate<T> p = (Predicate<T>) predicate
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamFilterIterator<T>(up.get(), p), state())
+    return stage(() -> new StreamFilterIterator<T>(up.get(), p), boundedStage())
   }
 
-  default <R> Stream<R> map(Function<? super T, ? extends R> mapper) {
+  default < R > Stream<R> map(Function<? super T, ? extends R> mapper) {
     Function<T, R> m = (Function<T, R>) mapper
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<R>(() -> new StreamMapIterator<T, R>(up.get(), m), state())
+    return stage(() -> new StreamMapIterator<T, R>(up.get(), m), boundedStage())
   }
 
   default IntStream mapToInt(ToIntFunction<? super T> mapper) {
@@ -367,15 +397,15 @@ interface Stream<T> extends AutoCloseable {
     return new DoubleStream(map(mapperOfDouble(m)))
   }
 
-  default <R> Stream<R> flatMap(Function<? super T, ? extends Stream<? extends R>> mapper) {
+  default < R > Stream<R> flatMap(Function<? super T, ? extends Stream<? extends R>> mapper) {
     Function<T, Stream<R>> m = (Function<T, Stream<R>>) mapper
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<R>(() -> new StreamFlatMapIterator<T, R>(up.get(), m), state())
+    return stage(() -> new StreamFlatMapIterator<T, R>(up.get(), m), boundedStage())
   }
 
   default Stream<T> distinct() {
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamDistinctIterator<T>(up.get()), state())
+    return stage(() -> new StreamDistinctIterator<T>(up.get()), boundedStage())
   }
 
   /* Both arities buffer the whole upstream before the first element comes out,
@@ -388,13 +418,13 @@ interface Stream<T> extends AutoCloseable {
   default Stream<T> sorted(Comparator<? super T> comparator) {
     Comparator<T> c = (Comparator<T>) comparator
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamSortedIterator<T>(up.get(), c), state())
+    return stage(() -> new StreamSortedIterator<T>(up.get(), c), boundedStage())
   }
 
   default Stream<T> peek(Consumer<? super T> action) {
     Consumer<T> a = (Consumer<T>) action
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamPeekIterator<T>(up.get(), a), state())
+    return stage(() -> new StreamPeekIterator<T>(up.get(), a), boundedStage())
   }
 
   default Stream<T> limit(long maxSize) {
@@ -402,7 +432,9 @@ interface Stream<T> extends AutoCloseable {
       throw new IllegalArgumentException(Long.toString(maxSize))
     }
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamLimitIterator<T>(up.get(), maxSize), state())
+    /* A limit is what makes an unbounded source finite, so this stage is
+       bounded whatever its upstream is. */
+    return stage(() -> new StreamLimitIterator<T>(up.get(), maxSize), true)
   }
 
   default Stream<T> skip(long n) {
@@ -410,36 +442,46 @@ interface Stream<T> extends AutoCloseable {
       throw new IllegalArgumentException(Long.toString(n))
     }
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamSkipIterator<T>(up.get(), n), state())
+    return stage(() -> new StreamSkipIterator<T>(up.get(), n), boundedStage())
   }
 
   default Stream<T> takeWhile(Predicate<? super T> predicate) {
     Predicate<T> p = (Predicate<T>) predicate
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamTakeWhileIterator<T>(up.get(), p), state())
+    return stage(() -> new StreamTakeWhileIterator<T>(up.get(), p), boundedStage())
   }
 
   default Stream<T> dropWhile(Predicate<? super T> predicate) {
     Predicate<T> p = (Predicate<T>) predicate
     Supplier<Iterator<T>> up = source()
-    return new StreamImpl<T>(() -> new StreamDropWhileIterator<T>(up.get(), p), state())
+    return stage(() -> new StreamDropWhileIterator<T>(up.get(), p), boundedStage())
   }
 
   // --------------------------------------------------- terminal operations
-
   default void forEach(Consumer<? super T> action) {
     Consumer<T> a = (Consumer<T>) action
+    if (isParallel()) {
+      List<T> xs = materialize()
+      if (!xs.isEmpty()) {
+        ForkJoinPool.commonPool().invoke(new ParallelForEachTask<T>(xs, 0, xs.size(), a))
+      }
+      return
+    }
     Iterator<T> it = iterator()
     while (it.hasNext()) {
       a.accept(it.next())
     }
   }
 
-  /* The same walk. There is no encounter order to lose without parallelism,
-     so the two methods are one implementation, as they are in the JDK for a
-     sequential stream. */
+  /* Encounter order is the contract, so this stays a sequential walk even
+     on a parallel stream (the JDK may run it ordered in parallel; the
+     answer is the same, the threads are not). */
   default void forEachOrdered(Consumer<? super T> action) {
-    forEach(action)
+    Consumer<T> a = (Consumer<T>) action
+    Iterator<T> it = iterator()
+    while (it.hasNext()) {
+      a.accept(it.next())
+    }
   }
 
   default Object[] toArray() {
@@ -454,6 +496,14 @@ interface Stream<T> extends AutoCloseable {
   /* Java 16's Stream.toList: a snapshot, unmodifiable. Java's own contract is
      "an unmodifiable List", and it allows nulls, unlike toUnmodifiableList. */
   default List<T> toList() {
+    if (isParallel()) {
+      List<T> xs = materialize()
+      List<T> out = new ArrayList<T>()
+      if (!xs.isEmpty()) {
+        out = ForkJoinPool.commonPool().invoke(new ParallelCollectTask<T, List<T>>(xs, 0, xs.size(), () -> new ArrayList<T>(), (c, e) -> c.add(e), (l, r) -> l.addAll(r)))
+      }
+      return Collections.unmodifiableList(out)
+    }
     List<T> out = new ArrayList<T>()
     Iterator<T> it = iterator()
     while (it.hasNext()) {
@@ -463,6 +513,13 @@ interface Stream<T> extends AutoCloseable {
   }
 
   default T reduce(T identity, BinaryOperator<T> accumulator) {
+    if (isParallel()) {
+      List<T> xs = materialize()
+      if (xs.isEmpty()) {
+        return identity
+      }
+      return ForkJoinPool.commonPool().invoke(new ParallelReduceTask<T>(xs, 0, xs.size(), accumulator, identity, true))
+    }
     T result = identity
     Iterator<T> it = iterator()
     while (it.hasNext()) {
@@ -472,22 +529,35 @@ interface Stream<T> extends AutoCloseable {
   }
 
   default Optional<T> reduce(BinaryOperator<T> accumulator) {
+    if (isParallel()) {
+      List<T> xs = materialize()
+      if (xs.isEmpty()) {
+        return Optional.<T> empty()
+      }
+      return Optional.<T> of(ForkJoinPool.commonPool().invoke(new ParallelReduceTask<T>(xs, 0, xs.size(), accumulator, null, false)))
+    }
     Iterator<T> it = iterator()
     if (!it.hasNext()) {
-      return Optional.<T>empty()
+      return Optional.<T> empty()
     }
     T result = it.next()
     while (it.hasNext()) {
       result = accumulator.apply(result, it.next())
     }
-    return Optional.<T>of(result)
+    return Optional.<T> of(result)
   }
 
-  /* The combiner is never called: it exists for the parallel case, and there
-     is no parallel case here. Java's sequential implementation does exactly
-     this and no more. */
-  default <U> U reduce(U identity, BiFunction<U, ? super T, U> accumulator, BinaryOperator<U> combiner) {
+  /* The combiner joins the halves in encounter order on a parallel stream;
+     sequentially it is never called, exactly as in Java. */
+  default < U > U reduce(U identity, BiFunction<U, ? super T, U> accumulator, BinaryOperator<U> combiner) {
     BiFunction<U, T, U> acc = (BiFunction<U, T, U>) accumulator
+    if (isParallel()) {
+      List<T> xs = materialize()
+      if (xs.isEmpty()) {
+        return identity
+      }
+      return ForkJoinPool.commonPool().invoke(new ParallelReduce3Task<T, U>(xs, 0, xs.size(), acc, combiner, identity))
+    }
     U result = identity
     Iterator<T> it = iterator()
     while (it.hasNext()) {
@@ -496,10 +566,17 @@ interface Stream<T> extends AutoCloseable {
     return result
   }
 
-  /* Same story: supplier and accumulator run, the combiner is the parallel
-     case's. */
-  default <R> R collect(Supplier<R> supplier, BiConsumer<R, ? super T> accumulator, BiConsumer<R, R> combiner) {
+  /* Same story: on a parallel stream each range folds into its own
+     container and the combiner merges them in encounter order. */
+  default < R > R collect(Supplier<R> supplier, BiConsumer<R, ? super T> accumulator, BiConsumer<R, R> combiner) {
     BiConsumer<R, T> acc = (BiConsumer<R, T>) accumulator
+    if (isParallel()) {
+      List<T> xs = materialize()
+      if (xs.isEmpty()) {
+        return supplier.get()
+      }
+      return ForkJoinPool.commonPool().invoke(new ParallelCollectTask<T, R>(xs, 0, xs.size(), supplier, acc, combiner))
+    }
     R container = supplier.get()
     Iterator<T> it = iterator()
     while (it.hasNext()) {
@@ -508,9 +585,23 @@ interface Stream<T> extends AutoCloseable {
     return container
   }
 
-  default <A, R> R collect(Collector<? super T, A, R> collector) {
+  default < A, R > R collect(Collector<? super T, A, R> collector) {
     Supplier<A> supplier = collector.supplier()
     BiConsumer<A, ? super T> sink = collector.accumulator()
+    if (isParallel()) {
+      List<T> xs = materialize()
+      A container = supplier.get()
+      if (!xs.isEmpty()) {
+        /* A Collector's combiner is a BinaryOperator that merges the right
+           container into the left and answers it; the task combines through
+           a BiConsumer, so adapt rather than cast (a lambda implementing
+           one functional interface is not the other). */
+        BiConsumer<A, A> combiner = new BinaryOperatorToBiConsumer<A>(collector.combiner())
+        BiConsumer<A, T> acc = (BiConsumer<A, T>) sink
+        container = ForkJoinPool.commonPool().invoke(new ParallelCollectTask<T, A>(xs, 0, xs.size(), supplier, acc, combiner))
+      }
+      return collector.finisher().apply(container)
+    }
     A container = supplier.get()
     Iterator<T> it = iterator()
     while (it.hasNext()) {
@@ -520,6 +611,13 @@ interface Stream<T> extends AutoCloseable {
   }
 
   default long count() {
+    if (isParallel()) {
+      List<T> xs = materialize()
+      if (xs.isEmpty()) {
+        return 0L
+      }
+      return ForkJoinPool.commonPool().invoke(new ParallelCountTask(0, xs.size()))
+    }
     long n = 0
     Iterator<T> it = iterator()
     while (it.hasNext()) {
@@ -540,9 +638,9 @@ interface Stream<T> extends AutoCloseable {
   default Optional<T> findFirst() {
     Iterator<T> it = iterator()
     if (it.hasNext()) {
-      return Optional.<T>of(it.next())
+      return Optional.<T> of(it.next())
     }
-    return Optional.<T>empty()
+    return Optional.<T> empty()
   }
 
   /* The same element as findFirst, and the same one Java's sequential streams
@@ -584,7 +682,7 @@ interface Stream<T> extends AutoCloseable {
     return true
   }
 
-  // -------------------------------------------- BaseStream, minus parallelism
+  // -------------------------------------------- BaseStream
 
   /* Consuming the pipeline is what makes the second call throw, and it happens
      here rather than in each terminal operation: they all come through here. */
@@ -599,18 +697,18 @@ interface Stream<T> extends AutoCloseable {
   }
 
   default boolean isParallel() {
-    return false
+    return parallelStage()
   }
 
   default Stream<T> sequential() {
-    return this
+    return new StreamImpl<T>(source(), state(), false, boundedStage())
   }
 
-  /* Answers a stream that is still sequential: there are no threads in this
-     dialect, so there is nothing else it could answer truthfully. The method
-     is here because a program that says `parallel()` should run, not fail. */
+  /* Marks this stage parallel: derived stages copy the flag, and the
+     terminal operations above split over the common pool when they see it.
+     The stage it was called on stays sequential, as in the JDK. */
   default Stream<T> parallel() {
-    return this
+    return new StreamImpl<T>(source(), state(), true, boundedStage())
   }
 
   default Stream<T> unordered() {
@@ -628,10 +726,27 @@ interface Stream<T> extends AutoCloseable {
 
   // --------------------------------------------------------- the small print
 
+  /* The parallel terminal operations' one concession to simplicity: the
+     source is pulled into a list once, here, and the fork/join halves then
+     work over index ranges of it. An unbounded stage has no finite list to
+     pull, so it is refused by name before anything is consumed -- a caller
+     who catches the exception still owns the stream. */
+  private List<T> materialize() {
+    if (!boundedStage()) {
+      throw new IllegalStateException("parallel terminal operation on an unbounded stream")
+    }
+    List<T> xs = new ArrayList<T>()
+    Iterator<T> it = iterator()
+    while (it.hasNext()) {
+      xs.add(it.next())
+    }
+    return xs
+  }
+
   private Optional<T> extremum(Comparator<T> comparator, int sign) {
     Iterator<T> it = iterator()
     if (!it.hasNext()) {
-      return Optional.<T>empty()
+      return Optional.<T> empty()
     }
     T best = it.next()
     while (it.hasNext()) {
@@ -642,7 +757,7 @@ interface Stream<T> extends AutoCloseable {
         best = e
       }
     }
-    return Optional.<T>of(best)
+    return Optional.<T> of(best)
   }
 
   private Function<T, Integer> mapperOfInt(ToIntFunction<T> f) {
@@ -717,10 +832,21 @@ class StreamState {
 class StreamImpl<T> implements Stream<T> {
   private Supplier<Iterator<T>> src
   private StreamState shared
+  private boolean par
+  private boolean bounded
 
   public StreamImpl(Supplier<Iterator<T>> source, StreamState state) {
     src = source
     shared = state
+    par = false
+    bounded = true
+  }
+
+  public StreamImpl(Supplier<Iterator<T>> source, StreamState state, boolean parallel, boolean isBounded) {
+    src = source
+    shared = state
+    par = parallel
+    bounded = isBounded
   }
 
   public Supplier<Iterator<T>> source() {
@@ -729,6 +855,188 @@ class StreamImpl<T> implements Stream<T> {
 
   public StreamState state() {
     return shared
+  }
+
+  public boolean parallelStage() {
+    return par
+  }
+
+  public boolean boundedStage() {
+    return bounded
+  }
+}
+
+/* The fork/join halves a parallel terminal operation splits its materialized
+   source into. A range of at most 32 elements is a leaf; larger ranges fork
+   the left half, fold the right half on the calling thread and join the
+   left (RecursiveTask's own idiom, and what lets a joining worker help).
+   Combining is always left-then-right, i.e. encounter order, so an ordered
+   result matches the sequential stream's for associative operations. */
+class ParallelForEachTask<T> extends RecursiveAction {
+  private List<T> xs
+  private int lo
+  private int hi
+  private Consumer<T> action
+
+  ParallelForEachTask(List<T> xs, int lo, int hi, Consumer<T> action) {
+    this.xs = xs
+    this.lo = lo
+    this.hi = hi
+    this.action = action
+  }
+
+  public void compute() {
+    if (hi - lo <= 32) {
+      for (int i = lo : i < hi : i++) {
+        action.accept(xs.get(i))
+      }
+      return
+    }
+    int mid = (lo + hi) / 2
+    ParallelForEachTask<T> left = new ParallelForEachTask<T>(xs, lo, mid, action)
+    left.fork()
+    new ParallelForEachTask<T>(xs, mid, hi, action).compute()
+    left.join()
+  }
+}
+
+class ParallelReduceTask<T> extends RecursiveTask<T> {
+  private List<T> xs
+  private int lo
+  private int hi
+  private BinaryOperator<T> op
+  private T identity
+  private boolean useIdentity
+
+  ParallelReduceTask(List<T> xs, int lo, int hi, BinaryOperator<T> op, T identity, boolean useIdentity) {
+    this.xs = xs
+    this.lo = lo
+    this.hi = hi
+    this.op = op
+    this.identity = identity
+    this.useIdentity = useIdentity
+  }
+
+  public T compute() {
+    if (hi - lo <= 32) {
+      T result = useIdentity ? identity : xs.get(lo)
+      int i = useIdentity ? lo : lo + 1
+      while (i < hi) {
+        result = op.apply(result, xs.get(i))
+        i = i + 1
+      }
+      return result
+    }
+    int mid = (lo + hi) / 2
+    ParallelReduceTask<T> left = new ParallelReduceTask<T>(xs, lo, mid, op, identity, useIdentity)
+    left.fork()
+    T right = new ParallelReduceTask<T>(xs, mid, hi, op, identity, useIdentity).compute()
+    return op.apply(left.join(), right)
+  }
+}
+
+class ParallelReduce3Task<T, U> extends RecursiveTask<U> {
+  private List<T> xs
+  private int lo
+  private int hi
+  private BiFunction<U, T, U> acc
+  private BinaryOperator<U> combiner
+  private U identity
+
+  ParallelReduce3Task(List<T> xs, int lo, int hi, BiFunction<U, T, U> acc, BinaryOperator<U> combiner, U identity) {
+    this.xs = xs
+    this.lo = lo
+    this.hi = hi
+    this.acc = acc
+    this.combiner = combiner
+    this.identity = identity
+  }
+
+  public U compute() {
+    if (hi - lo <= 32) {
+      U result = identity
+      for (int i = lo : i < hi : i++) {
+        result = acc.apply(result, xs.get(i))
+      }
+      return result
+    }
+    int mid = (lo + hi) / 2
+    ParallelReduce3Task<T, U> left = new ParallelReduce3Task<T, U>(xs, lo, mid, acc, combiner, identity)
+    left.fork()
+    U right = new ParallelReduce3Task<T, U>(xs, mid, hi, acc, combiner, identity).compute()
+    return combiner.apply(left.join(), right)
+  }
+}
+
+class ParallelCountTask extends RecursiveTask<Long> {
+  private int lo
+  private int hi
+
+  ParallelCountTask(int lo, int hi) {
+    this.lo = lo
+    this.hi = hi
+  }
+
+  public Long compute() {
+    if (hi - lo <= 32) {
+      return Long.valueOf((long) (hi - lo))
+    }
+    int mid = (lo + hi) / 2
+    ParallelCountTask left = new ParallelCountTask(lo, mid)
+    left.fork()
+    long right = new ParallelCountTask(mid, hi).compute().longValue()
+    return Long.valueOf(left.join().longValue() + right)
+  }
+}
+
+class ParallelCollectTask<T, A> extends RecursiveTask<A> {
+  private List<T> xs
+  private int lo
+  private int hi
+  private Supplier<A> supplier
+  private BiConsumer<A, T> acc
+  private BiConsumer<A, A> combiner
+
+  ParallelCollectTask(List<T> xs, int lo, int hi, Supplier<A> supplier, BiConsumer<A, T> acc, BiConsumer<A, A> combiner) {
+    this.xs = xs
+    this.lo = lo
+    this.hi = hi
+    this.supplier = supplier
+    this.acc = acc
+    this.combiner = combiner
+  }
+
+  public A compute() {
+    if (hi - lo <= 32) {
+      A container = supplier.get()
+      for (int i = lo : i < hi : i++) {
+        acc.accept(container, xs.get(i))
+      }
+      return container
+    }
+    int mid = (lo + hi) / 2
+    ParallelCollectTask<T, A> left = new ParallelCollectTask<T, A>(xs, lo, mid, supplier, acc, combiner)
+    left.fork()
+    A right = new ParallelCollectTask<T, A>(xs, mid, hi, supplier, acc, combiner).compute()
+    A merged = left.join()
+    combiner.accept(merged, right)
+    return merged
+  }
+}
+
+/* Adapters between the two combiner spellings the parallel collect paths
+   meet: BinaryOperator (a Collector's combiner, answering the merged
+   container) and BiConsumer (the three-argument collect's, merging in
+   place). */
+class BinaryOperatorToBiConsumer<A> implements BiConsumer<A, A> {
+  private BinaryOperator<A> op
+
+  BinaryOperatorToBiConsumer(BinaryOperator<A> op) {
+    this.op = op
+  }
+
+  public void accept(A left, A right) {
+    op.apply(left, right)
   }
 }
 
@@ -746,8 +1054,8 @@ class StreamBuilder<T> implements Stream.Builder<T>, Consumer<T> {
 }
 
 /* Spliterators over an iterator. `characteristics` is whatever the factory
-   that made it said; nothing here ever splits, so estimateSize is the size the
-   caller claimed or the JDK's "unknown" sentinel. */
+   that made it said; estimateSize is the size the caller claimed or the
+   JDK's "unknown" sentinel. */
 class IteratorSpliterator<T> implements Spliterator<T> {
   private Iterator<T> it
   private int chars
@@ -773,8 +1081,7 @@ class IteratorSpliterator<T> implements Spliterator<T> {
     return true
   }
 
-  /* null is the JDK's answer for "this spliterator cannot be split", and with
-     no threads there is nothing to split for. */
+  /* null is the JDK's answer for "this spliterator cannot be split". */
   public Spliterator<T> trySplit() {
     return null
   }
@@ -789,39 +1096,37 @@ class IteratorSpliterator<T> implements Spliterator<T> {
 }
 
 // ------------------------------------------------------- java.util.Spliterators
-
 final class Spliterators {
-  private Spliterators() {
-  }
+  private Spliterators() {}
 
-  public static <T> Spliterator<T> emptySpliterator() {
+  public static < T > Spliterator<T> emptySpliterator() {
     return new IteratorSpliterator<T>(new EmptyIterator<T>(), 0)
   }
 
-  public static <T> Spliterator<T> spliterator(Iterator<T> iterator, long size, int characteristics) {
+  public static < T > Spliterator<T> spliterator(Iterator<T> iterator, long size, int characteristics) {
     return new IteratorSpliterator<T>(iterator, size, characteristics)
   }
 
-  public static <T> Spliterator<T> spliteratorUnknownSize(Iterator<T> iterator, int characteristics) {
+  public static < T > Spliterator<T> spliteratorUnknownSize(Iterator<T> iterator, int characteristics) {
     return new IteratorSpliterator<T>(iterator, characteristics)
   }
 
-  public static <T> Spliterator<T> spliterator(Object[] array, int characteristics) {
-    return new IteratorSpliterator<T>(Spliterators.<T>iteratorsOf(array), array.length, characteristics)
+  public static < T > Spliterator<T> spliterator(Object[] array, int characteristics) {
+    return new IteratorSpliterator<T>(Spliterators.<T> iteratorsOf(array), array.length, characteristics)
   }
 
-  public static <T> Spliterator<T> spliterator(Object[] array, int fromIndex, int toIndex, int characteristics) {
-    return new IteratorSpliterator<T>(Spliterators.<T>iteratorsOf(array, fromIndex, toIndex), toIndex - fromIndex, characteristics)
+  public static < T > Spliterator<T> spliterator(Object[] array, int fromIndex, int toIndex, int characteristics) {
+    return new IteratorSpliterator<T>(Spliterators.<T> iteratorsOf(array, fromIndex, toIndex), toIndex - fromIndex, characteristics)
   }
 
   /* Java 9's Spliterators.iterator: the spliterator becomes an iterator. Each
      call to next() is one tryAdvance with a one-slot consumer, which is the
      same thing written the long way round. */
-  public static <T> Iterator<T> iterator(Spliterator<T> spliterator) {
+  public static < T > Iterator<T> iterator(Spliterator<T> spliterator) {
     return new SpliteratorIterator<T>(spliterator)
   }
 
-  private static <T> Iterator<T> iteratorsOf(Object[] array) {
+  private static < T > Iterator<T> iteratorsOf(Object[] array) {
     List<T> xs = new ArrayList<T>(array.length)
     for (int i = 0 : i < array.length : i++) {
       xs.add((T) array[i])
@@ -829,7 +1134,7 @@ final class Spliterators {
     return xs.iterator()
   }
 
-  private static <T> Iterator<T> iteratorsOf(Object[] array, int from, int to) {
+  private static < T > Iterator<T> iteratorsOf(Object[] array, int from, int to) {
     List<T> xs = new ArrayList<T>(to - from)
     for (int i = from : i < to : i++) {
       xs.add((T) array[i])
@@ -882,19 +1187,19 @@ class SpliteratorSink<T> implements Consumer<T> {
 }
 
 // ------------------------------------------------------- java.util.stream.StreamSupport
-
 final class StreamSupport {
-  private StreamSupport() {
-  }
+  private StreamSupport() {}
 
-  public static <T> Stream<T> stream(Spliterator<T> spliterator, boolean parallel) {
-    return new StreamImpl<T>(() -> Spliterators.iterator(spliterator), new StreamState())
+  public static < T > Stream<T> stream(Spliterator<T> spliterator, boolean parallel) {
+    boolean bounded = (spliterator.characteristics() & Spliterator.SIZED) != 0
+    return new StreamImpl<T>(() -> Spliterators.iterator(spliterator), new StreamState(), parallel, bounded)
   }
 
   /* The supplier form exists so that the spliterator (and whatever it holds
      open) is not built until something asks for an element. */
-  public static <T> Stream<T> stream(Supplier<Spliterator<T>> supplier, int characteristics, boolean parallel) {
-    return new StreamImpl<T>(() -> Spliterators.iterator(supplier.get()), new StreamState())
+  public static < T > Stream<T> stream(Supplier<Spliterator<T>> supplier, int characteristics, boolean parallel) {
+    boolean bounded = (characteristics & Spliterator.SIZED) != 0
+    return new StreamImpl<T>(() -> Spliterators.iterator(supplier.get()), new StreamState(), parallel, bounded)
   }
 
   public static IntStream intStream(Spliterator<Integer> spliterator, boolean parallel) {
@@ -915,19 +1220,18 @@ final class StreamSupport {
 /* What `collection.stream()` would be if this file could add a method to
    java.util.Collection. It cannot -- lib/08_collections.teyru declares that
    interface and this file does not own it -- so the call site is
-   Streams.of(list). parallelStream is here under the JDK's name and answers a
-   sequential stream, which is the only kind there is. */
+   Streams.of(list). parallelStream is here under the JDK's name and answers
+   a parallel stream over the collection. */
 final class Streams {
-  private Streams() {
-  }
+  private Streams() {}
 
-  public static <T> Stream<T> of(Collection<T> c) {
-    return StreamSupport.stream(() -> Spliterators.spliteratorUnknownSize(c.iterator(), Spliterator.ORDERED | Spliterator.SIZED | Spliterator.SUBSIZED), 0, false)
+  public static < T > Stream<T> of(Collection<T> c) {
+    return StreamSupport.stream(() -> Spliterators.spliteratorUnknownSize(c.iterator(), Spliterator.ORDERED | Spliterator.SIZED | Spliterator.SUBSIZED), Spliterator.SIZED, false)
   }
 
   /* The array is copied into a list for the same reason Stream.of copies: a
      stream never writes its source, so a view and a copy are one stream. */
-  public static <T> Stream<T> of(T[] array) {
+  public static < T > Stream<T> of(T[] array) {
     List<T> xs = new ArrayList<T>(array.length)
     for (int i = 0 : i < array.length : i++) {
       xs.add(array[i])
@@ -935,8 +1239,8 @@ final class Streams {
     return of(xs)
   }
 
-  public static <T> Stream<T> parallelStream(Collection<T> c) {
-    return of(c)
+  public static < T > Stream<T> parallelStream(Collection<T> c) {
+    return of(c).parallel()
   }
 }
 
@@ -1210,8 +1514,7 @@ class IntSummaryStatistics {
   private int min = Integer.MAX_VALUE
   private int max = Integer.MIN_VALUE
 
-  public IntSummaryStatistics() {
-  }
+  public IntSummaryStatistics() {}
 
   public void accept(int value) {
     count++
@@ -1267,8 +1570,7 @@ class LongSummaryStatistics {
   private long min = Long.MAX_VALUE
   private long max = Long.MIN_VALUE
 
-  public LongSummaryStatistics() {
-  }
+  public LongSummaryStatistics() {}
 
   public void accept(long value) {
     count++
@@ -1327,8 +1629,7 @@ class DoubleSummaryStatistics {
   private double min = Double.POSITIVE_INFINITY
   private double max = Double.NEGATIVE_INFINITY
 
-  public DoubleSummaryStatistics() {
-  }
+  public DoubleSummaryStatistics() {}
 
   public void accept(double value) {
     count++
@@ -1399,16 +1700,15 @@ final class IntStream {
   }
 
   // ------------------------------------------------------------- the sources
-
   public static IntStream empty() {
-    return new IntStream(Stream.<Integer>empty())
+    return new IntStream(Stream.<Integer> empty())
   }
 
   public static IntStream of(int t) {
-    return of(new int[]{t})
+    return of(new int[] { t })
   }
 
-  public static IntStream of(int... values) {
+  public static IntStream of(int...values) {
     List<Integer> xs = new ArrayList<Integer>(values.length)
     for (int i = 0 : i < values.length : i++) {
       xs.add(Integer.valueOf(values[i]))
@@ -1449,7 +1749,6 @@ final class IntStream {
   }
 
   // ------------------------------------------------- intermediate operations
-
   public IntStream filter(IntPredicate predicate) {
     return new IntStream(elements.filter(v -> predicate.test(v.intValue())))
   }
@@ -1458,7 +1757,7 @@ final class IntStream {
     return new IntStream(elements.map(v -> Integer.valueOf(mapper.applyAsInt(v.intValue()))))
   }
 
-  public <U> Stream<U> mapToObj(IntFunction<? extends U> mapper) {
+  public < U > Stream<U> mapToObj(IntFunction<? extends U> mapper) {
     IntFunction<U> m = (IntFunction<U>) mapper
     return elements.map(v -> m.apply(v.intValue()))
   }
@@ -1508,14 +1807,25 @@ final class IntStream {
     return elements
   }
 
-  // --------------------------------------------------- terminal operations
+  public boolean isParallel() {
+    return elements.isParallel()
+  }
 
+  public IntStream sequential() {
+    return new IntStream(elements.sequential())
+  }
+
+  public IntStream parallel() {
+    return new IntStream(elements.parallel())
+  }
+
+  // --------------------------------------------------- terminal operations
   public void forEach(IntConsumer action) {
     elements.forEach(v -> action.accept(v.intValue()))
   }
 
   public void forEachOrdered(IntConsumer action) {
-    forEach(action)
+    elements.forEachOrdered(v -> action.accept(v.intValue()))
   }
 
   public int[] toArray() {
@@ -1532,42 +1842,23 @@ final class IntStream {
   }
 
   public int reduce(int identity, IntBinaryOperator op) {
-    int result = identity
-    Iterator<Integer> it = elements.iterator()
-    while (it.hasNext()) {
-      result = op.applyAsInt(result, it.next().intValue())
-    }
-    return result
+    return elements.reduce(Integer.valueOf(identity), (a, b) -> Integer.valueOf(op.applyAsInt(a.intValue(), b.intValue()))).intValue()
   }
 
   public OptionalInt reduce(IntBinaryOperator op) {
-    Iterator<Integer> it = elements.iterator()
-    if (!it.hasNext()) {
+    Optional<Integer> r = elements.reduce((a, b) -> Integer.valueOf(op.applyAsInt(a.intValue(), b.intValue())))
+    if (!r.isPresent()) {
       return OptionalInt.empty()
     }
-    int result = it.next().intValue()
-    while (it.hasNext()) {
-      result = op.applyAsInt(result, it.next().intValue())
-    }
-    return OptionalInt.of(result)
+    return OptionalInt.of(r.get().intValue())
   }
 
-  public <R> R collect(Supplier<R> supplier, ObjIntConsumer<R> accumulator, BiConsumer<R, R> combiner) {
-    R container = supplier.get()
-    Iterator<Integer> it = elements.iterator()
-    while (it.hasNext()) {
-      accumulator.accept(container, it.next().intValue())
-    }
-    return container
+  public < R > R collect(Supplier<R> supplier, ObjIntConsumer<R> accumulator, BiConsumer<R, R> combiner) {
+    return elements.collect(supplier, (c, v) -> accumulator.accept(c, v.intValue()), combiner)
   }
 
   public int sum() {
-    int total = 0
-    Iterator<Integer> it = elements.iterator()
-    while (it.hasNext()) {
-      total += it.next().intValue()
-    }
-    return total
+    return reduce(0, (a, b) -> a + b)
   }
 
   public OptionalInt min() {
@@ -1655,7 +1946,6 @@ final class IntStream {
 }
 
 // --------------------------------------------------------- java.util.stream.LongStream
-
 final class LongStream {
   Stream<Long> elements
 
@@ -1664,14 +1954,14 @@ final class LongStream {
   }
 
   public static LongStream empty() {
-    return new LongStream(Stream.<Long>empty())
+    return new LongStream(Stream.<Long> empty())
   }
 
   public static LongStream of(long t) {
-    return of(new long[]{t})
+    return of(new long[] { t })
   }
 
-  public static LongStream of(long... values) {
+  public static LongStream of(long...values) {
     List<Long> xs = new ArrayList<Long>(values.length)
     for (int i = 0 : i < values.length : i++) {
       xs.add(Long.valueOf(values[i]))
@@ -1717,7 +2007,7 @@ final class LongStream {
     return new LongStream(elements.map(v -> Long.valueOf(mapper.applyAsLong(v.longValue()))))
   }
 
-  public <U> Stream<U> mapToObj(LongFunction<? extends U> mapper) {
+  public < U > Stream<U> mapToObj(LongFunction<? extends U> mapper) {
     LongFunction<U> m = (LongFunction<U>) mapper
     return elements.map(v -> m.apply(v.longValue()))
   }
@@ -1758,12 +2048,24 @@ final class LongStream {
     return elements
   }
 
+  public boolean isParallel() {
+    return elements.isParallel()
+  }
+
+  public LongStream sequential() {
+    return new LongStream(elements.sequential())
+  }
+
+  public LongStream parallel() {
+    return new LongStream(elements.parallel())
+  }
+
   public void forEach(LongConsumer action) {
     elements.forEach(v -> action.accept(v.longValue()))
   }
 
   public void forEachOrdered(LongConsumer action) {
-    forEach(action)
+    elements.forEachOrdered(v -> action.accept(v.longValue()))
   }
 
   public long[] toArray() {
@@ -1780,42 +2082,23 @@ final class LongStream {
   }
 
   public long reduce(long identity, LongBinaryOperator op) {
-    long result = identity
-    Iterator<Long> it = elements.iterator()
-    while (it.hasNext()) {
-      result = op.applyAsLong(result, it.next().longValue())
-    }
-    return result
+    return elements.reduce(Long.valueOf(identity), (a, b) -> Long.valueOf(op.applyAsLong(a.longValue(), b.longValue()))).longValue()
   }
 
   public OptionalLong reduce(LongBinaryOperator op) {
-    Iterator<Long> it = elements.iterator()
-    if (!it.hasNext()) {
+    Optional<Long> r = elements.reduce((a, b) -> Long.valueOf(op.applyAsLong(a.longValue(), b.longValue())))
+    if (!r.isPresent()) {
       return OptionalLong.empty()
     }
-    long result = it.next().longValue()
-    while (it.hasNext()) {
-      result = op.applyAsLong(result, it.next().longValue())
-    }
-    return OptionalLong.of(result)
+    return OptionalLong.of(r.get().longValue())
   }
 
-  public <R> R collect(Supplier<R> supplier, ObjLongConsumer<R> accumulator, BiConsumer<R, R> combiner) {
-    R container = supplier.get()
-    Iterator<Long> it = elements.iterator()
-    while (it.hasNext()) {
-      accumulator.accept(container, it.next().longValue())
-    }
-    return container
+  public < R > R collect(Supplier<R> supplier, ObjLongConsumer<R> accumulator, BiConsumer<R, R> combiner) {
+    return elements.collect(supplier, (c, v) -> accumulator.accept(c, v.longValue()), combiner)
   }
 
   public long sum() {
-    long total = 0
-    Iterator<Long> it = elements.iterator()
-    while (it.hasNext()) {
-      total += it.next().longValue()
-    }
-    return total
+    return reduce(0L, (a, b) -> a + b)
   }
 
   public OptionalLong min() {
@@ -1891,7 +2174,6 @@ final class LongStream {
 }
 
 // ------------------------------------------------------- java.util.stream.DoubleStream
-
 final class DoubleStream {
   Stream<Double> elements
 
@@ -1900,14 +2182,14 @@ final class DoubleStream {
   }
 
   public static DoubleStream empty() {
-    return new DoubleStream(Stream.<Double>empty())
+    return new DoubleStream(Stream.<Double> empty())
   }
 
   public static DoubleStream of(double t) {
-    return of(new double[]{t})
+    return of(new double[] { t })
   }
 
-  public static DoubleStream of(double... values) {
+  public static DoubleStream of(double...values) {
     List<Double> xs = new ArrayList<Double>(values.length)
     for (int i = 0 : i < values.length : i++) {
       xs.add(Double.valueOf(values[i]))
@@ -1939,7 +2221,7 @@ final class DoubleStream {
     return new DoubleStream(elements.map(v -> Double.valueOf(mapper.applyAsDouble(v.doubleValue()))))
   }
 
-  public <U> Stream<U> mapToObj(DoubleFunction<? extends U> mapper) {
+  public < U > Stream<U> mapToObj(DoubleFunction<? extends U> mapper) {
     DoubleFunction<U> m = (DoubleFunction<U>) mapper
     return elements.map(v -> m.apply(v.doubleValue()))
   }
@@ -1976,12 +2258,24 @@ final class DoubleStream {
     return elements
   }
 
+  public boolean isParallel() {
+    return elements.isParallel()
+  }
+
+  public DoubleStream sequential() {
+    return new DoubleStream(elements.sequential())
+  }
+
+  public DoubleStream parallel() {
+    return new DoubleStream(elements.parallel())
+  }
+
   public void forEach(DoubleConsumer action) {
     elements.forEach(v -> action.accept(v.doubleValue()))
   }
 
   public void forEachOrdered(DoubleConsumer action) {
-    forEach(action)
+    elements.forEachOrdered(v -> action.accept(v.doubleValue()))
   }
 
   public double[] toArray() {
@@ -1998,44 +2292,25 @@ final class DoubleStream {
   }
 
   public double reduce(double identity, DoubleBinaryOperator op) {
-    double result = identity
-    Iterator<Double> it = elements.iterator()
-    while (it.hasNext()) {
-      result = op.applyAsDouble(result, it.next().doubleValue())
-    }
-    return result
+    return elements.reduce(Double.valueOf(identity), (a, b) -> Double.valueOf(op.applyAsDouble(a.doubleValue(), b.doubleValue()))).doubleValue()
   }
 
   public OptionalDouble reduce(DoubleBinaryOperator op) {
-    Iterator<Double> it = elements.iterator()
-    if (!it.hasNext()) {
+    Optional<Double> r = elements.reduce((a, b) -> Double.valueOf(op.applyAsDouble(a.doubleValue(), b.doubleValue())))
+    if (!r.isPresent()) {
       return OptionalDouble.empty()
     }
-    double result = it.next().doubleValue()
-    while (it.hasNext()) {
-      result = op.applyAsDouble(result, it.next().doubleValue())
-    }
-    return OptionalDouble.of(result)
+    return OptionalDouble.of(r.get().doubleValue())
   }
 
-  public <R> R collect(Supplier<R> supplier, ObjDoubleConsumer<R> accumulator, BiConsumer<R, R> combiner) {
-    R container = supplier.get()
-    Iterator<Double> it = elements.iterator()
-    while (it.hasNext()) {
-      accumulator.accept(container, it.next().doubleValue())
-    }
-    return container
+  public < R > R collect(Supplier<R> supplier, ObjDoubleConsumer<R> accumulator, BiConsumer<R, R> combiner) {
+    return elements.collect(supplier, (c, v) -> accumulator.accept(c, v.doubleValue()), combiner)
   }
 
   /* A plain sum. Java's DoubleStream.sum is Kahan-compensated, so a pipeline
      where the additions lose bits can differ in the last place. */
   public double sum() {
-    double total = 0.0
-    Iterator<Double> it = elements.iterator()
-    while (it.hasNext()) {
-      total += it.next().doubleValue()
-    }
-    return total
+    return reduce(0.0, (a, b) -> a + b)
   }
 
   public OptionalDouble min() {
@@ -2131,7 +2406,6 @@ final class DoubleStream {
    Every one of them is an Iterator<T> and nothing else -- no reset, no
    lookahead the caller can see -- which is what lets Stream.iterator() be one
    line and every terminal operation a while loop. */
-
 class StreamIterateIterator<T> implements Iterator<T> {
   private T seed
   private UnaryOperator<T> f
@@ -2224,7 +2498,7 @@ class StreamConcatIterator<T> implements Iterator<T> {
   }
 
   public boolean hasNext() {
-    if (!onSecond && !first.hasNext()) {
+    if (!onSecond &&!first.hasNext()) {
       onSecond = true
     }
     if (onSecond) {
@@ -2518,7 +2792,7 @@ class StreamTakeWhileIterator<T> implements Iterator<T> {
     if (ready) {
       return true
     }
-    if (stopped || !up.hasNext()) {
+    if (stopped ||!up.hasNext()) {
       return false
     }
     T e = up.next()
@@ -2650,21 +2924,18 @@ class DoubleAverageAccumulator {
 
 /* `Collector<T, A, R>`: how to make a result container, fold one element into
    it, merge two of them, and turn the container into the answer. The combiner
-   is the parallel case's -- nothing in this dialect runs it, since there are
-   no threads and collect() is a straight fold -- but the interface keeps it in
-   the JDK's position and the sequential collectors below still write one that
-   works, so a program that calls combiner() itself gets the right answer.
+   runs only on a parallel collect, where it merges range containers in
+   encounter order; a sequential collect never calls it, as in the JDK.
 
    `characteristics()` answers a Set of the nested enum, as in the JDK. Nothing
    downstream reads it: the IDENTITY_FINISH hint only tells a collector library
-   when it may skip the finisher, and with no parallel collect there is nothing
-   to tell. It is here because a Collector written against the JDK's interface
+   when it may skip the finisher. It is here because a Collector written against the JDK's interface
    implements it, and dropping it would make the type not a Collector. */
 interface Collector<T, A, R> {
   enum Characteristics {
     CONCURRENT,
-    UNORDERED,
-    IDENTITY_FINISH
+      UNORDERED,
+      IDENTITY_FINISH
   }
 
   Supplier<A> supplier()
@@ -2680,20 +2951,19 @@ interface Collector<T, A, R> {
   /* Java 9's two Collector.of factories. The five-argument form is the whole
      contract spelled out; the four-argument one is the same thing with the
      identity function as finisher, which is why A and R are one type there. */
-  static <T, A, R> Collector<T, A, R> of(Supplier<A> supplier, BiConsumer<A, T> accumulator, BinaryOperator<A> combiner, Function<A, R> finisher, Characteristics... characteristics) {
+  static < T, A, R > Collector<T, A, R> of(Supplier<A> supplier, BiConsumer<A, T> accumulator, BinaryOperator<A> combiner, Function<A, R> finisher, Characteristics...characteristics) {
     return new CollectorImpl<T, A, R>(supplier, accumulator, combiner, finisher, CollectorChars.of(characteristics))
   }
 
-  static <T, A> Collector<T, A, A> of(Supplier<A> supplier, BiConsumer<A, T> accumulator, BinaryOperator<A> combiner, Characteristics... characteristics) {
-    return new CollectorImpl<T, A, A>(supplier, accumulator, combiner, CollectorImpl.<A>identity(), CollectorChars.of(characteristics))
+  static < T, A > Collector<T, A, A> of(Supplier<A> supplier, BiConsumer<A, T> accumulator, BinaryOperator<A> combiner, Characteristics...characteristics) {
+    return new CollectorImpl<T, A, A>(supplier, accumulator, combiner, CollectorImpl.<A> identity(), CollectorChars.of(characteristics))
   }
 }
 
 /* The characteristics set, and the identity finisher, both small enough that
    spelling them at each collector would be noise. */
 final class CollectorChars {
-  private CollectorChars() {
-  }
+  private CollectorChars() {}
 
   public static Set<Collector.Characteristics> none() {
     return new HashSet<Collector.Characteristics>()
@@ -2705,7 +2975,7 @@ final class CollectorChars {
     return s
   }
 
-  public static Set<Collector.Characteristics> of(Collector.Characteristics... given) {
+  public static Set<Collector.Characteristics> of(Collector.Characteristics...given) {
     Set<Collector.Characteristics> s = none()
     for (int i = 0 : i < given.length : i++) {
       s.add(given[i])
@@ -2750,7 +3020,7 @@ final class CollectorImpl<T, A, R> implements Collector<T, A, R> {
   }
 
   /* The finisher of every collector whose container is already its answer. */
-  public static <A> Function<A, A> identity() {
+  public static < A > Function<A, A> identity() {
     return a -> a
   }
 }
@@ -2775,53 +3045,48 @@ final class CollectorImpl<T, A, R> implements Collector<T, A, R> {
      javac accepts the same calls with the witness, so this is a spelling, not
      a difference in what compiles. */
 final class Collectors {
-  private Collectors() {
-  }
+  private Collectors() {}
 
   // ------------------------------------------------------------- to a collection
-
-  public static <T> Collector<T, List<T>, List<T>> toList() {
-    return new CollectorImpl<T, List<T>, List<T>>(
-      () -> new ArrayList<T>(),
+  public static < T > Collector<T, List<T>, List<T>> toList() {
+    return new CollectorImpl<T, List<T>, List<T>>(() -> new ArrayList<T>(),
       (acc, t) -> {
-        acc.add(t)
-      },
+      acc.add(t)
+    },
       (a, b) -> {
-        a.addAll(b)
+      a.addAll(b)
         return a
-      },
-      CollectorImpl.<List<T>>identity(),
+    },
+      CollectorImpl.<List<T>> identity(),
       CollectorChars.identityFinish())
   }
 
-  public static <T> Collector<T, Set<T>, Set<T>> toSet() {
-    return new CollectorImpl<T, Set<T>, Set<T>>(
-      () -> new HashSet<T>(),
+  public static < T > Collector<T, Set<T>, Set<T>> toSet() {
+    return new CollectorImpl<T, Set<T>, Set<T>>(() -> new HashSet<T>(),
       (acc, t) -> {
-        acc.add(t)
-      },
+      acc.add(t)
+    },
       (a, b) -> {
-        a.addAll(b)
+      a.addAll(b)
         return a
-      },
-      CollectorImpl.<Set<T>>identity(),
+    },
+      CollectorImpl.<Set<T>> identity(),
       CollectorChars.identityFinish())
   }
 
   /* toCollection names its own container type: the factory decides C, and the
      collector answers exactly the type the factory makes, as in the JDK. */
-  public static <T, C extends Collection<T>> Collector<T, C, C> toCollection(Supplier<C> collectionFactory) {
+  public static < T, C extends Collection<T>> Collector<T, C, C> toCollection(Supplier<C> collectionFactory) {
     Supplier<C> f = collectionFactory
-    return new CollectorImpl<T, C, C>(
-      f,
+    return new CollectorImpl<T, C, C>(f,
       (acc, t) -> {
-        acc.add(t)
-      },
+      acc.add(t)
+    },
       (a, b) -> {
-        a.addAll(b)
+      a.addAll(b)
         return a
-      },
-      CollectorImpl.<C>identity(),
+    },
+      CollectorImpl.<C> identity(),
       CollectorChars.identityFinish())
   }
 
@@ -2832,50 +3097,48 @@ final class Collectors {
      and put() answers the one it displaced -- which the JDK turns into
      IllegalStateException. This one overwrites instead of throwing, and the
      three-argument form below is the one that decides what a duplicate means. */
-  public static <T, K, V> Collector<T, Map<K, V>, Map<K, V>> toMap(Function<? super T, ? extends K> keyMapper, Function<? super T, ? extends V> valueMapper) {
+  public static < T, K, V > Collector<T, Map<K, V>, Map<K, V>> toMap(Function<? super T, ? extends K> keyMapper, Function<? super T, ? extends V> valueMapper) {
     Function<T, K> kf = (Function<T, K>) keyMapper
     Function<T, V> vf = (Function<T, V>) valueMapper
-    return new CollectorImpl<T, Map<K, V>, Map<K, V>>(
-      () -> new HashMap<K, V>(),
+    return new CollectorImpl<T, Map<K, V>, Map<K, V>>(() -> new HashMap<K, V>(),
       (acc, t) -> {
-        acc.put(kf.apply(t), vf.apply(t))
-      },
+      acc.put(kf.apply(t), vf.apply(t))
+    },
       (a, b) -> {
-        a.putAll(b)
+      a.putAll(b)
         return a
-      },
-      CollectorImpl.<Map<K, V>>identity(),
+    },
+      CollectorImpl.<Map<K, V>> identity(),
       CollectorChars.identityFinish())
   }
 
-  public static <T, K, V> Collector<T, Map<K, V>, Map<K, V>> toMap(Function<? super T, ? extends K> keyMapper, Function<? super T, ? extends V> valueMapper, BinaryOperator<V> mergeFunction) {
+  public static < T, K, V > Collector<T, Map<K, V>, Map<K, V>> toMap(Function<? super T, ? extends K> keyMapper, Function<? super T, ? extends V> valueMapper, BinaryOperator<V> mergeFunction) {
     Function<T, K> kf = (Function<T, K>) keyMapper
     Function<T, V> vf = (Function<T, V>) valueMapper
     BinaryOperator<V> merge = mergeFunction
-    return new CollectorImpl<T, Map<K, V>, Map<K, V>>(
-      () -> new HashMap<K, V>(),
+    return new CollectorImpl<T, Map<K, V>, Map<K, V>>(() -> new HashMap<K, V>(),
       (acc, t) -> {
-        K key = kf.apply(t)
+      K key = kf.apply(t)
         V value = vf.apply(t)
         if (acc.containsKey(key)) {
-          acc.put(key, merge.apply(acc.get(key), value))
-        } else {
-          acc.put(key, value)
-        }
-      },
+        acc.put(key, merge.apply(acc.get(key), value))
+      } else {
+        acc.put(key, value)
+      }
+    },
       (a, b) -> {
-        Iterator<K> keys = b.keySet().iterator()
+      Iterator<K> keys = b.keySet().iterator()
         while (keys.hasNext()) {
-          K k = keys.next()
+        K k = keys.next()
           if (a.containsKey(k)) {
-            a.put(k, merge.apply(a.get(k), b.get(k)))
-          } else {
-            a.put(k, b.get(k))
-          }
+          a.put(k, merge.apply(a.get(k), b.get(k)))
+        } else {
+          a.put(k, b.get(k))
         }
+      }
         return a
-      },
-      CollectorImpl.<Map<K, V>>identity(),
+    },
+      CollectorImpl.<Map<K, V>> identity(),
       CollectorChars.identityFinish())
   }
 
@@ -2891,15 +3154,14 @@ final class Collectors {
 
   public static Collector<String, StringJoiner, String> joining(String delimiter) {
     String d = delimiter
-    return new CollectorImpl<String, StringJoiner, String>(
-      () -> new StringJoiner(d),
+    return new CollectorImpl<String, StringJoiner, String>(() -> new StringJoiner(d),
       (acc, t) -> {
-        acc.add(t)
-      },
+      acc.add(t)
+    },
       (a, b) -> {
-        a.merge(b)
+      a.merge(b)
         return a
-      },
+    },
       sj -> sj.toString(),
       CollectorChars.none())
   }
@@ -2908,76 +3170,70 @@ final class Collectors {
     String d = delimiter
     String pre = prefix
     String suf = suffix
-    return new CollectorImpl<String, StringJoiner, String>(
-      () -> new StringJoiner(d, pre, suf),
+    return new CollectorImpl<String, StringJoiner, String>(() -> new StringJoiner(d, pre, suf),
       (acc, t) -> {
-        acc.add(t)
-      },
+      acc.add(t)
+    },
       (a, b) -> {
-        a.merge(b)
+      a.merge(b)
         return a
-      },
+    },
       sj -> sj.toString(),
       CollectorChars.none())
   }
 
   // ------------------------------------------------------- counting and summing
-
-  public static <T> Collector<T, LongAccumulator, Long> counting() {
-    return new CollectorImpl<T, LongAccumulator, Long>(
-      () -> new LongAccumulator(),
+  public static < T > Collector<T, LongAccumulator, Long> counting() {
+    return new CollectorImpl<T, LongAccumulator, Long>(() -> new LongAccumulator(),
       (acc, t) -> {
-        acc.value = acc.value + 1L
-      },
+      acc.value = acc.value + 1L
+    },
       (a, b) -> {
-        a.value = a.value + b.value
+      a.value = a.value + b.value
         return a
-      },
+    },
       box -> Long.valueOf(box.value),
       CollectorChars.none())
   }
 
-  public static <T> Collector<T, IntAccumulator, Integer> summingInt(ToIntFunction<? super T> mapper) {
+  public static < T > Collector<T, IntAccumulator, Integer> summingInt(ToIntFunction<? super T> mapper) {
     ToIntFunction<T> m = (ToIntFunction<T>) mapper
-    return new CollectorImpl<T, IntAccumulator, Integer>(
-      () -> new IntAccumulator(),
+    return new CollectorImpl<T, IntAccumulator, Integer>(() -> new IntAccumulator(),
       (acc, t) -> {
-        acc.value = acc.value + m.applyAsInt(t)
-      },
+      acc.value = acc.value + m.applyAsInt(t)
+    },
       (a, b) -> {
-        a.value = a.value + b.value
+      a.value = a.value + b.value
         return a
-      },
+    },
       box -> Integer.valueOf(box.value),
       CollectorChars.none())
   }
 
-  public static <T> Collector<T, LongAccumulator, Long> summingLong(ToLongFunction<? super T> mapper) {
+  public static < T > Collector<T, LongAccumulator, Long> summingLong(ToLongFunction<? super T> mapper) {
     ToLongFunction<T> m = (ToLongFunction<T>) mapper
-    return new CollectorImpl<T, LongAccumulator, Long>(
-      () -> new LongAccumulator(),
+    return new CollectorImpl<T, LongAccumulator, Long>(() -> new LongAccumulator(),
       (acc, t) -> {
-        acc.value = acc.value + m.applyAsLong(t)
-      },
+      acc.value = acc.value + m.applyAsLong(t)
+    },
       (a, b) -> {
-        a.value = a.value + b.value
+      a.value = a.value + b.value
         return a
-      },
+    },
       box -> Long.valueOf(box.value),
       CollectorChars.none())
   }
 
-  public static <T> Collector<T, DoubleAccumulator, Double> summingDouble(ToDoubleFunction<? super T> mapper) {
+  public static < T > Collector<T, DoubleAccumulator, Double> summingDouble(ToDoubleFunction<? super T> mapper) {
     ToDoubleFunction<T> m = (ToDoubleFunction<T>) mapper
-    return new CollectorImpl<T, DoubleAccumulator, Double>(
-      () -> new DoubleAccumulator(),
+    return new CollectorImpl<T, DoubleAccumulator, Double>(() -> new DoubleAccumulator(),
       (acc, t) -> {
-        acc.value = acc.value + m.applyAsDouble(t)
-      },
+      acc.value = acc.value + m.applyAsDouble(t)
+    },
       (a, b) -> {
-        a.value = a.value + b.value
+      a.value = a.value + b.value
         return a
-      },
+    },
       box -> Double.valueOf(box.value),
       CollectorChars.none())
   }
@@ -2986,71 +3242,66 @@ final class Collectors {
 
   /* An empty stream averages to 0.0, not to an empty Optional: the
      OptionalDouble is what IntStream.average() answers, this is not. */
-  public static <T> Collector<T, AverageAccumulator, Double> averagingInt(ToIntFunction<? super T> mapper) {
+  public static < T > Collector<T, AverageAccumulator, Double> averagingInt(ToIntFunction<? super T> mapper) {
     ToIntFunction<T> m = (ToIntFunction<T>) mapper
-    return new CollectorImpl<T, AverageAccumulator, Double>(
-      () -> new AverageAccumulator(),
+    return new CollectorImpl<T, AverageAccumulator, Double>(() -> new AverageAccumulator(),
       (acc, t) -> {
-        acc.count = acc.count + 1L
+      acc.count = acc.count + 1L
         acc.sum = acc.sum + (long) m.applyAsInt(t)
-      },
+    },
       (a, b) -> {
-        a.count = a.count + b.count
+      a.count = a.count + b.count
         a.sum = a.sum + b.sum
         return a
-      },
+    },
       box -> Double.valueOf(box.count == 0 ? 0.0 : (double) box.sum / (double) box.count),
       CollectorChars.none())
   }
 
-  public static <T> Collector<T, AverageAccumulator, Double> averagingLong(ToLongFunction<? super T> mapper) {
+  public static < T > Collector<T, AverageAccumulator, Double> averagingLong(ToLongFunction<? super T> mapper) {
     ToLongFunction<T> m = (ToLongFunction<T>) mapper
-    return new CollectorImpl<T, AverageAccumulator, Double>(
-      () -> new AverageAccumulator(),
+    return new CollectorImpl<T, AverageAccumulator, Double>(() -> new AverageAccumulator(),
       (acc, t) -> {
-        acc.count = acc.count + 1L
+      acc.count = acc.count + 1L
         acc.sum = acc.sum + m.applyAsLong(t)
-      },
+    },
       (a, b) -> {
-        a.count = a.count + b.count
+      a.count = a.count + b.count
         a.sum = a.sum + b.sum
         return a
-      },
+    },
       box -> Double.valueOf(box.count == 0 ? 0.0 : (double) box.sum / (double) box.count),
       CollectorChars.none())
   }
 
-  public static <T> Collector<T, DoubleAverageAccumulator, Double> averagingDouble(ToDoubleFunction<? super T> mapper) {
+  public static < T > Collector<T, DoubleAverageAccumulator, Double> averagingDouble(ToDoubleFunction<? super T> mapper) {
     ToDoubleFunction<T> m = (ToDoubleFunction<T>) mapper
-    return new CollectorImpl<T, DoubleAverageAccumulator, Double>(
-      () -> new DoubleAverageAccumulator(),
+    return new CollectorImpl<T, DoubleAverageAccumulator, Double>(() -> new DoubleAverageAccumulator(),
       (acc, t) -> {
-        acc.count = acc.count + 1L
+      acc.count = acc.count + 1L
         acc.sum = acc.sum + m.applyAsDouble(t)
-      },
+    },
       (a, b) -> {
-        a.count = a.count + b.count
+      a.count = a.count + b.count
         a.sum = a.sum + b.sum
         return a
-      },
+    },
       box -> Double.valueOf(box.count == 0 ? 0.0 : box.sum / (double) box.count),
       CollectorChars.none())
   }
 
   // ------------------------------------------------------------- reducing
-
-  public static <T> Collector<T, StreamBox<T>, T> reducing(T identity, BinaryOperator<T> op) {
+  public static < T > Collector<T, StreamBox<T>, T> reducing(T identity, BinaryOperator<T> op) {
     T seed = identity
     BinaryOperator<T> f = op
-    return new CollectorImpl<T, StreamBox<T>, T>(
-      () -> new StreamBox<T>(seed),
+    return new CollectorImpl<T, StreamBox<T>, T>(() -> new StreamBox<T>(seed),
       (acc, t) -> {
-        acc.value = f.apply(acc.value, t)
-      },
+      acc.value = f.apply(acc.value, t)
+    },
       (a, b) -> {
-        a.value = f.apply(a.value, b.value)
+      a.value = f.apply(a.value, b.value)
         return a
-      },
+    },
       box -> box.value,
       CollectorChars.none())
   }
@@ -3059,42 +3310,40 @@ final class Collectors {
      no identity to fall back on. An empty container is the absent case; a
      container holding null is the same thing here, since no element of any
      stream this file builds is null. */
-  public static <T> Collector<T, StreamBox<T>, Optional<T>> reducing(BinaryOperator<T> op) {
+  public static < T > Collector<T, StreamBox<T>, Optional<T>> reducing(BinaryOperator<T> op) {
     BinaryOperator<T> f = op
-    return new CollectorImpl<T, StreamBox<T>, Optional<T>>(
-      () -> new StreamBox<T>(null),
+    return new CollectorImpl<T, StreamBox<T>, Optional<T>>(() -> new StreamBox<T>(null),
       (acc, t) -> {
-        if (acc.value == null) {
-          acc.value = t
-        } else {
-          acc.value = f.apply(acc.value, t)
-        }
-      },
+      if (acc.value == null) {
+        acc.value = t
+      } else {
+        acc.value = f.apply(acc.value, t)
+      }
+    },
       (a, b) -> {
-        if (a.value == null) {
-          a.value = b.value
-        } else if (b.value != null) {
-          a.value = f.apply(a.value, b.value)
-        }
+      if (a.value == null) {
+        a.value = b.value
+      } else if (b.value != null) {
+        a.value = f.apply(a.value, b.value)
+      }
         return a
-      },
-      box -> box.value == null ? Optional.<T>empty() : Optional.<T>of(box.value),
+    },
+      box -> box.value == null ? Optional.<T> empty() : Optional.<T> of(box.value),
       CollectorChars.none())
   }
 
-  public static <T, U> Collector<T, StreamBox<U>, U> reducing(U identity, Function<? super T, ? extends U> mapper, BinaryOperator<U> op) {
+  public static < T, U > Collector<T, StreamBox<U>, U> reducing(U identity, Function<? super T, ? extends U> mapper, BinaryOperator<U> op) {
     U seed = identity
     Function<T, U> m = (Function<T, U>) mapper
     BinaryOperator<U> f = op
-    return new CollectorImpl<T, StreamBox<U>, U>(
-      () -> new StreamBox<U>(seed),
+    return new CollectorImpl<T, StreamBox<U>, U>(() -> new StreamBox<U>(seed),
       (acc, t) -> {
-        acc.value = f.apply(acc.value, m.apply(t))
-      },
+      acc.value = f.apply(acc.value, m.apply(t))
+    },
       (a, b) -> {
-        a.value = f.apply(a.value, b.value)
+      a.value = f.apply(a.value, b.value)
         return a
-      },
+    },
       box -> box.value,
       CollectorChars.none())
   }
@@ -3104,12 +3353,12 @@ final class Collectors {
   /* minBy and maxBy keep the first of equals, which is what a strict
      comparison does -- and what the JDK's do, since they are `reducing` over
      a comparison. */
-  public static <T> Collector<T, StreamBox<T>, Optional<T>> minBy(Comparator<? super T> comparator) {
+  public static < T > Collector<T, StreamBox<T>, Optional<T>> minBy(Comparator<? super T> comparator) {
     Comparator<T> c = (Comparator<T>) comparator
     return reducing((a, b) -> c.compare(a, b) <= 0 ? a : b)
   }
 
-  public static <T> Collector<T, StreamBox<T>, Optional<T>> maxBy(Comparator<? super T> comparator) {
+  public static < T > Collector<T, StreamBox<T>, Optional<T>> maxBy(Comparator<? super T> comparator) {
     Comparator<T> c = (Comparator<T>) comparator
     return reducing((a, b) -> c.compare(a, b) >= 0 ? a : b)
   }
@@ -3119,14 +3368,13 @@ final class Collectors {
   /* mapping: run the downstream collector over each element's mapped value.
      The supplier, combiner and finisher are the downstream's own; only the
      accumulator changes, which is why the finisher's type is untouched. */
-  public static <T, U, A, R> Collector<T, A, R> mapping(Function<? super T, ? extends U> mapper, Collector<? super U, A, R> downstream) {
+  public static < T, U, A, R > Collector<T, A, R> mapping(Function<? super T, ? extends U> mapper, Collector<? super U, A, R> downstream) {
     Function<T, U> m = (Function<T, U>) mapper
     BiConsumer<A, U> sink = downstream.accumulator()
-    return new CollectorImpl<T, A, R>(
-      downstream.supplier(),
+    return new CollectorImpl<T, A, R>(downstream.supplier(),
       (acc, t) -> {
-        sink.accept(acc, m.apply(t))
-      },
+      sink.accept(acc, m.apply(t))
+    },
       downstream.combiner(),
       downstream.finisher(),
       downstream.characteristics())
@@ -3141,51 +3389,50 @@ final class Collectors {
      answer is a different map from the accumulator. Java skips that copy when
      the downstream is IDENTITY_FINISH; the copy is here because a
      Map<K, A> cannot be handed back as a Map<K, R>. */
-  public static <T, K> Collector<T, Map<K, List<T>>, Map<K, List<T>>> groupingBy(Function<? super T, ? extends K> classifier) {
-    return groupingBy(classifier, Collectors.<T>toList())
+  public static < T, K > Collector<T, Map<K, List<T>>, Map<K, List<T>>> groupingBy(Function<? super T, ? extends K> classifier) {
+    return groupingBy(classifier, Collectors.<T> toList())
   }
 
-  public static <T, K, A, R> Collector<T, Map<K, A>, Map<K, R>> groupingBy(Function<? super T, ? extends K> classifier, Collector<? super T, A, R> downstream) {
+  public static < T, K, A, R > Collector<T, Map<K, A>, Map<K, R>> groupingBy(Function<? super T, ? extends K> classifier, Collector<? super T, A, R> downstream) {
     Function<T, K> kf = (Function<T, K>) classifier
     Supplier<A> ds = downstream.supplier()
     BiConsumer<A, ? super T> rawSink = downstream.accumulator()
     BiConsumer<A, T> sink = (BiConsumer<A, T>) rawSink
     BinaryOperator<A> dc = downstream.combiner()
     Function<A, R> df = downstream.finisher()
-    return new CollectorImpl<T, Map<K, A>, Map<K, R>>(
-      () -> new HashMap<K, A>(),
+    return new CollectorImpl<T, Map<K, A>, Map<K, R>>(() -> new HashMap<K, A>(),
       (acc, t) -> {
-        K key = kf.apply(t)
+      K key = kf.apply(t)
         A bucket = acc.get(key)
         if (bucket == null) {
-          bucket = ds.get()
+        bucket = ds.get()
           acc.put(key, bucket)
-        }
+      }
         sink.accept(bucket, t)
-      },
+    },
       (a, b) -> {
-        Iterator<K> keys = b.keySet().iterator()
+      Iterator<K> keys = b.keySet().iterator()
         while (keys.hasNext()) {
-          K k = keys.next()
+        K k = keys.next()
           A other = b.get(k)
           A mine = a.get(k)
           if (mine == null) {
-            a.put(k, other)
-          } else {
-            a.put(k, dc.apply(mine, other))
-          }
+          a.put(k, other)
+        } else {
+          a.put(k, dc.apply(mine, other))
         }
+      }
         return a
-      },
+    },
       m -> {
-        Map<K, R> out = new HashMap<K, R>()
+      Map<K, R> out = new HashMap<K, R>()
         Iterator<K> keys = m.keySet().iterator()
         while (keys.hasNext()) {
-          K k = keys.next()
+        K k = keys.next()
           out.put(k, df.apply(m.get(k)))
-        }
+      }
         return out
-      },
+    },
       CollectorChars.none())
   }
 
@@ -3197,7 +3444,7 @@ final class Collectors {
          Collectors.<String, Integer, List<String>, List<String>, TreeMap<Integer, List<String>>>groupingBy(x -> x.length(), TreeMap::new, Collectors.<String>toList())
 
      which is the call javac needs a witness for as well. */
-  public static <T, K, A, R, M extends Map<K, R>> Collector<T, Map<K, A>, M> groupingBy(Function<? super T, ? extends K> classifier, Supplier<M> mapFactory, Collector<? super T, A, R> downstream) {
+  public static < T, K, A, R, M extends Map<K, R>> Collector<T, Map<K, A>, M> groupingBy(Function<? super T, ? extends K> classifier, Supplier<M> mapFactory, Collector<? super T, A, R> downstream) {
     Function<T, K> kf = (Function<T, K>) classifier
     Supplier<M> factory = mapFactory
     Supplier<A> ds = downstream.supplier()
@@ -3205,40 +3452,39 @@ final class Collectors {
     BiConsumer<A, T> sink = (BiConsumer<A, T>) rawSink
     BinaryOperator<A> dc = downstream.combiner()
     Function<A, R> df = downstream.finisher()
-    return new CollectorImpl<T, Map<K, A>, M>(
-      () -> new HashMap<K, A>(),
+    return new CollectorImpl<T, Map<K, A>, M>(() -> new HashMap<K, A>(),
       (acc, t) -> {
-        K key = kf.apply(t)
+      K key = kf.apply(t)
         A bucket = acc.get(key)
         if (bucket == null) {
-          bucket = ds.get()
+        bucket = ds.get()
           acc.put(key, bucket)
-        }
+      }
         sink.accept(bucket, t)
-      },
+    },
       (a, b) -> {
-        Iterator<K> keys = b.keySet().iterator()
+      Iterator<K> keys = b.keySet().iterator()
         while (keys.hasNext()) {
-          K k = keys.next()
+        K k = keys.next()
           A other = b.get(k)
           A mine = a.get(k)
           if (mine == null) {
-            a.put(k, other)
-          } else {
-            a.put(k, dc.apply(mine, other))
-          }
+          a.put(k, other)
+        } else {
+          a.put(k, dc.apply(mine, other))
         }
+      }
         return a
-      },
+    },
       m -> {
-        M out = factory.get()
+      M out = factory.get()
         Iterator<K> keys = m.keySet().iterator()
         while (keys.hasNext()) {
-          K k = keys.next()
+        K k = keys.next()
           out.put(k, df.apply(m.get(k)))
-        }
+      }
         return out
-      },
+    },
       CollectorChars.none())
   }
 
@@ -3246,50 +3492,49 @@ final class Collectors {
      the JDK documents and this keeps: the answer always has both keys. An all-
      true stream partitions to {false=[], true=[...]}, not to a one-entry map,
      which is what lets a caller read either side without checking. */
-  public static <T> Collector<T, Map<Boolean, List<T>>, Map<Boolean, List<T>>> partitioningBy(Predicate<? super T> predicate) {
-    return partitioningBy(predicate, Collectors.<T>toList())
+  public static < T > Collector<T, Map<Boolean, List<T>>, Map<Boolean, List<T>>> partitioningBy(Predicate<? super T> predicate) {
+    return partitioningBy(predicate, Collectors.<T> toList())
   }
 
-  public static <T, A, R> Collector<T, Map<Boolean, A>, Map<Boolean, R>> partitioningBy(Predicate<? super T> predicate, Collector<? super T, A, R> downstream) {
+  public static < T, A, R > Collector<T, Map<Boolean, A>, Map<Boolean, R>> partitioningBy(Predicate<? super T> predicate, Collector<? super T, A, R> downstream) {
     Predicate<T> p = (Predicate<T>) predicate
     Supplier<A> ds = downstream.supplier()
     BiConsumer<A, ? super T> rawSink = downstream.accumulator()
     BiConsumer<A, T> sink = (BiConsumer<A, T>) rawSink
     BinaryOperator<A> dc = downstream.combiner()
     Function<A, R> df = downstream.finisher()
-    return new CollectorImpl<T, Map<Boolean, A>, Map<Boolean, R>>(
-      () -> new HashMap<Boolean, A>(),
+    return new CollectorImpl<T, Map<Boolean, A>, Map<Boolean, R>>(() -> new HashMap<Boolean, A>(),
       (acc, t) -> {
-        Boolean key = p.test(t) ? Boolean.TRUE : Boolean.FALSE
+      Boolean key = p.test(t) ? Boolean.TRUE : Boolean.FALSE
         A bucket = acc.get(key)
         if (bucket == null) {
-          bucket = ds.get()
+        bucket = ds.get()
           acc.put(key, bucket)
-        }
+      }
         sink.accept(bucket, t)
-      },
+    },
       (a, b) -> {
-        Iterator<Boolean> keys = b.keySet().iterator()
+      Iterator<Boolean> keys = b.keySet().iterator()
         while (keys.hasNext()) {
-          Boolean k = keys.next()
+        Boolean k = keys.next()
           A other = b.get(k)
           A mine = a.get(k)
           if (mine == null) {
-            a.put(k, other)
-          } else {
-            a.put(k, dc.apply(mine, other))
-          }
+          a.put(k, other)
+        } else {
+          a.put(k, dc.apply(mine, other))
         }
+      }
         return a
-      },
+    },
       m -> {
-        Map<Boolean, R> out = new HashMap<Boolean, R>()
+      Map<Boolean, R> out = new HashMap<Boolean, R>()
         A yes = m.get(Boolean.TRUE)
         A no = m.get(Boolean.FALSE)
         out.put(Boolean.TRUE, df.apply(yes == null ? ds.get() : yes))
         out.put(Boolean.FALSE, df.apply(no == null ? ds.get() : no))
         return out
-      },
+    },
       CollectorChars.none())
   }
 }

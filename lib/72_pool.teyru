@@ -1,0 +1,447 @@
+package teyru
+
+// javax.sql.DataSource over the sqlite JDBC subset of lib/69, plus a schema
+// migration runner on top of it. The interface name is the JDK's; the pool
+// and the migrator are this library's shape, narrower than any JDBC pool:
+//
+//   - DataSource here is the one method a borrower needs, getConnection().
+//     The username/password variant and the log-writer/login-timeout
+//     accessors of javax.sql.DataSource are not offered: there is one
+//     database engine and no credentials to vary.
+//   - SimplePool opens physical connections lazily through DriverManager,
+//     never more than maxSize, and blocks a borrower that arrives when all
+//     of them are out until one is returned or borrowTimeoutMs runs out
+//     (0 waits indefinitely). Expiry is a SQLException naming the budget.
+//   - A borrowed connection is a PooledConnection: its close() returns the
+//     physical connection to the pool instead of closing it, and a second
+//     close() does nothing. Returning a connection that is inside a
+//     transaction rolls it back and restores auto-commit, so the next
+//     borrower never inherits the last one's half-finished work; a
+//     connection whose reset fails is closed and dropped rather than pooled.
+//   - close() on the pool closes every idle connection and refuses new
+//     borrows; connections still out stay usable until returned, then are
+//     closed instead of pooled. Closing is idempotent, and waiters wake to
+//     the refusal rather than sleeping through it.
+//   - Migrator records applied migrations in a schema_migrations table it
+//     creates (version, name, applied_at_ms from System.currentTimeMillis),
+//     applies pending ones in ascending version order, each in its own
+//     transaction together with its record row, and refuses -- by naming
+//     the version and the names involved -- a gap, an out-of-order version
+//     the database has already passed, or a version applied under a
+//     different name. Downgrades run downSql in descending order and delete
+//     the record row in the same transaction.
+interface DataSource {
+  Connection getConnection()
+}
+
+// ---------------------------------------------------------------- SimplePool
+class SimplePool implements DataSource {
+  private final String url
+  private final int maxSize
+  private final long borrowTimeoutMs
+  /* Physical connections, idle and lent out. Every field here is read and
+     written only under this pool's monitor, which is also the wait set a
+     borrower sleeps on: a return or a close notifies it, and the borrower
+     re-reads the counts before believing either. */
+  private final ArrayList<Connection> idle = new ArrayList<Connection>()
+  private int live = 0
+  private boolean closed = false
+
+  public SimplePool(String url, int maxSize, long borrowTimeoutMs) {
+    if (url == null) {
+      throw new SQLException("pool url is null")
+    }
+    if (maxSize <= 0) {
+      throw new IllegalArgumentException("maxSize must be positive: " + maxSize)
+    }
+    if (borrowTimeoutMs < 0) {
+      throw new IllegalArgumentException("borrowTimeoutMs must not be negative: " + borrowTimeoutMs)
+    }
+    this.url = url
+    this.maxSize = maxSize
+    this.borrowTimeoutMs = borrowTimeoutMs
+  }
+
+  public Connection getConnection() {
+    long deadline = (borrowTimeoutMs == 0) ? 0 : System.nanoTime() + borrowTimeoutMs * 1000000L
+    synchronized (this) {
+      while (true) {
+        if (closed) {
+          throw new SQLException("pool is closed")
+        }
+        if (idle.size() > 0) {
+          Connection real = idle.remove(idle.size() - 1)
+          return new PooledConnection(this, real)
+        }
+        if (live < maxSize) {
+          Connection real = DriverManager.getConnection(url)
+          live = live + 1
+          return new PooledConnection(this, real)
+        }
+        if (borrowTimeoutMs == 0) {
+          try {
+            this.wait(-1L)
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt()
+            throw new SQLException("interrupted while waiting for a connection from pool")
+          }
+        } else {
+          long left = deadline - System.nanoTime()
+          if (left <= 0) {
+            throw new SQLException("timed out after " + borrowTimeoutMs + " ms waiting for a connection from pool of size " + maxSize)
+          }
+          long millisLeft = left / 1000000L
+          if (millisLeft <= 0) {
+            millisLeft = 1
+          }
+          try {
+            this.wait(millisLeft)
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt()
+            throw new SQLException("interrupted while waiting for a connection from pool")
+          }
+        }
+      }
+    }
+  }
+
+  /* Physical connections not yet closed: idle plus lent out. */
+  public int liveCount() {
+    synchronized (this) {
+      return live
+    }
+  }
+
+  public int idleCount() {
+    synchronized (this) {
+      return idle.size()
+    }
+  }
+
+  public int borrowedCount() {
+    synchronized (this) {
+      return live - idle.size()
+    }
+  }
+
+  public boolean isClosed() {
+    synchronized (this) {
+      return closed
+    }
+  }
+
+  public void close() {
+    synchronized (this) {
+      if (closed) {
+        return
+      }
+      closed = true
+      for (int i = 0 : i < idle.size() : i++) {
+        idle.get(i).close()
+      }
+      live = live - idle.size()
+      idle.clear()
+      this.notifyAll()
+    }
+  }
+
+  /* Takes a physical connection back. The caller, PooledConnection.close,
+     holds this pool's monitor and has already marked its wrapper returned,
+     so the same connection cannot be handed back twice. */
+  void release(Connection real) {
+    if (closed) {
+      real.close()
+      live = live - 1
+      this.notifyAll()
+      return
+    }
+    try {
+      if (!real.getAutoCommit()) {
+        real.rollback()
+        real.setAutoCommit(true)
+      }
+    } catch (SQLException e) {
+      real.close()
+      live = live - 1
+      this.notifyAll()
+      return
+    }
+    idle.add(real)
+    this.notifyAll()
+  }
+}
+
+// ---------------------------------------------------------- PooledConnection
+/* The connection a borrower holds. It is the physical connection's stand-in:
+   it shares the physical id, so statements made through it run on the real
+   connection, but those statements name this wrapper as their connection,
+   so returning it to the pool cuts them off with the same "closed" refusal
+   a closed connection gives. Auto-commit and transaction calls delegate to
+   the physical connection, whose state the pool resets on the way back in. */
+class PooledConnection extends Connection {
+  private final SimplePool pool
+  private final Connection realConn
+  private boolean returned = false
+
+  PooledConnection(SimplePool pool, Connection realConn) {
+    super(realConn.id)
+    this.pool = pool
+    this.realConn = realConn
+  }
+
+  void ensureOpen() {
+    if (returned) {
+      throw new SQLException("connection is closed")
+    }
+  }
+
+  public Statement createStatement() {
+    ensureOpen()
+    return new Statement(this)
+  }
+
+  public PreparedStatement prepareStatement(String sql) {
+    ensureOpen()
+    if (sql == null) {
+      throw new SQLException("sql is null")
+    }
+    long[] out = new long[1]
+    int code = Sql.prepareStmt0(id, sql, out)
+    if (code < 0) {
+      throw Sql.err(1, id)
+    }
+    return new PreparedStatement(this, out[0])
+  }
+
+  public boolean getAutoCommit() {
+    ensureOpen()
+    return realConn.getAutoCommit()
+  }
+
+  public void setAutoCommit(boolean ac) {
+    ensureOpen()
+    realConn.setAutoCommit(ac)
+  }
+
+  public void commit() {
+    ensureOpen()
+    realConn.commit()
+  }
+
+  public void rollback() {
+    ensureOpen()
+    realConn.rollback()
+  }
+
+  public void close() {
+    synchronized (pool) {
+      if (returned) {
+        return
+      }
+      returned = true
+      pool.release(realConn)
+    }
+  }
+
+  public boolean isClosed() {
+    return returned
+  }
+}
+
+// ---------------------------------------------------------------- Migration
+class Migration {
+  public final int version
+  public final String name
+  public final String[] upSql
+  public final String[] downSql
+
+  public Migration(int version, String name, String[] upSql, String[] downSql) {
+    if (version <= 0) {
+      throw new IllegalArgumentException("migration version must be positive: " + version)
+    }
+    if (name == null || name.length() == 0) {
+      throw new IllegalArgumentException("migration name must not be empty for version " + version)
+    }
+    this.version = version
+    this.name = name
+    this.upSql = (upSql == null) ? new String[0] : upSql
+    this.downSql = (downSql == null) ? new String[0] : downSql
+  }
+}
+
+// ------------------------------------------------------------------ Migrator
+class Migrator {
+  private final Connection conn
+  private final ArrayList<Migration> migrations = new ArrayList<Migration>()
+
+  public Migrator(Connection conn, Migration...migrations) {
+    if (conn == null) {
+      throw new SQLException("migrator connection is null")
+    }
+    this.conn = conn
+    for (int i = 0 : i < migrations.length : i++) {
+      Migration m = migrations[i]
+      if (m == null) {
+        throw new SQLException("migration is null")
+      }
+      if (find(m.version) != null) {
+        throw new SQLException("duplicate migration version " + m.version + " (" + m.name + ")")
+      }
+      this.migrations.add(m)
+    }
+    sort(this.migrations)
+  }
+
+  private Migration find(int version) {
+    for (int i = 0 : i < migrations.size() : i++) {
+      if (migrations.get(i).version == version) {
+        return migrations.get(i)
+      }
+    }
+    return null
+  }
+
+  private static void sort(ArrayList<Migration> list) {
+    for (int i = 1 : i < list.size() : i++) {
+      Migration m = list.get(i)
+      int j = i - 1
+      while (j >= 0 && list.get(j).version > m.version) {
+        list.set(j + 1, list.get(j))
+        j = j - 1
+      }
+      list.set(j + 1, m)
+    }
+  }
+
+  private void ensureTable() {
+    Statement st = conn.createStatement()
+    st.executeUpdate("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")
+    st.close()
+  }
+
+  private void loadApplied(ArrayList<Integer> versions, ArrayList<String> names) {
+    Statement st = conn.createStatement()
+    ResultSet rs = st.executeQuery("SELECT version, name FROM schema_migrations ORDER BY version")
+    while (rs.next()) {
+      versions.add(Integer.valueOf(rs.getInt(1)))
+      names.add(rs.getString(2))
+    }
+    rs.close()
+    st.close()
+  }
+
+  public int currentVersion() {
+    ensureTable()
+    Statement st = conn.createStatement()
+    ResultSet rs = st.executeQuery("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+    rs.next()
+    int v = rs.getInt(1)
+    rs.close()
+    st.close()
+    return v
+  }
+
+  public void migrate() {
+    int target = currentVersion()
+    for (int i = 0 : i < migrations.size() : i++) {
+      if (migrations.get(i).version > target) {
+        target = migrations.get(i).version
+      }
+    }
+    migrateTo(target)
+  }
+
+  public void migrateTo(int target) {
+    if (target < 0) {
+      throw new SQLException("target version must not be negative: " + target)
+    }
+    ensureTable()
+    ArrayList<Integer> appliedVersions = new ArrayList<Integer>()
+    ArrayList<String> appliedNames = new ArrayList<String>()
+    loadApplied(appliedVersions, appliedNames)
+    int current = 0
+    for (int i = 0 : i < appliedVersions.size() : i++) {
+      if (appliedVersions.get(i).intValue() > current) {
+        current = appliedVersions.get(i).intValue()
+      }
+    }
+    for (int i = 0 : i < migrations.size() : i++) {
+      Migration m = migrations.get(i)
+      int at = -1
+      for (int j = 0 : j < appliedVersions.size() : j++) {
+        if (appliedVersions.get(j).intValue() == m.version) {
+          at = j
+        }
+      }
+      if (at >= 0 &&!appliedNames.get(at).equals(m.name)) {
+        throw new SQLException("migration " + m.version + " already applied with different name: applied '" + appliedNames.get(at) + "', provided '" + m.name + "'")
+      }
+      if (at < 0 && m.version <= current) {
+        throw new SQLException("out-of-order migration " + m.version + " (" + m.name + "): database is already at version " + current)
+      }
+    }
+    if (target > current) {
+      for (int v = current + 1 : v <= target : v++) {
+        if (find(v) == null) {
+          throw new SQLException("migration gap: missing version " + v + " (current " + current + ", target " + target + ")")
+        }
+      }
+      for (int v = current + 1 : v <= target : v++) {
+        applyUp(find(v))
+      }
+    } else if (target < current) {
+      for (int v = current : v > target : v--) {
+        if (find(v) == null) {
+          throw new SQLException("cannot downgrade past version " + v + ": migration not provided")
+        }
+      }
+      for (int v = current : v > target : v--) {
+        applyDown(find(v))
+      }
+    }
+  }
+
+  private void executeAll(String[] sqls) {
+    Statement st = conn.createStatement()
+    for (int i = 0 : i < sqls.length : i++) {
+      st.executeUpdate(sqls[i])
+    }
+    st.close()
+  }
+
+  private void applyUp(Migration m) {
+    conn.setAutoCommit(false)
+    try {
+      executeAll(m.upSql)
+      PreparedStatement ps = conn.prepareStatement("INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)")
+      ps.setLong(1, m.version)
+      ps.setString(2, m.name)
+      ps.setLong(3, System.currentTimeMillis())
+      ps.executeUpdate()
+      ps.close()
+      conn.commit()
+    } catch (SQLException e) {
+      conn.rollback()
+      conn.setAutoCommit(true)
+      throw e
+    }
+    conn.setAutoCommit(true)
+  }
+
+  private void applyDown(Migration m) {
+    conn.setAutoCommit(false)
+    try {
+      executeAll(m.downSql)
+      PreparedStatement ps = conn.prepareStatement("DELETE FROM schema_migrations WHERE version = ?")
+      ps.setLong(1, m.version)
+      ps.executeUpdate()
+      ps.close()
+      conn.commit()
+    } catch (SQLException e) {
+      conn.rollback()
+      conn.setAutoCommit(true)
+      throw e
+    }
+    conn.setAutoCommit(true)
+  }
+}

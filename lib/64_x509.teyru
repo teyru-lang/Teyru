@@ -9,10 +9,17 @@ package teyru
    { [0] version, serial, signature, issuer, validity, subject,
    subjectPublicKeyInfo, [1]/[2] unique identifiers, [3] extensions }) and any
    tag, length or value this file does not understand is refused with
-   CertificateParsingException rather than read as something else. Nothing is
-   verified: no signature check on the certificate itself, no chain building,
-   no revocation. A caller that wants trust has to do it itself, and what it
-   gets from here is the parsed fields to do it with.
+   CertificateParsingException rather than read as something else. A
+   certificate's own signature can be checked with verify (SHA256withRSA
+   only, through Signature in lib/53_rsa; any other signature OID from the
+   TBS certificate is refused by OID with SignatureException rather than
+   verified with a guessed digest), and validateChain below is the simple
+   chain check this library offers: each link signed by the next, the last
+   link self-signed and among the caller's trust anchors, and every link
+   inside its validity window. It is not a CertPathBuilder or a PKIX
+   validator -- no path building from a pool, no revocation, no name
+   constraints -- and it says so by throwing CertificateException with the
+   reason instead of answering false for a chain it merely failed to build.
 
    Deviations from the JDK, each named because each is visible:
 
@@ -41,9 +48,9 @@ package teyru
      backslash escapes and #hex form of RFC2253 for attribute types RFC2253
      has no keyword for.
 
-   KeyStore and PKCS#12 are not here. A KeyStore answers questions about a
-   password-protected container, and a container this file cannot read back
-   atomically would be a false promise, so "PKCS12" is not faked.
+   KeyStore is lib/71_keystore.teyru. PKCS#12 is refused there by name
+   rather than faked, for the same reason an unsupported signature OID is
+   refused here rather than read as something else.
 
    How this file is verified: tests/programs/t347_x509.teyru embeds a
    self-signed RSA-2048 certificate (generated once with openssl, serial
@@ -65,6 +72,24 @@ class CertificateParsingException extends CertificateException {
   public CertificateParsingException() {}
 
   public CertificateParsingException(String message) {
+    super(message)
+  }
+}
+
+/* The JDK's two validity failures, as CertificateExceptions so a caller
+   catching the base type (as validateChain's callers do) sees them. */
+class CertificateExpiredException extends CertificateException {
+  public CertificateExpiredException() {}
+
+  public CertificateExpiredException(String message) {
+    super(message)
+  }
+}
+
+class CertificateNotYetValidException extends CertificateException {
+  public CertificateNotYetValidException() {}
+
+  public CertificateNotYetValidException(String message) {
     super(message)
   }
 }
@@ -580,10 +605,18 @@ class X509Certificate extends Certificate {
   private final RsaPublicKey publicKey
   private final int version
   private final ArrayList<ArrayList<Object>> sans
+  /* The pieces verify needs and the parsed fields do not carry: the TBS
+     bytes the signature covers, the signature itself, and the signature
+     OID read from inside the TBS (the outer AlgorithmIdentifier states
+     the same OID, and parse refuses a certificate where they differ). */
+  private final byte[] tbsEncoded
+  private final byte[] signatureBytes
+  private final String signatureOid
 
   public X509Certificate(byte[] der, X500Principal subject, X500Principal issuer,
     BigInteger serial, Instant notBefore, Instant notAfter, RsaPublicKey publicKey,
-    int version, ArrayList<ArrayList<Object>> sans) {
+    int version, ArrayList<ArrayList<Object>> sans, byte[] tbsEncoded,
+    byte[] signatureBytes, String signatureOid) {
     super(der)
     this.subject = subject
     this.issuer = issuer
@@ -593,6 +626,9 @@ class X509Certificate extends Certificate {
     this.publicKey = publicKey
     this.version = version
     this.sans = sans
+    this.tbsEncoded = tbsEncoded
+    this.signatureBytes = signatureBytes
+    this.signatureOid = signatureOid
   }
 
   public X500Principal getSubjectX500Principal() {
@@ -621,6 +657,144 @@ class X509Certificate extends Certificate {
 
   public int getVersion() {
     return version
+  }
+
+  /* The signatureValue BIT STRING without its unused-bits byte, as the
+     JDK's getSignature answers it. */
+  public byte[] getSignature() {
+    byte[] b = new byte[signatureBytes.length]
+    System.arraycopy(signatureBytes, 0, b, 0, b.length)
+    return b
+  }
+
+  /* java.security.cert.Certificate.verify, with this library's two visible
+     deviations: the key type is RsaPublicKey (there is no PublicKey type
+     here), and the answer is a boolean rather than the JDK's void-plus-
+     SignatureException for a signature that merely does not match. An OID
+     this file does not verify is still an exception, SignatureException
+     naming the OID, because answering false for "an algorithm I cannot
+     run" would read exactly like answering false for a forgery. Only
+     sha256WithRSAEncryption (1.2.840.113549.1.1.11) is verified, through
+     Signature SHA256withRSA over the TBS bytes. Validity is not checked
+     here, as in the JDK: verify answers for the signature alone, and
+     checkValidity / validateChain answer for the window. */
+  public boolean verify(RsaPublicKey key) {
+    if (key == null) {
+      throw new InvalidKeyException("No public key given")
+    }
+    if (!signatureOid.equals("1.2.840.113549.1.1.11")) {
+      throw new SignatureException("unsupported signature algorithm OID " + signatureOid)
+    }
+    Signature sig = Signature.getInstance("SHA256withRSA")
+    sig.initVerify(key)
+    sig.update(tbsEncoded)
+    return sig.verify(signatureBytes)
+  }
+
+  /* java.security.cert.X509Certificate.checkValidity, with Instant where
+     the JDK has Date (see the header). The endpoints are inclusive, as
+     the JDK's are: a certificate is still valid at its notAfter instant. */
+  public void checkValidity(Instant when) {
+    if (when == null) {
+      throw new NullPointerException("when")
+    }
+    if (when.isBefore(notBefore)) {
+      throw new CertificateNotYetValidException("certificate not yet valid")
+    }
+    if (when.isAfter(notAfter)) {
+      throw new CertificateExpiredException("certificate expired")
+    }
+  }
+
+  public void checkValidity() {
+    checkValidity(Instant.now())
+  }
+
+  /* The simple chain check documented in the header, and not a
+     CertPathBuilder: starting at cert, each issuer named by a certificate
+     must be found among trustAnchors (intermediates may be passed there
+     too), the signature must verify under that issuer's key, every link
+     must be valid at when, and the chain must end at a self-signed
+     certificate that is itself one of the anchors. True when all of that
+     holds; CertificateException with the reason when it does not. */
+  public static boolean validateChain(X509Certificate cert, Instant when, X509Certificate...trustAnchors) {
+    if (cert == null) {
+      throw new CertificateException("null certificate")
+    }
+    if (when == null) {
+      throw new NullPointerException("when")
+    }
+    if (trustAnchors == null || trustAnchors.length == 0) {
+      throw new CertificateException("no trust anchor")
+    }
+    X509Certificate current = cert
+    int steps = 0
+    while (true) {
+      steps++
+      if (steps > trustAnchors.length + 1) {
+        throw new CertificateException("certificate chain loops")
+      }
+      current.checkValidity(when)
+      if (current.subject.equals(current.issuer)) {
+        if (!isAnchor(current, trustAnchors)) {
+          throw new CertificateException("self-signed certificate is not a trust anchor: " + current.subject.toString())
+        }
+        if (!current.verify(current.publicKey)) {
+          throw new CertificateException("signature does not match for " + current.subject.toString())
+        }
+        return true
+      }
+      X509Certificate issuer = findIssuer(current, trustAnchors)
+      if (issuer == null) {
+        throw new CertificateException("issuer not trusted: " + current.issuer.toString())
+      }
+      boolean ok
+      try {
+        ok = current.verify(issuer.publicKey)
+      } catch (SignatureException e) {
+        throw new CertificateException("signature verification failed for " + current.subject.toString() + ": " + e.getMessage())
+      }
+      if (!ok) {
+        throw new CertificateException("signature does not match for " + current.subject.toString())
+      }
+      current = issuer
+    }
+  }
+
+  public static boolean validateChain(X509Certificate cert, X509Certificate...trustAnchors) {
+    return validateChain(cert, Instant.now(), trustAnchors)
+  }
+
+  private static boolean isAnchor(X509Certificate cert, X509Certificate[] anchors) {
+    byte[] mine = cert.getEncoded()
+    for (int i = 0 : i < anchors.length : i++) {
+      if (anchors[i] == null) {
+        continue
+      }
+      byte[] theirs = anchors[i].getEncoded()
+      if (theirs.length != mine.length) {
+        continue
+      }
+      boolean same = true
+      for (int j = 0 : j < mine.length : j++) {
+        if (mine[j] != theirs[j]) {
+          same = false
+        }
+      }
+      if (same) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static X509Certificate findIssuer(X509Certificate cert, X509Certificate[] anchors) {
+    for (int i = 0 : i < anchors.length : i++) {
+      if (anchors[i] != null && anchors[i].subject.equals(cert.issuer)) {
+        return anchors[i]
+      }
+    }
+    return null
   }
 
   /* Each entry is [Integer type, value]: a String for rfc822Name (1),
@@ -702,6 +876,7 @@ class CertificateFactory {
     if (top[0] != Der.SEQUENCE) {
       throw new CertificateParsingException("certificate is not a SEQUENCE")
     }
+    int tbsStart = top[1]
     int[] tbs = Der.next(der, top[1])
     if (tbs[0] != Der.SEQUENCE) {
       throw new CertificateParsingException("tbsCertificate is not a SEQUENCE")
@@ -710,10 +885,22 @@ class CertificateFactory {
     if (algOuter[0] != Der.SEQUENCE) {
       throw new CertificateParsingException("signatureAlgorithm is not a SEQUENCE")
     }
+    int[] outerOidTlv = Der.next(der, algOuter[1])
+    if (outerOidTlv[0] != Der.OID) {
+      throw new CertificateParsingException("signatureAlgorithm has no OID")
+    }
+    String outerOid = CertificateDer.oid(der, outerOidTlv)
     int[] sig = Der.next(der, algOuter[3])
     if (sig[0] != Der.BIT_STRING) {
       throw new CertificateParsingException("signatureValue is not a BIT STRING")
     }
+    byte[] sigBody = Der.body(der, sig)
+    if (sigBody.length == 0 || sigBody[0] != 0) {
+      throw new CertificateParsingException("signatureValue is not byte aligned")
+    }
+    byte[] signatureBytes = new byte[sigBody.length - 1]
+    System.arraycopy(sigBody, 1, signatureBytes, 0, signatureBytes.length)
+    byte[] tbsEncoded = CertificateDer.slice(der, tbsStart, tbs[3])
     int at = tbs[1]
     int version = 1
     int[] first = Der.next(der, at)
@@ -734,6 +921,14 @@ class CertificateFactory {
     int[] sigAlg = Der.next(der, at)
     if (sigAlg[0] != Der.SEQUENCE) {
       throw new CertificateParsingException("missing signature AlgorithmIdentifier")
+    }
+    int[] sigOidTlv = Der.next(der, sigAlg[1])
+    if (sigOidTlv[0] != Der.OID) {
+      throw new CertificateParsingException("signature AlgorithmIdentifier has no OID")
+    }
+    String signatureOid = CertificateDer.oid(der, sigOidTlv)
+    if (!signatureOid.equals(outerOid)) {
+      throw new CertificateParsingException("signatureAlgorithm OID does not match the TBS OID")
     }
     at = sigAlg[3]
     int issuerStart = at
@@ -791,7 +986,7 @@ class CertificateFactory {
       }
     }
     byte[] whole = CertificateDer.slice(der, 0, top[3])
-    return new X509Certificate(whole, subject, issuer, serial, notBefore, notAfter, publicKey, version, sans)
+    return new X509Certificate(whole, subject, issuer, serial, notBefore, notAfter, publicKey, version, sans, tbsEncoded, signatureBytes, signatureOid)
   }
 
   /* [3] EXPLICIT Extensions ::= SEQUENCE OF Extension, Extension ::=

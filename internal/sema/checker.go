@@ -277,6 +277,7 @@ var libImportPackage = map[string]bool{
 	"java.util.logging":           true,
 	"java.util.zip":               true,
 	"java.sql":                    true,
+	"javax.sql":                   true,
 	"com.google.gson":             true,
 	"lombok":                      true,
 	"lombok.experimental":         true,
