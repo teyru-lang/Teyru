@@ -1022,6 +1022,27 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   81,830 行），且它對用到註解的程式是具名拒絕（`TY-INT-0100`）。實測呼叫 TLS 的程式在兩個建置上
   一模一樣（都連 `libssl`、都印 `ctx=1`）。
 
+- **HTTP/2、HTTP/3 與非同步 channel（`lib/73`、`lib/74`、`tyrt_quic.c`、`lib/70`）**：HTTP/2 是
+  子集：循序單流（無多路複用）、CONTINUATION 重組、完整 HPACK 解碼（Huffman 與動態表）、編碼端只發
+  literal-without-indexing；接收窗不補充，超窗的 body 在送出 HEADERS 前具名拒絕。TLS 的 ALPN 在這輪
+  才接上（per-session offer + server select callback，`ty_tls_alpn` 讀回；`https` 非 `h2` 就拒絕）。
+  HTTP/3 的 framing 與 QPACK 在 Teyru（`lib/74`），QUIC transport 是新的 `tyrt_quic.c` 以 dlopen
+  綁 ngtcp2＋crypto-ossl＋libssl（無標頭，API 切片本地宣告、`_Static_assert` 釘住結構尺寸）；
+  載入不到就具名 `IOException`。loopback 實測抓到的蟲：loopback factory 的 stream-id 編號與
+  RFC 9000 §2.1 相反（自洽但對不上真 transport），已修。未涵蓋：0-RTT、遷移、client cert、
+  Retry secret 是檔案內的固定常數（loopback 等級）。非同步 channel（`lib/70`）跑在既有 blocking
+  channel 之上的 pool 執行緒：kernel 等待、沒有忙等；close 不保證喚醒已阻塞的 recv，lib 標頭寫明。
+  測試 `t360_http2`、`t361_http3`（loopback）、`t362_http3_quic`（真 UDP）、`t353_asynch`（JDK 差分）。
+- **憑證鏈驗證、JKS KeyStore、連線池/migration 與 parallelStream（`lib/64`、`lib/71`、`lib/72`、`lib/22`）**：
+  `X509Certificate.verify` 只認 sha256WithRSAEncryption（其他 OID 具名拒絕）；`validateChain` 是本庫的
+  輔助函式（逐鏈驗簽名+效期、終端必須是 anchor 的位元組複本），不是 PKIX 路徑建構、文件裡這樣寫。
+  KeyStore 只做 JKS（SHA-1 完整性與 KeyProtector XOR 流自 OpenJDK 的 JavaKeyStore 對照實作，
+  keytool 生的 fixture 雙向互通已實測）；PKCS12 在 `getInstance` 就具名拒絕，不假裝。
+  `SimplePool` 是 `javax.sql.DataSource` 的子集實作（借出包裝的 `PooledConnection`、歸還時 rollback
+  並恢復 auto-commit、逾時具名 `SQLException`）；`Migrator` 先整段驗完版本集合才開始套用、
+  每版與記錄列同交易。`parallel()` 只標記該 stage，終端操作把來源物化切成 index 區間丟進
+  common pool、依 encounter order 合併；無界來源在消耗前具名拒絕且 stream 仍可用（`t357`）。
+  測試 `t354_keystore`（JDK 差分）、`t355_pool`（無 JDK 對照）、`t357_parallel`（JDK 差分）。
 - **RSA 簽章、X.509 解析與 SSE 客戶端（`lib/53`、`lib/64`、`lib/65`）**：`Signature` 補上簽章產生
   （PKCS#1 v1.5、CRT 私鑰運算，`t346` 與 JDK 的位元組逐字相同）；金鑰生成仍不做（金鑰由 DER 讀入）。
   X.509 是 `CertificateFactory`／`X509Certificate` 的解析子集（subject／issuer、serial、有效期、SAN、
@@ -1034,14 +1055,20 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   定位讀寫（POSIX `pread`/`pwrite` 迴圈、Windows 存讀 offset；每個傳輸是 GC 安全點並 root 陣列），
   `transferTo` 後來源位置對齊 JDK（測試抓到過一格）。鎖定不偽造：`tryLock` 回 null、`lock` 具名拒絕。
   ForkJoinPool 是單一 deque + join-helping（join 的執行緒邊等邊跑佇列裡的任務，這是有限池不死鎖的
-  機制），沒有 work stealing、沒有 per-worker deque——文件與類別註解都寫明。**實作時抓到的編譯器缺陷**：
-  子類別同名欄位遮蔽（`ForkJoinTask.result` 對上測試的 `ActionTask.result`）會讓子類別的欄位版面整組
-  消失（產生的 C 是空 struct、`_Static_assert` 擋下）。這次把 lib 欄位改名 `fjResult` 繞開並留測試
-  (`t350_forkjoin`)；遮蔽的正解還在編譯器裡，未修。
+  機制）。第一版是單一 deque，後來升級成 per-worker deque：擁有者取尾（LIFO）、竊取取頭（FIFO），
+  外部提交 round-robin，join-helping 先吃自己的尾、空了才竊取（`t356_steal`，JDK 差分）。
+  **實作第一版時抓到的編譯器缺陷（已修）**：子類別同名欄位遮蔽（`ForkJoinTask.result` 對上測試的
+  `ActionTask.result`）會讓子類別的欄位版面整組消失。根因是 C 後端 struct 成員只用 `f_<name>` 命名；
+  修法是 `util.FieldMember`：遮蔽到祖先欄位時改用長度前綴的唯一拼法，不遮蔽者拼法不變
+  （`t359_hiding` 含反射兩槽、util 單元測試；LLVM 的一處 name-keyed fallback 也加了 owner 守衛）。
+  lib/67 的欄位名 `fjResult` 就留在那裡，沒有改回去的需要。
 - **堆疊追蹤與 JDBC-over-SQLite（`tyrt.c`、`lib/68`、`lib/69`、`tyrt_sqlite.c`）**：throw 時
   以 `backtrace(3)` 捕獲位址（每物件一次、重丟不覆寫），第一次讀時讀 `/proc/self/exe` 的 ELF symtab
-  解出 `M_*` 符號——只留 `M_*` 就是跳過執行期 frame 的條件，trace 從丟出的方法開始。沒有行號、
-  frame 是 native 的、stripped 與非 Linux 是空 trace（具名降級，`t351` 以 `!linux` skip）。
+  解出 `M_*` 符號——只留 `M_*` 就是跳過執行期 frame 的條件，trace 從丟出的方法開始。`-g` 建置時
+  還有真實行號：產生器本就發 `#line`（`Debug.On` 才發），執行期多一個 `.debug_line`（v2–v5）讀取器
+  在第一次查詢時建 addr→(file,line) 表，return address 先試 `addr-1`（它命名的是下一條指令），
+  `.c` 行被濾掉、只有 `.teyru` 行會回話；沒有 DWARF 就回 `-2`/`null`（`t351` 不變，
+  `TestStackTraceLineNumbers` 用 clang 與 gcc 各跑一次）。stripped 與非 Linux 仍是空 trace。
   位址存在以物件指標為鍵的固定側表，依賴「收集器不移動物件」這條既有性質。SQLite 走 `dlopen`
   （本地宣告、不連結、不用標頭），載入不到就每入口具名 `SQLException`；新執行期檔已補
   `embed.go`、`runtimeHash`、`writeRuntime` 兩處與 notices（§6 清單）。`java.sql` 是子集：
