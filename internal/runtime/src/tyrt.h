@@ -304,6 +304,19 @@ tystr *ty_trace_method(void *e, int64_t i);
 int64_t ty_trace_line(void *e, int64_t i);
 tystr *ty_trace_file(void *e, int64_t i);
 
+/* CPU sampling profiler (tyrt.c's profiler section; lib/83_profile.teyru).
+   Armed by Profiler.start() or TEYRU_PROFILE in ty_init (ty_prof_init_env,
+   which also registers the at-exit dump to stderr); unarmed, no timer is
+   installed. ty_prof_stop_report stops sampling and returns the report:
+   a samples line, then the top self frames (leaf PCs, with counts and
+   percent) and top caller frames, symbols resolved lazily like a trace.
+   On a platform with no ELF symtab/backtrace, start answers 0 and the
+   report says the profiler is unavailable. */
+int32_t ty_prof_start(void);
+int32_t ty_prof_running0(void);
+tystr *ty_prof_stop_report(void);
+void ty_prof_init_env(void);
+
 /* Preallocated exception classes (filled by generated code at startup). */
 extern tyclass *TY_NPE, *TY_AIOOBE, *TY_SIOOBE, *TY_ARITH, *TY_CCE, *TY_NEGARR, *TY_ASSERT,
     *TY_ILLARG, *TY_ILLSTATE, *TY_NOSUCHELEM, *TY_UNSUP, *TY_ARRAYSTORE,

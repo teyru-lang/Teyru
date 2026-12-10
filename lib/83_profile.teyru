@@ -1,0 +1,40 @@
+package teyru
+
+/* The CPU sampling profiler (tyrt.c's profiler section).
+
+   Named Profiler rather than Profile because @Profile
+   (lib/17_container.teyru) already owns that name in this package.
+
+   start() arms a SIGPROF/setitimer sampler (5 ms by default);
+   TEYRU_PROFILE=1 arms it at startup instead and dumps the report to
+   stderr at exit, and TEYRU_PROFILE set to a number arms it with that
+   many microseconds between samples. Unarmed, no timer is installed, so
+   a program that never starts it pays nothing. stop() disarms the
+   sampler and returns the report: a samples line, then the top self
+   frames (where the PCs were interrupted, with counts and percent) and
+   the top caller frames. dump() is the same report, so it can be asked
+   for again after stop. On a platform with no ELF symtab the sampler is
+   unavailable: start leaves isRunning() false and the report says so. */
+class Profiler {
+  private Profiler() {}
+
+  private static native void start0()
+  private static native String stopReport0()
+  private static native boolean running0()
+
+  public static void start() {
+    start0()
+  }
+
+  public static String stop() {
+    return stopReport0()
+  }
+
+  public static String dump() {
+    return stopReport0()
+  }
+
+  public static boolean isRunning() {
+    return running0()
+  }
+}

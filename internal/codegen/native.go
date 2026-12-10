@@ -147,7 +147,13 @@ var nativeTable = map[string]nativeFn{
 	"Throwable.traceMethod0(I)": {fn: "ty_trace_method", recv: "void*"},
 	"Throwable.traceLine0(I)":   {fn: "ty_trace_line", recv: "void*"},
 	"Throwable.traceFile0(I)":   {fn: "ty_trace_file", recv: "void*"},
-	"Class.getName()":           {fn: "ty_class_name", recv: "void*"},
+	// The CPU sampling profiler (lib/83_profile.teyru, tyrt.c): static
+	// natives with no receiver; stopReport0 stops the sampler and
+	// returns the report string.
+	"Profiler.start0()":      {fn: "ty_prof_start"},
+	"Profiler.stopReport0()": {fn: "ty_prof_stop_report"},
+	"Profiler.running0()":    {fn: "ty_prof_running0"},
+	"Class.getName()":        {fn: "ty_class_name", recv: "void*"},
 
 	// ---- java.lang.Thread
 	//

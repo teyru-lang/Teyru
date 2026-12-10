@@ -1,4 +1,11 @@
 /* tyrt.c - Teyru native runtime. */
+/* _GNU_SOURCE exposes REG_RIP (the interrupted PC in a signal ucontext),
+   which the profiler's handler reads; without it the self sample has no
+   leaf. Defined before any include so the feature test applies everywhere
+   this file pulls headers in. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
 #include "tyrt.h"
 
 #include <stdio.h>
@@ -1893,9 +1900,13 @@ __attribute__((noinline)) static int32_t ty_trace_capture_bt(void **buf) {
 static void ty_trace_capture(void *e) {
   void *buf[TY_TRACE_MAX];
   int32_t n = 0;
+  tyclass *cls = ((tyobj *)e)->cls;
   typlat_mutex_lock(&ty_trace_lock);
   for (int32_t i = 0; i < TY_TRACE_SLOTS; i++) {
-    if (ty_traces[i].obj == e) {
+    /* The class is part of the identity: a new throwable allocated at a dead
+       one's address must not inherit its trace, which ty_trace_copy would
+       then reject anyway, leaving no slot until the ring wraps. */
+    if (ty_traces[i].obj == e && ty_traces[i].cls == cls) {
       typlat_mutex_unlock(&ty_trace_lock);
       return; /* captured at the first throw; a rethrow keeps that trace */
     }
@@ -1908,7 +1919,7 @@ static void ty_trace_capture(void *e) {
 #endif
   typlat_mutex_lock(&ty_trace_lock);
   for (int32_t i = 0; i < TY_TRACE_SLOTS; i++) {
-    if (ty_traces[i].obj == e) {
+    if (ty_traces[i].obj == e && ty_traces[i].cls == cls) {
       typlat_mutex_unlock(&ty_trace_lock);
       return;
     }
@@ -1916,7 +1927,7 @@ static void ty_trace_capture(void *e) {
   tytrace_slot *s = &ty_traces[ty_trace_next];
   ty_trace_next = (ty_trace_next + 1) % TY_TRACE_SLOTS;
   s->obj = e;
-  s->cls = ((tyobj *)e)->cls;
+  s->cls = cls;
   s->n = n;
   memcpy(s->addrs, buf, (size_t)n * sizeof(void *));
   typlat_mutex_unlock(&ty_trace_lock);
@@ -2007,11 +2018,16 @@ static void ty_load_syms(void) {
           (t != STT_FUNC && t != STT_NOTYPE))
         continue;
       const char *nm = strbuf + s->st_name;
-      size_t ln = strlen(nm);
+      /* st_name is bounds-checked against the table size, but nothing
+         guaranteed a NUL before its end; bound both scans by what remains. */
+      size_t remain = (size_t)(strsh.sh_size - s->st_name);
+      const char *end = memchr(nm, '\0', remain);
+      if (!end) continue;
+      size_t ln = (size_t)(end - nm);
       /* An LTO clone suffix (.part.3, .constprop.0) names the same method's
          spill code; truncating at the dot keeps the mangled name whole,
          because a mangled name never contains one. */
-      const char *dot = strchr(nm, '.');
+      const char *dot = memchr(nm, '.', ln);
       if (dot) ln = (size_t)(dot - nm);
       char *copy = (char *)malloc(ln + 1);
       if (!copy) continue;
@@ -2038,11 +2054,14 @@ done:
 }
 
 static const char *ty_sym_for(uintptr_t runtime_addr) {
-  if (!ty_syms_tried) {
+  /* Acquire/release on the tried flag publishes the tables the loader
+     filled under ty_sym_lock, so the unlocked fast path reads them
+     with a happens-before edge instead of racing the store. */
+  if (__atomic_load_n(&ty_syms_tried, __ATOMIC_ACQUIRE) == 0) {
     typlat_mutex_lock(&ty_sym_lock);
-    if (!ty_syms_tried) {
+    if (__atomic_load_n(&ty_syms_tried, __ATOMIC_ACQUIRE) == 0) {
       ty_load_syms();
-      ty_syms_tried = 1;
+      __atomic_store_n(&ty_syms_tried, 1, __ATOMIC_RELEASE);
     }
     typlat_mutex_unlock(&ty_sym_lock);
   }
@@ -2738,11 +2757,13 @@ static int ty_is_src_file(const char *f) {
    is past that sequence's end. NULL when no row names a source file
    there. */
 static const tyline_row *ty_line_lookup(uintptr_t runtime_addr) {
-  if (!ty_lines_tried) {
+  /* Same publication rule as ty_sym_for: the release store pairs
+     with the acquire load that lets the fast path read the rows. */
+  if (__atomic_load_n(&ty_lines_tried, __ATOMIC_ACQUIRE) == 0) {
     typlat_mutex_lock(&ty_line_lock);
-    if (!ty_lines_tried) {
+    if (__atomic_load_n(&ty_lines_tried, __ATOMIC_ACQUIRE) == 0) {
       ty_load_lines();
-      ty_lines_tried = 1;
+      __atomic_store_n(&ty_lines_tried, 1, __ATOMIC_RELEASE);
     }
     typlat_mutex_unlock(&ty_line_lock);
   }
@@ -2839,6 +2860,268 @@ tystr *ty_trace_file(void *e, int64_t i) {
   return NULL;
 #endif
 }
+
+/* ------------------------------------------------------------------ profiler */
+/* SIGPROF/setitimer sampler (lib/83_profile.teyru). Off unless armed;
+   off installs no timer. A sample is the leaf PC from the signal
+   ucontext plus backtrace(3) PCs, in a fixed BSS ring claimed by one
+   atomic fetch-add: no lock or allocation in the handler. Resolution
+   is lazy via the ELF symtab above. backtrace(3) is not async-signal-
+   safe by POSIX (glibc unwinder locks), so it is pre-warmed at start,
+   re-entry is refused, and SIGPROF is masked in the handler; the leaf
+   PC needs none of that. A program SIGPROF timer is displaced while
+   sampling runs (handler restored on stop, timer not). Linux/ELF only. */
+#ifdef TY_TRACE_LINUX
+#include "signal.h"
+#include "sys/time.h"
+#include "ucontext.h"
+#define TY_PROF_MAX 16384
+#define TY_PROF_FRAMES 16
+typedef struct typrof_sample {
+  uintptr_t leaf;
+  uintptr_t frames[TY_PROF_FRAMES];
+  int32_t nframes;
+} typrof_sample;
+static typrof_sample ty_prof_ring[TY_PROF_MAX];
+static volatile uint64_t ty_prof_taken = 0;
+static volatile sig_atomic_t ty_prof_running = 0;
+static volatile sig_atomic_t ty_prof_in_handler = 0;
+static int ty_prof_installed = 0;
+static struct sigaction ty_prof_old;
+static int64_t ty_prof_interval_us = 5000;
+static void ty_prof_handler(int sig, siginfo_t *info, void *uctx) {
+  (void)sig;
+  (void)info;
+  if (!ty_prof_running || ty_prof_in_handler) return;
+  ty_prof_in_handler = 1;
+  uintptr_t leaf = 0;
+#if defined(__x86_64__)
+  leaf = (uintptr_t)((ucontext_t *)uctx)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+  leaf = (uintptr_t)((ucontext_t *)uctx)->uc_mcontext.pc;
+#endif
+  uint64_t slot = __atomic_fetch_add(&ty_prof_taken, 1, __ATOMIC_RELAXED);
+  typrof_sample *s = &ty_prof_ring[slot % TY_PROF_MAX];
+  s->leaf = leaf;
+  void *bt[TY_PROF_FRAMES];
+  int32_t n = backtrace(bt, TY_PROF_FRAMES);
+  s->nframes = 0;
+  if (n > 0) {
+    if (n > TY_PROF_FRAMES) n = TY_PROF_FRAMES;
+    for (int32_t i = 0; n > i; i++) s->frames[i] = (uintptr_t)bt[i];
+    s->nframes = n;
+  }
+  ty_prof_in_handler = 0;
+}
+/* Bounded spin for a handler already walking: disarming the timer stops
+   new deliveries, and one in flight finishes inside the spin on any
+   healthy unwind. A handler wedged in the unwinder (the caveat above)
+   is not waited on forever. */
+static void ty_prof_wait_idle(void) {
+  for (int32_t i = 0; 1000000 > i && ty_prof_in_handler; i++) {
+  }
+}
+static void ty_prof_stop_c(void) {
+  struct itimerval it;
+  memset(&it, 0, sizeof it);
+  setitimer(ITIMER_PROF, &it, NULL);
+  ty_prof_running = 0;
+  ty_prof_wait_idle();
+  if (ty_prof_installed) {
+    sigaction(SIGPROF, &ty_prof_old, NULL);
+    ty_prof_installed = 0;
+  }
+}
+static int32_t ty_prof_start_c(void) {
+  if (ty_prof_running) return 1;
+  ty_prof_stop_c();
+  memset(ty_prof_ring, 0, sizeof ty_prof_ring);
+  __atomic_store_n(&ty_prof_taken, 0, __ATOMIC_RELAXED);
+  /* First unwinder use happens here, in ordinary context. */
+  void *warm[TY_PROF_FRAMES];
+  (void)backtrace(warm, TY_PROF_FRAMES);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = ty_prof_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  if (sigaction(SIGPROF, &sa, &ty_prof_old) != 0) return 0;
+  ty_prof_installed = 1;
+  ty_prof_running = 1;
+  struct itimerval it;
+  memset(&it, 0, sizeof it);
+  it.it_interval.tv_sec = ty_prof_interval_us / 1000000;
+  it.it_interval.tv_usec = (long)(ty_prof_interval_us % 1000000);
+  it.it_value = it.it_interval;
+  if (setitimer(ITIMER_PROF, &it, NULL) != 0) {
+    ty_prof_stop_c();
+    return 0;
+  }
+  return 1;
+}
+typedef struct typrof_buf {
+  char *s;
+  size_t len, cap;
+} typrof_buf;
+static void typrof_putf(typrof_buf *b, const char *fmt, ...) {
+  for (;;) {
+    if (b->cap == 0 || b->len == b->cap) {
+      size_t nc = b->cap ? b->cap * 2 : 1024;
+      char *ns = (char *)realloc(b->s, nc);
+      if (!ns) return;
+      b->s = ns;
+      b->cap = nc;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int32_t w = vsnprintf(b->s + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (0 > w) return;
+    if ((size_t)w > b->cap - b->len) {
+      b->cap = b->len + (size_t)w + 1;
+      char *ns = (char *)realloc(b->s, b->cap);
+      if (!ns) return;
+      b->s = ns;
+      continue;
+    }
+    b->len += (size_t)w;
+    return;
+  }
+}
+typedef struct typrof_entry {
+  char name[512];
+  int64_t count;
+} typrof_entry;
+typedef struct typrof_agg {
+  typrof_entry *v;
+  int32_t n, cap;
+} typrof_agg;
+static void typrof_add(typrof_agg *a, const char *name) {
+  for (int32_t i = 0; a->n > i; i++) {
+    if (strcmp(a->v[i].name, name) == 0) {
+      a->v[i].count++;
+      return;
+    }
+  }
+  if (a->n == a->cap) {
+    int32_t nc = a->cap ? a->cap * 2 : 32;
+    typrof_entry *nv = (typrof_entry *)realloc(a->v, sizeof(typrof_entry) * (size_t)nc);
+    if (!nv) return;
+    a->v = nv;
+    a->cap = nc;
+  }
+  snprintf(a->v[a->n].name, sizeof a->v[a->n].name, "%s", name);
+  a->v[a->n].count = 1;
+  a->n++;
+}
+/* Display name for one PC: demangled Class.method for a generated
+   frame, the raw symbol for a runtime or libc frame, "(unknown)" past
+   the end of the symtab. */
+static void typrof_name(uintptr_t pc, char *out, size_t cap) {
+  const char *s = pc ? ty_frame_symbol((void *)pc) : NULL;
+  if (!s) {
+    snprintf(out, cap, "(unknown)");
+    return;
+  }
+  if (s[0] == 'M' && s[1] == '_') {
+    char cls[256], meth[256];
+    ty_demangle(s, cls, sizeof cls, meth, sizeof meth);
+    if (cls[0]) {
+      snprintf(out, cap, "%s.%s", cls, meth);
+    } else {
+      snprintf(out, cap, "%s", meth);
+    }
+    return;
+  }
+  snprintf(out, cap, "%s", s);
+}
+static int typrof_entry_cmp(const void *a, const void *b) {
+  const typrof_entry *x = (const typrof_entry *)a;
+  const typrof_entry *y = (const typrof_entry *)b;
+  if (x->count != y->count) return x->count > y->count ? -1 : 1;
+  return strcmp(x->name, y->name);
+}
+static void typrof_emit(typrof_buf *b, const char *title, typrof_agg *a, int64_t total, int generated_only) {
+  typrof_putf(b, "%s\n", title);
+  if (a->n > 1) qsort(a->v, (size_t)a->n, sizeof(typrof_entry), typrof_entry_cmp);
+  int32_t shown = 0;
+  for (int32_t i = 0; a->n > i && 20 > shown; i++) {
+    if (generated_only && a->v[i].name[0] == '(') continue;
+    double pct = total > 0 ? 100.0 * (double)a->v[i].count / (double)total : 0.0;
+    typrof_putf(b, "  %lld %.1f%% %s\n", (long long)a->v[i].count, pct, a->v[i].name);
+    shown++;
+  }
+  if (shown == 0) typrof_putf(b, "  (none)\n");
+}
+static char *ty_prof_report_c(void) {
+  uint64_t taken = __atomic_load_n(&ty_prof_taken, __ATOMIC_RELAXED);
+  uint64_t eff = taken > TY_PROF_MAX ? TY_PROF_MAX : taken;
+  uint64_t first = taken - eff;
+  typrof_agg self;
+  typrof_agg callers;
+  memset(&self, 0, sizeof self);
+  memset(&callers, 0, sizeof callers);
+  char name[512];
+  for (uint64_t k = first; taken > k; k++) {
+    typrof_sample *s = &ty_prof_ring[k % TY_PROF_MAX];
+    typrof_name(s->leaf, name, sizeof name);
+    typrof_add(&self, name);
+    for (int32_t i = 0; s->nframes > i; i++) {
+      const char *sym = ty_frame_symbol((void *)s->frames[i]);
+      if (!sym || sym[0] != 'M' || sym[1] != '_') continue;
+      typrof_name(s->frames[i], name, sizeof name);
+      typrof_add(&callers, name);
+    }
+  }
+  typrof_buf b;
+  memset(&b, 0, sizeof b);
+  typrof_putf(&b, "samples: %lld\n", (long long)eff);
+  typrof_emit(&b, "top self frames:", &self, (int64_t)eff, 0);
+  typrof_emit(&b, "top caller frames:", &callers, (int64_t)eff, 1);
+  free(self.v);
+  free(callers.v);
+  if (!b.s) {
+    char *empty = (char *)malloc(1);
+    if (empty) empty[0] = '\0';
+    return empty;
+  }
+  return b.s;
+}
+static void ty_prof_dump_exit(void) {
+  if (!ty_prof_running) return;
+  ty_prof_stop_c();
+  char *r = ty_prof_report_c();
+  if (r) {
+    fputs(r, stderr);
+    free(r);
+  }
+}
+int32_t ty_prof_start(void) { return ty_prof_start_c(); }
+int32_t ty_prof_running0(void) { return ty_prof_running; }
+tystr *ty_prof_stop_report(void) {
+  if (ty_prof_running) ty_prof_stop_c();
+  char *r = ty_prof_report_c();
+  tystr *s = ty_str_new(r ? r : "", r ? (int64_t)strlen(r) : 0);
+  free(r);
+  return s;
+}
+void ty_prof_init_env(void) {
+  const char *v = getenv("TEYRU_PROFILE");
+  if (!v || !*v || strcmp(v, "0") == 0) return;
+  char *end = NULL;
+  long us = strtol(v, &end, 10);
+  if (end != v && end && *end == '\0' && us > 999 && 1000001 > us)
+    ty_prof_interval_us = (int64_t)us;
+  if (ty_prof_start_c()) atexit(ty_prof_dump_exit);
+}
+#else
+int32_t ty_prof_start(void) { return 0; }
+int32_t ty_prof_running0(void) { return 0; }
+tystr *ty_prof_stop_report(void) {
+  return ty_str_intern("samples: 0\nprofiler unavailable on this platform\n");
+}
+void ty_prof_init_env(void) {}
+#endif
 
 void ty_throw(void *e) {
   if (e) ty_trace_capture(e);
@@ -7333,4 +7616,7 @@ void ty_init(void) {
      is what takes the main thread's slab, exactly as it takes every other
      thread's. */
   ty_thread_init();
+  /* TEYRU_PROFILE arms the sampling profiler for a run that never calls
+     Profiler.start(); unset, this is one getenv and no timer. */
+  ty_prof_init_env();
 }
