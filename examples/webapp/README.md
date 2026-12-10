@@ -35,4 +35,4 @@ curl -s localhost:8080/todos/9                    # 空主體（記錄不存在�
 
 沒有執行緒，所以一次只服務一個連線；沒有資料庫，狀態在行程裡；沒有
 `Content-Type` 協商，回傳型別決定格式。細節與理由見
-[docs/framework.md](../../docs/framework.md)。
+[文件站〈Web 框架〉](https://docs.teyru.dev/docs/framework)。

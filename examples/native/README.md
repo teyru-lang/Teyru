@@ -23,4 +23,4 @@ hello, world
 ```
 
 `impl.c` 裡的每個符號都是 `--native-header` 產生的名字。完整說明見
-[docs/native.md](../../docs/native.md)。
+[文件站〈原生互通〉](https://docs.teyru.dev/docs/native)。

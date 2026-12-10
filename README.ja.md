@@ -43,7 +43,7 @@ teyru run hello.teyru
 （`t188_timezone`）、Spring 形のレイヤー（`t102_web`）、TLS（`t163_https_roundtrip`）、Gson（`t101_gson`）——
 をそれぞれ `teyru build --no-lto --target <os>/<arch>` で 4 つの到達可能なターゲット向けにコンパイルした。
 **上の表の各行の証拠は、そのとき実際に計測したもの**（linux/amd64 はテスト一式、arm64 は qemu 下で一式、
-windows は Wine 下で 302 本のうち 290 本）であり、クロスコンパイルのプローブ 1 回分の比率ではない。以前ここに
+windows は Wine 下で 302 本）であり、クロスコンパイルのプローブ 1 回分の比率ではない。以前ここに
 書かれていた「40 回のうち 12 回成功」は arm64 sysroot と macOS SDK のどちらもまだ準備できていなかった頃の
 古いプローブで、両者は同じことではない。arm64 を計測した後は、それを現状として残すのではなく削除すべきだった。
 
@@ -86,6 +86,11 @@ CI は `main` への push と PR のたびに `go build`、`go vet`、`go test` 
   要素型**に従ってオブジェクトをバインドする。配列も含む。
 * **Web**：HTTP/1.1 サーバー（keep-alive、chunked、cookie、フォーム、multipart、gzip、
   および `ssl(cert, key)` の TLS）、WebSocket（RFC 6455）、HTTP クライアント（`https://` を含む）、
+  HTTP/2（多重化クライアントとサーバー、h2c と TLS ALPN `h2`、`WINDOW_UPDATE` でウィンドウを補充；
+  ボディは丸ごとメモリにバッファされ、`PUSH_PROMISE` は名前付きで拒否）、HTTP/3（RFC 9114 のフレーミングと
+  QPACK を、dlopen で ngtcp2 に結んだ QUIC の上で；session resumption／0-RTT と client migration は配線済みだが、
+  client cert は行われず、trust certificate path を渡さない限り相手を検証しない）、SSE
+  （`EventSource` クライアントと `SseServer`。`retry:` は解析されて運ばれ、再接続は呼び出し側のループ）、
   そして Spring Boot 形のコンテナ——`@RestController`、
   `@RequestMapping` ファミリ、`@RequestBody`／`@PathVariable`／`@RequestParam`、
   `@ConfigurationProperties`、`@Profile`、`@PreDestroy`、`@ControllerAdvice` ＋
@@ -97,27 +102,44 @@ CI は `main` への push と PR のたびに `go build`、`go vet`、`go test` 
   名前付きの例外で拒否）、そして `java.util.concurrent` の形——`Executors`、
   `ExecutorService`、`Future`、`Callable`、`CompletableFuture`、`CountDownLatch`、
   `Semaphore`、`CyclicBarrier`、`ReentrantLock`、`ReentrantReadWriteLock`、`Exchanger`、
-  `AtomicInteger`／`AtomicLong`、`ConcurrentHashMap`。
+  `AtomicInteger`／`AtomicLong`、`ConcurrentHashMap`、`ForkJoinPool`／`ForkJoinTask`／
+  `RecursiveTask`／`RecursiveAction`（per-worker deque。引数なしコンストラクタと common pool は
+  固定で 2 個の daemon ワーカー）。`parallel()`／`parallelStream()` の終端操作のうち common pool に
+  ディスパッチするのは `forEach`、`count`、`reduce`、`collect`、`toList` の 5 つだけで、
+  `forEachOrdered` は出現順を保って sequential のままであり、無制限のソースに対する終端操作は名前付きで拒否される。
 * **暗号**：`MessageDigest`（MD5、SHA-1／224／256／384／512）、`SecureRandom`（OS の
   CSPRNG）、`Mac`（HMAC）、`Cipher`（ECB／CBC／CTR／GCM の AES-128／192／256、RSA
-  PKCS#1 v1.5）、`Signature`（RSA 検証）、`KeyFactory`（X.509／PKCS#8 DER）。すべて Teyru で
-  書かれ、OpenSSL にはリンクしない。
-* **I/O**：同期の `Socket`／`ServerSocket` と TLS、`java.nio` の `ByteBuffer`、非ブロッキングの
-  `SocketChannel`／`ServerSocketChannel`／`DatagramChannel` と `Selector`。
+  PKCS#1 v1.5）、`Signature`（RSA 署名と検証）、`KeyFactory`（X.509／PKCS#8 DER）、SHA-3
+  （SHA3-224／256／384／512）、X.509 の解析（`CertificateFactory`／`X509Certificate`。RSA 証明書のみ；
+  `verify` は SHA256withRSA のみを受け付け、`validateChain` は単純なチェーン檢查である——各リンクの
+  署名と有効期間を検証し、終端は anchor のバイトコピーであること。PKIX のパス構築ではなく、
+  revocation も name constraints もない）、`KeyStore`（JKS と PKCS12）。すべて Teyru で
+  書き、OpenSSL にはリンクしない。
+* **I/O**：同期の `Socket`／`ServerSocket` と TLS、`java.nio` の heap `ByteBuffer`、非ブロッキングの
+  `SocketChannel`／`ServerSocketChannel`／`DatagramChannel` と `Selector`、`FileChannel`
+（位置指定の読み書きと `transferTo`。`tryLock` は取得できなければ null を返し、`lock` は名前付きで拒否）、
+  そして非同期チャネル（`AsynchronousSocketChannel`／`AsynchronousFileChannel`。pool スレッド上の
+  ブロッキング操作）。
 * **子プロセス**：`ProcessBuilder`／`Process`（三つのストリーム、作業ディレクトリ、環境、
   終了コード、`destroy`）。
+* **データ**：`java.sql` のサブセット（SQLite 専用、`jdbc:sqlite:`。他の URL は名前付きで拒否）、
+  `SimplePool`／`DataSource` 接続プール、`Migrator` マイグレーションランナー、さらにその上の
+  アノテーション駆動の ORM（`@Table`／`@Id`／`@Column`。単一の整数 `@Id`、relations なし）。
 * **データ形式とロケール**：CSV（`CsvReader`／`CsvWriter`、RFC 4180）、TOML 1.0（`TomlDocument`）、
   XML 1.0（`XmlDocument`。`DOCTYPE` は名前付きの拒否——内部 DTD は実体を再定義でき、
   それが XXE の穴だから）、YAML 1.2（`YamlDocument`。アンカー・エイリアス・タグは名前付きの拒否）、
   そして `Locale` と `DateFormatSymbols` が各ロケールの実際の数値・通貨・日付パターンと名前を
-  持ちます（OpenJDK 21 から読み出し）。
+  持ちます（OpenJDK 21 から読み出し）。6 つの標準 `Charset`（UTF-8／US-ASCII／ISO-8859-1／
+  UTF-16／BE／LE）、`Date`／`Calendar`／`GregorianCalendar`、`Collator`、`BreakIterator`
+  （簡略版 UAX #29）、`ResourceBundle`（`.properties` のみ、作業ディレクトリを検索）。
 * **その他**：`CRC32`、`Adler32`、deflate／inflate と gzip、`BigInteger`／`BigDecimal`、
   リフレクション（`java.lang.reflect` の形、アノテーションのメタデータを含む）、
   `java.util.logging` 形のログ。
 
 ## ツール
 
-4 つのツールはプラグインではなく、同じ `teyru` の中にあります。
+ツールはプラグインではなく、同じ `teyru` の中にあります（下の 4 項目のほかに `emit`／
+`emit-llvm`／`emit-java`、`get`、`mod init`／`mod tidy`、`version` も同じバイナリにあります）。
 
 | ツール | すること |
 |---|---|

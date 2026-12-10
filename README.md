@@ -43,7 +43,7 @@ teyru run hello.teyru
 （`t188_timezone`）、Spring 形狀的那一層（`t102_web`）、TLS（`t163_https_roundtrip`）與
 Gson（`t101_gson`）——各以 `teyru build --no-lto --target <os>/<arch>` 編四個可達的目標。
 **上表每一列的證據是那一次真正量到的東西**（linux/amd64 整套測試、arm64 在 qemu 下整套、
-windows 在 Wine 下 302 支裡的 290 支），不是一次跨編譯探針的比例；先前這裡寫過的「40 次裡 12 次成功」
+windows 在 Wine 下 302 支），不是一次跨編譯探針的比例；先前這裡寫過的「40 次裡 12 次成功」
 是 arm64 sysroot 與 macOS SDK 都還沒準備好時的舊探針，兩件事都不是同一件事，量到 arm64
 之後它就該被刪掉而不是留著當現況。
 
@@ -81,7 +81,12 @@ CI 在每次 push 到 `main` 與每個 PR 上跑 `go build`、`go vet` 與整套
   `JsonSerializer`／`JsonDeserializer`、串流 `JsonReader`／`JsonWriter`。容器會依**宣告的
   元素型別**綁定物件，包含陣列。
 * **Web**：HTTP/1.1 伺服器（keep-alive、chunked、cookie、表單、multipart、gzip，
-  以及 `ssl(cert, key)` 的 TLS）、WebSocket（RFC 6455）、HTTP 客戶端（含 `https://`），
+  以及 `ssl(cert, key)` 的 TLS）、WebSocket（RFC 6455）、HTTP 客戶端（含 `https://`）、
+  HTTP/2（多工客戶端與伺服器、h2c 與 TLS ALPN `h2`、窗口靠 `WINDOW_UPDATE` 補回；
+  本體整份緩衝在記憶體、`PUSH_PROMISE` 具名拒絕）、HTTP/3（RFC 9114 framing 與 QPACK
+  跑在經 dlopen 綁 ngtcp2 的 QUIC 之上；session resumption／0-RTT 與 client migration 已接線，
+  但 client cert 不做、未給 trust certificate path 時不驗證 peer）、SSE
+  （`EventSource` 客戶端與 `SseServer`；`retry:` 被解析與攜帶，重連是呼叫端的迴圈），
   以及 Spring Boot 形狀的容器——`@RestController`、
   `@RequestMapping` 家族、`@RequestBody`／`@PathVariable`／`@RequestParam`、
   `@ConfigurationProperties`、`@Profile`、`@PreDestroy`、`@ControllerAdvice` ＋
@@ -93,24 +98,40 @@ CI 在每次 push 到 `main` 與每個 PR 上跑 `go build`、`go vet` 與整套
   以具名例外拒絕），以及 `java.util.concurrent` 的形狀——`Executors`、
   `ExecutorService`、`Future`、`Callable`、`CompletableFuture`、`CountDownLatch`、
   `Semaphore`、`CyclicBarrier`、`ReentrantLock`、`ReentrantReadWriteLock`、
-  `Exchanger`、`AtomicInteger`／`AtomicLong`、`ConcurrentHashMap`。
+  `Exchanger`、`AtomicInteger`／`AtomicLong`、`ConcurrentHashMap`、
+  `ForkJoinPool`／`ForkJoinTask`／`RecursiveTask`／`RecursiveAction`（per-worker deque；
+  無引數建構子與 common pool 固定是 2 個 worker、daemon）。`parallel()`／
+  `parallelStream()` 只有 `forEach`、`count`、`reduce`、`collect`、`toList` 五個終端操作
+  會丟到 common pool，`forEachOrdered` 保持順序地 sequential，無界來源的終端操作具名拒絕。
 * **密碼學**：`MessageDigest`（MD5、SHA-1／224／256／384／512）、`SecureRandom`（系統
   CSPRNG）、`Mac`（HMAC）、`Cipher`（AES-128／192／256 於 ECB／CBC／CTR／GCM，RSA
-  PKCS#1 v1.5）、`Signature`（RSA 驗證）、`KeyFactory`（X.509／PKCS#8 DER），全部以
-  Teyru 撰寫、不連結 OpenSSL。
-* **I/O**：同步的 `Socket`／`ServerSocket` 與 TLS；`java.nio` 的 `ByteBuffer`、非阻塞
-  `SocketChannel`／`ServerSocketChannel`／`DatagramChannel` 與 `Selector`。
+  PKCS#1 v1.5）、`Signature`（RSA 簽章與驗證）、`KeyFactory`（X.509／PKCS#8 DER）、
+  SHA-3（SHA3-224／256／384／512）、X.509 解析（`CertificateFactory`／`X509Certificate`，
+  只認 RSA 憑證；`verify` 只認 SHA256withRSA，`validateChain` 是簡單的鏈檢查——逐鏈驗簽名與
+  效期、終端須為 anchor 的位元組複本，不是 PKIX 路徑建構、無 revocation 與 name constraints）、
+  `KeyStore`（JKS 與 PKCS12），全部以 Teyru 撰寫、不連結 OpenSSL。
+* **I/O**：同步的 `Socket`／`ServerSocket` 與 TLS；`java.nio` 的 heap `ByteBuffer`、非阻塞
+  `SocketChannel`／`ServerSocketChannel`／`DatagramChannel` 與 `Selector`、`FileChannel`
+（定位讀寫與 `transferTo`；`tryLock` 未取得時回 null、`lock` 具名拒絕）、非同步 channel
+  （`AsynchronousSocketChannel`／`AsynchronousFileChannel`，跑在 pool 執行緒上的 blocking 操作）。
 * **子行程**：`ProcessBuilder`／`Process`（三個串流、目錄、環境、結束碼、`destroy`）。
+* **資料**：`java.sql` 子集（SQLite 專用，`jdbc:sqlite:`；其他 URL 具名拒絕）、
+  `SimplePool`／`DataSource` 連線池、`Migrator` migration runner，以及在其上的註解式
+  ORM（`@Table`／`@Id`／`@Column`；單一整數 `@Id`、無 relations）。
 * **資料格式與地區**：CSV（`CsvReader`／`CsvWriter`，RFC 4180）、TOML 1.0（`TomlDocument`）、
   XML 1.0（`XmlDocument`；`DOCTYPE` 是具名拒絕，因為內部 DTD 可以改寫實體——那是 XXE 的洞）、
   YAML 1.2（`YamlDocument`；錨點、別名與標籤具名拒絕）；`Locale` 與 `DateFormatSymbols`
-  帶著每個 locale 真正的數字、貨幣、日期 pattern 與名稱（讀自 OpenJDK 21）。
+  帶著每個 locale 真正的數字、貨幣、日期 pattern 與名稱（讀自 OpenJDK 21）、六種標準
+  `Charset`（UTF-8／US-ASCII／ISO-8859-1／UTF-16／BE／LE）、`Date`／`Calendar`／
+  `GregorianCalendar`、`Collator`、`BreakIterator`（簡化版 UAX #29）、`ResourceBundle`
+  （只讀 `.properties`，查工作目錄）。
 * **其他**：`CRC32`、`Adler32`、deflate／inflate 與 gzip、`BigInteger`／`BigDecimal`、
   反射（`java.lang.reflect` 的形狀，含註解的中繼資料）、`java.util.logging` 形狀的日誌。
 
 ## 工具鏈
 
-四個工具在同一支 `teyru` 裡，沒有外掛：
+工具都在同一支 `teyru` 裡，沒有外掛（下表四項之外，`emit`／`emit-llvm`／`emit-java`、
+`get`、`mod init`／`mod tidy` 與 `version` 也在同一支二進位裡）：
 
 | 工具 | 做什麼 |
 |---|---|

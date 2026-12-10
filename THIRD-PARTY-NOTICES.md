@@ -5,8 +5,9 @@
 > 編譯器只用 Go 標準函式庫，`go.mod` 沒有任何外部模組依賴。產生執行檔會連結到的第三方程式碼
 > 有三處：POSIX 目標上的 OpenSSL（TLS，動態連結）、`windows/amd64` 目標上的 mingw-w64 執行期
 > （`-static`，靜態連結進產物），以及**主機自己**的 IANA tzdata（由主機散布，本專案不散布、
-> 不內建）。執行期本身（`internal/runtime/src`）與標準程式庫（`lib/*.teyru`）都是本專案的原創
-> 程式碼。
+> 不內建）。另外有兩處是執行期以 `dlopen` 載入、由主機提供，本專案不連結也不散布的程式庫：
+> SQLite（`lib/69` 的 `java.sql` 底層）與 ngtcp2（`lib/74` 的 QUIC 底層）；載入不到就具名拒絕。
+> 執行期本身（`internal/runtime/src`）與標準程式庫（`lib/*.teyru`）都是本專案的原創程式碼。
 >
 > 這份清單不是靠人記住的：`scripts/check-notices.sh`（`make notices`）拿它對照倉庫——執行期的
 > 檔案清單、OpenSSL 的版本下限、`windows/amd64` 的連結旗標、tzdata 的讀取路徑、授權檔案是否
@@ -50,6 +51,8 @@ Go 標準函式庫以 BSD 3-Clause 授權釋出，條文見
 | mingw-w64 執行期（crt 與 winpthreads） | `windows/amd64` 目標的 C 執行期與執行緒；那個目標用 `x86_64-w64-mingw32-gcc` 加上 `-static` 建置 | Zope Public License 2.1（`mingw64-crt` 套件附的 `COPYING`；同一個套件的 `DISCLAIMER.PD` 另外標明部分檔案為 public domain，實際檔案另有標成 BSD 或 LGPL 的部分） | **靜態連結進產物**，所以散布執行檔就是散布它 |
 | Microsoft C 執行期與 Windows 系統 DLL（`msvcrt.dll`、`KERNEL32.dll`、`WS2_32.dll`） | Windows 目標的 C 函式庫與 Winsock | Windows 的一部分 | 不散布；產物只有 import，載入時由系統提供 |
 | 主機的 IANA tzdata（TZif 檔） | `lib/46_timezone.teyru` 讀時區資料庫 | 由散布它的主機決定。本機（Fedora 44）的 `tzdata` 套件標為 `LicenseRef-Fedora-Public-Domain AND (GPL-2.0-only WITH ClassPath-exception-2.0)` | **不散布、不內建**；見下面〈tzdata〉 |
+| SQLite（`libsqlite3.so.0`） | `lib/69` 的 `java.sql` 子集；執行期在 `internal/runtime/src/tyrt_sqlite.c` 以 `dlopen` 載入，本地宣告 API 切片，不連結、不用標頭 | Public Domain（SQLite 專案） | 不散布；主機提供，載入不到就具名 `SQLException` |
+| ngtcp2 + libngtcp2_crypto-ossl（`libngtcp2.so.16`、`libngtcp2_crypto_ossl.so.0`） | `lib/74` 的 HTTP/3 QUIC transport；執行期在 `internal/runtime/src/tyrt_quic.c` 以 `dlopen` 載入（另經它用主機的 libssl/libcrypto 做 TLS 1.3），本地宣告 API 切片、`_Static_assert` 釘住結構尺寸，不連結、不用標頭 | MIT（Copyright (c) 2016 ngtcp2 contributors，條文保留在 ngtcp2 發行物中） | 不散布；主機提供，載入不到就具名 `IOException`。綁定對 ngtcp2 1.16 與 1.22 都可用（callbacks 只傳雙方都懂的 V2 前綴） |
 
 ### OpenSSL
 
@@ -72,6 +75,13 @@ libssl 的條款不隨我們的執行檔散布。
 都不在 1.0.x 裡。下限寫在編譯期，所以拿 1.0.2 的標頭建置看到的是那句話，而不是一個他沒寫過的
 執行期檔案裡成頁的「未宣告的識別字」。`scripts/check-notices.sh` 從那個 `#if` 讀出十六進位的
 下限，比對的就是本節這一個字串。
+
+### SQLite 與 ngtcp2（`dlopen`）
+
+這兩個是執行期載入、不是連結：產物裡只有 `dlopen` 的名字與本專案自述的 API 切片宣告，
+沒有它們的程式碼。SQLite 是 public domain；ngtcp2 是 MIT，它的著作權聲明隨它的發行物保留，
+本專案不散布它的程式碼，所以這裡只列名與授權種類。版本上 QUIC 綁定需要 ngtcp2 ≥ 1.16
+（它的 callbacks ABI 在 1.16 與 1.22 之間以 V2 為共同前綴），低於此或載入不到都走具名拒絕的路。
 
 ### mingw-w64 執行期
 

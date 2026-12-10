@@ -43,7 +43,7 @@ teyru run hello.teyru
 （`t188_timezone`）、Spring 形状的那一层（`t102_web`）、TLS（`t163_https_roundtrip`）与
 Gson（`t101_gson`）——各以 `teyru build --no-lto --target <os>/<arch>` 编四个可达的目标。
 **上表每一列的证据是那一次真正测到的东西**（linux/amd64 整套测试、arm64 在 qemu 下整套、
-windows 在 Wine 下 302 个里的 290 个），不是一次跨编译探针的比例；先前这里写过的「40 次里 12 次成功」
+windows 在 Wine 下 302 个），不是一次跨编译探针的比例；先前这里写过的「40 次里 12 次成功」
 是 arm64 sysroot 与 macOS SDK 都还没准备好时的旧探针，两件事都不是同一件事，测到 arm64
 之后它就应当被删掉而不是留着当现状。
 
@@ -81,7 +81,12 @@ CI 在每次推送到 `main` 与每个 PR 上运行 `go build`、`go vet` 与整
   `JsonSerializer`／`JsonDeserializer`、流式 `JsonReader`／`JsonWriter`。容器会依**声明的
   元素类型**绑定对象，包含数组。
 * **Web**：HTTP/1.1 服务器（keep-alive、chunked、cookie、表单、multipart、gzip，
-  以及 `ssl(cert, key)` 的 TLS）、WebSocket（RFC 6455）、HTTP 客户端（含 `https://`），
+  以及 `ssl(cert, key)` 的 TLS）、WebSocket（RFC 6455）、HTTP 客户端（含 `https://`）、
+  HTTP/2（多工客户端与服务器、h2c 与 TLS ALPN `h2`、窗口靠 `WINDOW_UPDATE` 补回；
+  本体整份缓存在内存、`PUSH_PROMISE` 具名拒绝）、HTTP/3（RFC 9114 framing 与 QPACK
+  跑在经 dlopen 绑 ngtcp2 的 QUIC 之上；session resumption／0-RTT 与 client migration 已接线，
+  但 client cert 不做、未给 trust certificate path 时不验证 peer）、SSE
+  （`EventSource` 客户端与 `SseServer`；`retry:` 被解析与携带，重连是调用端的循环），
   以及 Spring Boot 形状的容器——`@RestController`、
   `@RequestMapping` 家族、`@RequestBody`／`@PathVariable`／`@RequestParam`、
   `@ConfigurationProperties`、`@Profile`、`@PreDestroy`、`@ControllerAdvice` ＋
@@ -93,24 +98,40 @@ CI 在每次推送到 `main` 与每个 PR 上运行 `go build`、`go vet` 与整
   以具名异常拒绝），以及 `java.util.concurrent` 的形状——`Executors`、
   `ExecutorService`、`Future`、`Callable`、`CompletableFuture`、`CountDownLatch`、
   `Semaphore`、`CyclicBarrier`、`ReentrantLock`、`ReentrantReadWriteLock`、
-  `Exchanger`、`AtomicInteger`／`AtomicLong`、`ConcurrentHashMap`。
+  `Exchanger`、`AtomicInteger`／`AtomicLong`、`ConcurrentHashMap`、
+  `ForkJoinPool`／`ForkJoinTask`／`RecursiveTask`／`RecursiveAction`（per-worker deque；
+  无参数构造器与 common pool 固定是 2 个 worker、daemon）。`parallel()`／
+  `parallelStream()` 只有 `forEach`、`count`、`reduce`、`collect`、`toList` 五个终端操作
+  会丢到 common pool，`forEachOrdered` 保持顺序地 sequential，无界来源的终端操作具名拒绝。
 * **密码学**：`MessageDigest`（MD5、SHA-1／224／256／384／512）、`SecureRandom`（系统
   CSPRNG）、`Mac`（HMAC）、`Cipher`（AES-128／192／256 于 ECB／CBC／CTR／GCM，RSA
-  PKCS#1 v1.5）、`Signature`（RSA 验證）、`KeyFactory`（X.509／PKCS#8 DER），全部以
-  Teyru 撰写、不链接 OpenSSL。
-* **I/O**：同步的 `Socket`／`ServerSocket` 与 TLS；`java.nio` 的 `ByteBuffer`、非阻塞
-  `SocketChannel`／`ServerSocketChannel`／`DatagramChannel` 与 `Selector`。
+  PKCS#1 v1.5）、`Signature`（RSA 签名与验证）、`KeyFactory`（X.509／PKCS#8 DER）、
+  SHA-3（SHA3-224／256／384／512）、X.509 解析（`CertificateFactory`／`X509Certificate`，
+  只认 RSA 证书；`verify` 只认 SHA256withRSA，`validateChain` 是简单的链检查——逐链验签名与
+  有效期、终端须为 anchor 的字节副本，不是 PKIX 路径构建、无 revocation 与 name constraints）、
+  `KeyStore`（JKS 与 PKCS12），全部以 Teyru 撰写、不链接 OpenSSL。
+* **I/O**：同步的 `Socket`／`ServerSocket` 与 TLS；`java.nio` 的 heap `ByteBuffer`、非阻塞
+  `SocketChannel`／`ServerSocketChannel`／`DatagramChannel` 与 `Selector`、`FileChannel`
+（定位读写与 `transferTo`；`tryLock` 未取得时回 null、`lock` 具名拒绝）、异步 channel
+  （`AsynchronousSocketChannel`／`AsynchronousFileChannel`，跑在 pool 线程上的 blocking 操作）。
 * **子进程**：`ProcessBuilder`／`Process`（三个流、目录、环境、退出码、`destroy`）。
+* **数据**：`java.sql` 子集（SQLite 专用，`jdbc:sqlite:`；其他 URL 具名拒绝）、
+  `SimplePool`／`DataSource` 连接池、`Migrator` migration runner，以及在其上的注解式
+  ORM（`@Table`／`@Id`／`@Column`；单一整数 `@Id`、无 relations）。
 * **数据格式与地区**：CSV（`CsvReader`／`CsvWriter`，RFC 4180）、TOML 1.0（`TomlDocument`）、
   XML 1.0（`XmlDocument`；`DOCTYPE` 是具名拒绝，因为内部 DTD 可以改写实体——那是 XXE 的洞）、
   YAML 1.2（`YamlDocument`；锚点、别名与标签具名拒绝）；`Locale` 与 `DateFormatSymbols`
-  带有每个 locale 真正的数字、货币、日期 pattern 与名称（读自 OpenJDK 21）。
+  带有每个 locale 真正的数字、货币、日期 pattern 与名称（读自 OpenJDK 21）、六种标准
+  `Charset`（UTF-8／US-ASCII／ISO-8859-1／UTF-16／BE／LE）、`Date`／`Calendar`／
+  `GregorianCalendar`、`Collator`、`BreakIterator`（简化版 UAX #29）、`ResourceBundle`
+  （只读 `.properties`，查工作目录）。
 * **其他**：`CRC32`、`Adler32`、deflate／inflate 与 gzip、`BigInteger`／`BigDecimal`、
   反射（`java.lang.reflect` 的形状，含注解的元数据）、`java.util.logging` 形状的日志。
 
 ## 工具链
 
-四个工具在同一个 `teyru` 里，不是插件：
+工具都在同一个 `teyru` 里，不是插件（下表四项之外，`emit`／`emit-llvm`／`emit-java`、
+`get`、`mod init`／`mod tidy` 与 `version` 也在同一个二进制里）：
 
 | 工具 | 做什么 |
 |---|---|

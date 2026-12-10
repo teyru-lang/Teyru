@@ -466,6 +466,8 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   `t290_daemon_exit.teyru`、`t291_thread_local.teyru`。**沒有的**：優先權、
   `ThreadGroup`、堆疊大小與逾時的 `join(long)`、中斷阻塞 I/O，以及未處理例外的
   handler（執行期印出 Java 預設處理常式那一行，然後結束那個執行緒、行程繼續）。
+  （更正：優先權與未處理例外 handler 後來已補，見下面「未攔截例外的處理常式」與
+  `Thread.State` 兩條；這句保留的是當時的清單，不再是現況。）
   **虛擬執行緒**（`Thread.startVirtualThread`／`Thread.ofVirtual()`／`isVirtual()`）
   是 ucontext 上的 M:N：每個虛擬執行緒有自己的堆疊，停在執行期自己的阻塞點
   （`sleep`、`join`、`wait`、socket 與檔案的讀寫、accept／connect）時讓出 carrier，
@@ -650,6 +652,10 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   `StackOverflowError` 的函式序言檢查 +2,256、之後 TLS 可達性那次的 +120。**這種數字只有被量
   才會對**——它先前是 54.6 KB，兩個月沒人重量的結果。
   **2026-10-16 重量：97,888 位元組**，而中間有一段**一個月的退步**，成因是兩個獨立的東西：
+  （日子要記清：這是 2026-10-16 當天的量測，之後同一個檔案量到的值不同——
+  `t342` 那一輪前後都是 **109,608** 位元組（`-O2`，見下面原子欄位更新器那條），
+  README 量測表（2026-10-20）記的是 **105,416** 位元組。引用 hello 大小要帶日期與量測日，
+  不要把 97,888 當成現在的值。）
   ①**`CharSequence` 的 `chars()`／`codePoints()` 預設方法**（PR #182 帶進來的）回傳 `IntStream`，
   於是**每一個實作它的類別的 vtable 都讓整個 stream 程式庫可達**——而 `String` 就是其中一個，
   在每一支程式裡：hello 由 66,808 變成 **618,080**，把那兩個預設從介面拿掉（`String` 與兩個
@@ -1050,8 +1056,10 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
 - **RSA 簽章、X.509 解析與 SSE 客戶端（`lib/53`、`lib/64`、`lib/65`）**：`Signature` 補上簽章產生
   （PKCS#1 v1.5、CRT 私鑰運算，`t346` 與 JDK 的位元組逐字相同）；金鑰生成仍不做（金鑰由 DER 讀入）。
   X.509 是 `CertificateFactory`／`X509Certificate` 的解析子集（subject／issuer、serial、有效期、SAN、
-  RSA SPKI；`getNotBefore` 回 `Instant` 因為沒有 `java.util.Date`；非 RSA 的 SPKI 在解析時具名拒絕），
-  沒有憑證鏈驗證、沒有 `KeyStore`。`X500Principal` 的 RFC1779／RFC2253 形式對著 JDK 量過。
+  RSA SPKI；`getNotBefore` 回 `Instant`（`java.util.Date` 之後雖已在 `lib/78` 落地，這個型別的
+  回答仍是標頭明寫的偏差）；非 RSA 的 SPKI 在解析時具名拒絕），
+  憑證鏈是上面那條的 `validateChain` 簡單檢查（不是 PKIX），`KeyStore` 有 JKS（`lib/71`）與
+  PKCS12（`lib/76`）。`X500Principal` 的 RFC1779／RFC2253 形式對著 JDK 量過。
   SSE 是 `lib/65` 的 `EventSource`（增量逐事件解析、跨讀切分的行照樣補齊；無自動重連、3xx 具名拒絕）。
   三支測試：`t346_rsa_sign`、`t347_x509`（JDK 差分）、`t348_sse`（無 JDK 對照，期望值由腳本推導，
   測試檔頭寫明）。
@@ -1077,7 +1085,8 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   （本地宣告、不連結、不用標頭），載入不到就每入口具名 `SQLException`；新執行期檔已補
   `embed.go`、`runtimeHash`、`writeRuntime` 兩處與 notices（§6 清單）。`java.sql` 是子集：
   `DriverManager`／`Connection`／`Statement`／`PreparedStatement`／`ResultSet`，Windows 具名拒絕，
-  沒有連線池／ORM／migration。測試 `t352_sqlite`（無 JDK 驅動，期望值手推，allow-list 具名）。
+  連線池與 migration 在 `lib/72`（`SimplePool`／`DataSource`、`Migrator`），ORM 在 `lib/82`，
+  都只在 SQLite 子集之上。測試 `t352_sqlite`（無 JDK 驅動，期望值手推，allow-list 具名）。
 - **Charset 已落地，路徑是 codegen 的窄形狀修復（`lib/63`、`lib/02`）**：先前
   回退的原因是「Teyru 建構子 `this(...)` 轉呼到原生儲存類別（String）的 native 建構子時，
   回傳值被丟掉」。修法是窄 predicate `nativeDelegatingCtor`（`emit_stmt.go`）：建構子主體恰好
@@ -1128,6 +1137,10 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   `main` 返回後多活一分鐘。②**時長一律毫秒**（`get(long)`、`exchange(V, long)`、
   `tryLock(long)`），沒有 `TimeUnit`；③`tryLock(long)` 以外的等待都是
   `Object.wait(-1)`，逾時用單調時鐘，與 `ReentrantLock` 同一個形狀。
+  ①的正確讀法：非同步工廠不用池是因為不想被池的 idle 逾時拖住行程；
+  `ForkJoinPool` 的 common pool（`lib/67`，固定 2 個 daemon worker）是另一條路，
+  `CompletableFuture` 的 async 工廠沒有走它，`lib/61` 標頭寫的是「用自己的 daemon thread」，
+  不是「這個 runtime 沒有共用池」。
   **`submit(Runnable)` 刻意沒有加**：加了的版本會讓 `pool.submit(() -> { ... })`
   因為多載解析先選 `Callable<Void>` 而報「missing return statement」——一個自然寫法
   失敗的 API 不如不要，等於留著「沒有 `submit(Runnable)`」這條具名缺口。
@@ -1214,7 +1227,9 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   UAX #29（JDK 的 BreakIterator 是自己的規則）；兩者在造出來的 8000 個字串上零分歧，但一個
   `.` 後面緊接組合記號再接字母這種形狀仍會不同（`AGENTS.md` 這一段就是它的記錄處）。語言的
   大小寫映射是 **locale-insensitive** 的（Java 的 `Locale.ROOT`）：土耳其／亞塞拜然／立陶宛
-  的條件映射（`tr`／`az`／`lt`）沒有實作，因為沒有 locale。
+  的條件映射（`tr`／`az`／`lt`）已在 `lib/02`／`lib/54` 落地（`toUpperCase(Locale)`／
+  `toLowerCase(Locale)`）；無參數形式仍是 ROOT 語意。「沒有實作，因為沒有 locale」是舊狀態，
+  已不成立。
   `StringBuilder`／`StringBuffer` 的 `offsetByCodePoints`／`appendCodePoint`／`codePoints()`
   沒有宣告（Java 的 AbstractStringBuilder 有；code point 的**讀取**那一組已補齊，見下一條）；
   `StringBuilder` 的 `setLength`／`setCharAt` 回傳 builder，Java 回傳 void（寬鬆的超集，先前

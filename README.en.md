@@ -44,7 +44,7 @@ arrow blocks (`t133_arrow_blocks`), reflection (`t146_reflect`), threads (`t159_
 (`t188_timezone`), the Spring-shaped layer (`t102_web`), TLS (`t163_https_roundtrip`) and Gson
 (`t101_gson`) — each built for four reachable targets with `teyru build --no-lto --target <os>/<arch>`.
 **The evidence for each row of the table above is what was actually measured in that run** (the full
-test suite on linux/amd64, the full suite under qemu on arm64, 290 of the 302 programs under Wine on
+test suite on linux/amd64, the full suite under qemu on arm64, the 302 programs under Wine on
 windows), not a ratio from a cross-compilation probe; the "12 successes out of 40" written here
 earlier was an old probe from before the arm64 sysroot and the macOS SDK were ready, and the two are
 not the same thing — once arm64 was measured it should have been deleted rather than kept as the
@@ -89,8 +89,14 @@ every platform.
   `JsonSerializer`/`JsonDeserializer`, streaming `JsonReader`/`JsonWriter`. Containers bind objects
   by **declared element type**, arrays included.
 * **Web**: HTTP/1.1 server (keep-alive, chunked, cookies, forms, multipart, gzip, and TLS through
-  `ssl(cert, key)`), WebSocket (RFC 6455), HTTP client (including `https://`), and a Spring
-  Boot-shaped container — `@RestController`, the `@RequestMapping` family,
+  `ssl(cert, key)`), WebSocket (RFC 6455), HTTP client (including `https://`), HTTP/2
+  (a multiplexed client and server, h2c and TLS ALPN `h2`, windows replenished by
+  `WINDOW_UPDATE`; bodies are buffered whole in memory, `PUSH_PROMISE` is refused by name),
+  HTTP/3 (RFC 9114 framing and QPACK over QUIC bound via dlopen to ngtcp2; session
+  resumption/0-RTT and client migration are wired, but client certificates are not done and
+  the peer is not verified unless a trust certificate path is given), SSE (`EventSource`
+  client and `SseServer`; `retry:` is parsed and carried, reconnecting is the caller's loop),
+  and a Spring Boot-shaped container — `@RestController`, the `@RequestMapping` family,
   `@RequestBody`/`@PathVariable`/`@RequestParam`, `@ConfigurationProperties`, `@Profile`,
   `@PreDestroy`, `@ControllerAdvice` + `@ExceptionHandler`, `HandlerInterceptor`, static files,
   CORS, `ResponseEntity`, `MockServer`, sessions and timeouts, validation annotations.
@@ -100,28 +106,47 @@ every platform.
   Windows), and the shape of `java.util.concurrent` — `Executors`,
   `ExecutorService`, `Future`, `Callable`, `CompletableFuture`, `CountDownLatch`,
   `Semaphore`, `CyclicBarrier`, `ReentrantLock`, `ReentrantReadWriteLock`, `Exchanger`,
-  `AtomicInteger`/`AtomicLong`, `ConcurrentHashMap`.
+  `AtomicInteger`/`AtomicLong`, `ConcurrentHashMap`, `ForkJoinPool`/`ForkJoinTask`/
+  `RecursiveTask`/`RecursiveAction` (per-worker deques; the no-argument constructor and the
+  common pool are fixed at 2 daemon workers). Only `forEach`, `count`, `reduce`, `collect`
+  and `toList` of `parallel()`/`parallelStream()`'s terminal operations dispatch to the
+  common pool; `forEachOrdered` stays sequential in encounter order, and an unbounded
+  source's terminal operation is refused by name.
 * **Cryptography**: `MessageDigest` (MD5, SHA-1/224/256/384/512), `SecureRandom` (the system
   CSPRNG), `Mac` (HMAC), `Cipher` (AES-128/192/256 in ECB/CBC/CTR/GCM, RSA PKCS#1 v1.5),
-  `Signature` (RSA verification), `KeyFactory` (X.509/PKCS#8 DER) -- all written in Teyru, with no
-  OpenSSL linked.
-* **I/O**: the synchronous `Socket`/`ServerSocket` and TLS; `java.nio`'s `ByteBuffer`, the
-  non-blocking `SocketChannel`/`ServerSocketChannel`/`DatagramChannel` and `Selector`.
+  `Signature` (RSA signing and verification), `KeyFactory` (X.509/PKCS#8 DER), SHA-3
+  (SHA3-224/256/384/512), X.509 parsing (`CertificateFactory`/`X509Certificate`, RSA
+  certificates only; `verify` accepts SHA256withRSA only, and `validateChain` is a simple
+  chain check -- each link signed and in validity, the terminal a byte copy of an anchor --
+  not PKIX path building, with no revocation or name constraints), `KeyStore` (JKS and
+  PKCS12) -- all written in Teyru, with no OpenSSL linked.
+* **I/O**: the synchronous `Socket`/`ServerSocket` and TLS; `java.nio`'s heap `ByteBuffer`, the
+  non-blocking `SocketChannel`/`ServerSocketChannel`/`DatagramChannel` and `Selector`,
+  `FileChannel` (positioned read/write and `transferTo`; `tryLock` answers null when not
+  acquired, `lock` is refused by name), and the asynchronous channels
+  (`AsynchronousSocketChannel`/`AsynchronousFileChannel`, blocking operations on pool threads).
 * **Processes**: `ProcessBuilder`/`Process` (three streams, directory, environment, exit status,
   `destroy`).
+* **Data**: the `java.sql` subset (SQLite only, `jdbc:sqlite:`; any other URL is refused by
+  name), the `SimplePool`/`DataSource` connection pool, the `Migrator` migration runner, and
+  the annotation-driven ORM on top of them (`@Table`/`@Id`/`@Column`; one integer `@Id`, no
+  relations).
 * **Data formats and locales**: CSV (`CsvReader`/`CsvWriter`, RFC 4180), TOML 1.0
   (`TomlDocument`), XML 1.0 (`XmlDocument`; `DOCTYPE` is a named refusal, because an
   internal DTD can redefine entities -- that is the XXE hole), YAML 1.2 (`YamlDocument`;
   anchors, aliases and tags are refused by name), and `Locale` with `DateFormatSymbols`
   carrying each locale's real number, currency and date patterns and names (read out of
-  OpenJDK 21).
+  OpenJDK 21), the six standard charsets (`Charset`: UTF-8/US-ASCII/ISO-8859-1/UTF-16/BE/LE),
+  `Date`/`Calendar`/`GregorianCalendar`, `Collator`, `BreakIterator` (simplified UAX #29),
+  and `ResourceBundle` (`.properties` only, searched in the working directory).
 * **Other**: `CRC32`, `Adler32`, deflate/inflate and gzip, `BigInteger`/`BigDecimal`, reflection
   (the shape of `java.lang.reflect`, including annotation metadata), `java.util.logging`-shaped
   logging.
 
 ## Tooling
 
-Four tools live inside the same `teyru`, not in plugins:
+The tools live inside the same `teyru`, not in plugins (besides the four below, `emit`/
+`emit-llvm`/`emit-java`, `get`, `mod init`/`mod tidy` and `version` are in the same binary):
 
 | Tool | What it does |
 |---|---|
