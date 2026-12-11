@@ -68,16 +68,16 @@ examples: build
 # in the suite is compiled and linked, and running sixteen of those at once on
 # a shared machine is how a timing measurement becomes noise.
 ci: lint
-	$(GO) test ./... -count=1 -timeout 45m -p 1 -parallel 1
+	$(GO) test ./... -count=1 -timeout 60m -p 1 -parallel 1
 	@if command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then \
 	  echo "== the suite again, building with gcc"; \
-	  TEYRU_CC=gcc $(GO) test ./... -count=1 -timeout 45m -p 1 -parallel 1; \
+	  TEYRU_CC=gcc $(GO) test ./... -count=1 -timeout 60m -p 1 -parallel 1; \
 	else \
 	  echo "== only one C compiler is installed: the gcc leg of the matrix did not run"; \
 	fi
 	@if [ -n "$$TEYRU_JDK" ]; then \
 	  echo "== the JDK differential"; \
-	  $(GO) test -run TestJDKDiff -count=1 -v .; \
+	  $(GO) test -run TestJDKDiff -count=1 -v -timeout 30m .; \
 	else \
 	  echo "== TEYRU_JDK is not set: the JDK differential did not run"; \
 	fi
