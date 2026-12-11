@@ -2144,12 +2144,37 @@ static const char *ty_sym_for(uintptr_t runtime_addr) {
   return ty_syms[best].name;
 }
 
-/* The symbol at a return address, retrying one byte down: a call can be
-   the last instruction of a function, putting the return address exactly
-   at the end of its range. */
+/* The symbol at a return address. A call can be the last instruction of a
+   function, putting the return address exactly at its end -- which, when
+   the next function in layout starts there, resolves to that function
+   instead of returning NULL, so the one-byte-down retry never fires (gcc
+   lays M_..._main_0 immediately after M_..._innermost_0, and the throw
+   call is innermost's last instruction). Preferring the predecessor when
+   the address is exactly a symbol boundary that a different symbol ends
+   at fixes that case; a leaf PC sampled exactly at a function start is
+   the rare shape this can misname, and it names its layout neighbour
+   instead -- the same trade the DWARF lookup already makes. */
 static const char *ty_frame_symbol(void *addr) {
-  const char *s = ty_sym_for((uintptr_t)addr);
-  if (!s && addr) s = ty_sym_for((uintptr_t)addr - 1);
+  uintptr_t a = (uintptr_t)addr;
+  const char *s = ty_sym_for(a);
+  if (a) {
+    /* Re-derive the boundary test from the tables the loader filled: the
+       symbol at a, if any, starts exactly at a - delta, and the symbol at
+       a - 1 is a different one. */
+    if (ty_syms && ty_nsyms > 0) {
+      uintptr_t la = a - ty_sym_delta;
+      int32_t lo = 0, hi = ty_nsyms - 1, best = -1;
+      while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        if (ty_syms[mid].value <= la) { best = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      if (best >= 0 && ty_syms[best].value == la) {
+        const char *prev = ty_sym_for(a - 1);
+        if (prev && prev != s) return prev;
+      }
+    }
+  }
+  if (!s && addr) s = ty_sym_for(a - 1);
   return s;
 }
 

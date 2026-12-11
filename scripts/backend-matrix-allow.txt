@@ -51,3 +51,5 @@ t245_dropped_reference none the LLVM back end maps no frames, so the collector s
 # structs the runtime strides by (llvm_meta.go, llvm.go), which is what crashed it.
 # The matrix reports a listed program that has stopped diverging, so the entry had
 # to go -- that is the file working as intended, not a cleanup.
+t352_sqlite W8 the LLVM back end installs its own box class records, so the runtime's TY_BOX class handles (installed from the C back end's records) never match an LLVM-built Integer/Long/Double, and setObject refuses them with a SQLException where the C back end binds; work item: make the LLVM back end register box classes the runtime install path compares against
+t373_orm W8 the ORM maps fields through reflective Field.get/set invokers, which the LLVM back end does not lower (it answers no implementation at run time); work item: LLVM reflection invokers
