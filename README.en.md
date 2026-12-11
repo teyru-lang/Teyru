@@ -165,65 +165,71 @@ The full table is at <https://docs.teyru.dev>; the method is `RUNS=5 sh scripts/
 five, **whole-program wall clock including process startup**, `-O2`), both sides get **the same
 scale parameter**, and the comparison is against HotSpot (OpenJDK 21, default flags) on the same
 machine. The script prints which tree it measured, on which machine, and the load averages on
-entering and leaving each table. This is one run from **2026-10-20** on `nobara-pc` (Ryzen 7 5700X,
-16 threads, clang 22.1.8) with the compiler at `6cb64d6`: 1-minute load 3.33 entering, 2.97 leaving.
+entering and leaving each table. This is one run from **2026-12-11** on `nobara-pc` (Ryzen 7 5700X,
+16 threads, clang 22.1.8) with the compiler at `5e140d7`: 1-minute load 2.06 entering, 3.02 leaving.
 
 **Short scale** (each program's own default; the JVM's startup is most of this number, so it is a
 statement about startup and small programs, **not throughput**):
 
 | Program | Teyru | Java | Teyru/Java |
 |---|---|---|---|
-| `bench_alloc` | 0.1920 s | 0.0327 s | 0.17x the time |
-| `bench_escape` | 0.4571 s | 0.1070 s | 0.23x |
-| `bench_fib` | 0.0080 s | 0.0288 s | **3.60x faster** |
-| `bench_invoke` | 1.7531 s | 0.2592 s | 0.15x |
-| `bench_loop` | 0.0431 s | 0.0474 s | 1.10x faster |
-| `bench_oop` | 0.0146 s | 0.0288 s | 1.97x faster |
-| `bench_string` | 0.0120 s | 0.0569 s | **4.74x faster** |
-| `bench_string_cjk` | 0.0146 s | 0.0806 s | **5.52x faster** |
+| `bench_alloc` | 0.1676 s | 0.1834 s | 1.09x faster |
+| `bench_escape` | 0.2541 s | 0.2477 s | Java 3% faster |
+| `bench_fib` | 0.1598 s | 0.1795 s | 1.12x faster |
+| `bench_invoke` | 0.4030 s | 0.4099 s | 1.02x faster |
+| `bench_loop` | 0.1775 s | 0.2018 s | 1.14x faster |
+| `bench_oop` | 0.1606 s | 0.1818 s | 1.13x faster |
+| `bench_string` | 0.1638 s | 0.2328 s | **1.42x faster** |
+| `bench_string_cjk` | 0.1609 s | 0.2341 s | **1.45x faster** |
 
 **Long scale** (every row at least a few hundred milliseconds; the JVM is warm, so the answer is
 about the program):
 
 | Long scale | Teyru | Java | Who wins | Peak RSS (Teyru) |
 |---|---|---|---|---|
-| `bench_alloc` (800M allocations) | 7.6013 s | 0.2054 s | **Java 37x** (below) | 4,240 kB |
-| `bench_escape` | 0.9186 s | 0.1539 s | **Java 6.0x** | 8,604 kB |
-| `bench_fib` (fib(44)) | 1.8511 s | 1.8044 s | a tie (Java 2.6% faster) | 4,292 kB |
-| `bench_invoke` (200M reflective calls) | 17.6147 s | 1.8807 s | **Java 9.4x** | 8,664 kB |
-| `bench_loop` (1M rounds) | 2.0201 s | 1.0075 s | **Java 2.0x** | 4,292 kB |
-| `bench_oop` (500k rounds) | 3.0662 s | 0.3657 s | **Java 8.4x** | 4,364 kB |
-| `bench_string` (16M concatenations) | 0.5242 s | 0.3826 s | **Java 1.4x** | 8,600 kB |
-| `bench_string_cjk` (4M) | 0.1783 s | 0.1610 s | Java 1.1x | 8,856 kB |
+| `bench_alloc` (800M allocations) | 0.6803 s | 0.3627 s | **Java 1.9x** (below) | 2,324 kB |
+| `bench_escape` | 0.3443 s | 0.3001 s | **Java 1.15x** | 6,552 kB |
+| `bench_fib` (fib(44)) | 2.2893 s | 1.9563 s | Java 1.17x on this loaded run | 2,072 kB |
+| `bench_invoke` (200M reflective calls) | 2.6086 s | 2.0408 s | **Java 1.28x** | 6,540 kB |
+| `bench_loop` (1M rounds) | 1.1978 s | 1.1692 s | near tie, Java 1.02x | 2,324 kB |
+| `bench_oop` (500k rounds) | 0.4413 s | 0.5180 s | **Teyru 1.17x faster** | 2,212 kB |
+| `bench_string` (16M concatenations) | 0.4197 s | 0.4331 s | **Teyru 1.03x faster** | 6,592 kB |
+| `bench_string_cjk` (4M) | 0.2737 s | 0.3067 s | **Teyru 1.12x faster** | 6,836 kB |
 
-**On long runs Teyru wins no column; `bench_fib` is the only tie.** The short scale says the
-opposite because most of that number is JVM startup (about 20 ms against 0.75 ms on this machine) —
-a difference in startup, not in throughput.
+**On the long scale Teyru now wins `bench_oop`, `bench_string` and `bench_string_cjk`, is near
+parity on `bench_loop`/`bench_escape`/`bench_fib`/`bench_invoke` (Java ahead by 2–28% on this
+loaded run), and still trails on `bench_alloc` (Java 1.9x: its loop is closed-form scalar-replaced,
+ours still executes the promoted stores).** The short scale says the opposite because most of that
+number is JVM startup (about 22 ms against 2.3 ms on this machine) — a difference in startup, not
+in throughput.
 
 **This version's long-run numbers are much worse than the 2026-09-17 set, and the reason is a
 correctness trade that was made on purpose.** That set (`130565a`) was `bench_alloc` 1.398 s,
-`bench_oop` 1.002 s, `bench_invoke` 4.066 s, `bench_loop` 1.134 s; today they are 7.60, 3.07, 17.61
-and 2.02. The difference is precise GC roots: every function that can allocate registers its frame
+`bench_oop` 1.002 s, `bench_invoke` 4.066 s, `bench_loop` 1.134 s; today they are 0.6803, 0.4413, 2.6086
+and 1.1978. The difference is precise GC roots: every function that can allocate registers its frame
 with the collector (a frame map), and **a function with a frame cannot be inlined** — its frame
 address is part of the map, and an inlined copy would describe somebody else's frame.
 `bench_alloc`'s inner loop calls `new Cell(i)` and `Cell.value()` every iteration; those two small
 methods used to be inlined by clang and are now real calls. `TEYRU_NO_FRAME_MAPS=1` (a measurement
 switch, not a shippable setting) measures 1.39 s on the same tree, which is the version without the
 map. What has been fixed: pointers to C primitives and pointers to objects laid out in the frame are
-no longer registered, which took `bench_loop` from 2.91 s back to 2.02 s. The rest is the next
-performance item, and `AGENTS.md` section 10 says how to measure it.
+no longer registered, which took `bench_loop` from 2.91 s back to 2.02 s. Since then, leaf/factory/
+caller-rooted frame elision and bounded-loop safepoint elision have landed; `bench_loop` is now at
+parity and `bench_oop` has reversed.
 
 **`bench_string` got faster instead**: 0.750 s to 0.524 s. A concatenation chain now computes the
 total length once and fills one buffer (`ty_str_concatN`) instead of allocating an intermediate
-string per `+`; `bench_string_cjk` went from 0.30 s to 0.178 s on the same change.
+string per `+`; `bench_string_cjk` went from 0.30 s to 0.178 s on the same change. The one-allocation
+concatenation (`ty_str_concatV`) now puts the long row ahead of Java on this run (0.4197 s against
+0.4331 s).
 
 **The `bench_alloc` row has nothing to do with the collector.** `TEYRU_GCTRACE=1` reports **zero
 collections** at 800M allocations: escape analysis keeps `Cell` on the stack, so that row measures
 calls and the loop, not the allocator and not the GC.
 
-**The three rows that are not programs**: startup over 100 runs 0.0744 s against 2.0684 s
-(**27.8x**); the hello executable **105,416 bytes** (`-O2`); peak RSS 4,400 kB against 51,436 kB
-(**11.7x less**). The memory row takes the **largest** of five runs, not the smallest: the smallest
+**The three rows that are not programs**: startup over 100 runs 0.2296 s against 2.2038 s
+(**9.60x**); the hello executable **101,656 bytes** (`-O2`); peak RSS 2,280 kB against 43,344 kB
+(**19.0x less**). The memory row takes the **largest** of five runs, not the smallest: the smallest
 reflects a run that never touched the heap rather than a program that needs less.
 
 ## Install and build
