@@ -2876,13 +2876,24 @@ static const tyline_row *ty_line_lookup(uintptr_t runtime_addr) {
       if (t >= ty_line_rows[mid].addr) { best = mid; lo = mid + 1; } else hi = mid - 1;
     }
     if (best == -1) continue;
+    /* Scan down from the covering row for the first source row. Rows at the
+       same address form a group (the line program may reset the line at an
+       address without advancing past it), and a row naming the generated C
+       file does not end the search: the statement's own row can sit below
+       it in the group, or just above it -- the call's argument temporaries
+       carry the same #line. The walk stops at the sequence boundary below
+       (an end_sequence row at a smaller address), so it never crosses into
+       the previous function, and a library frame -- whose whole sequence
+       names the C file -- still finds nothing. */
     int32_t j = best;
-    while (j >= 0 && ty_line_rows[j].addr == ty_line_rows[best].addr) {
-      if (!ty_line_rows[j].endseq) {
-        const tyline_row *r = &ty_line_rows[j];
-        if (r->file && !ty_is_src_file(r->file)) break;
-        return r;
+    uintptr_t ba = ty_line_rows[best].addr;
+    while (j >= 0) {
+      const tyline_row *r = &ty_line_rows[j];
+      if (r->endseq) {
+        if (r->addr == ba) { j--; continue; }
+        break;
       }
+      if (r->file && ty_is_src_file(r->file)) return r;
       j--;
     }
   }
