@@ -803,6 +803,13 @@ static inline void ty_safepoint(void) {
 
 extern int64_t ty_gc_threshold;
 void *ty_alloc_slow(size_t total);
+/* The same allocation with the payload left unwritten. Only for a caller
+   that writes every field of the object before anything can collect, and
+   whose class has no reference fields for a collection to trace through the
+   unwritten words in between: string construction (str_alloc in tyrt.c)
+   qualifies -- it stores the class word and both lengths immediately,
+   with no call in between, and overwrites the whole payload besides. */
+void *ty_alloc_slow_nz(size_t total);
 
 static inline void *ty_alloc(size_t size) {
   size_t total = (size + TY_HDR + TY_ALIGN - 1) & ~(size_t)(TY_ALIGN - 1);
@@ -828,6 +835,23 @@ static inline void *ty_alloc(size_t size) {
   void *obj = p + TY_HDR;
   memset(obj, 0, total - TY_HDR);
   return obj;
+}
+
+/* ty_alloc without the zeroing: see ty_alloc_slow_nz. The size and budget
+   tests are ty_alloc's, in the same order, so a budget that has run out
+   still collects before the block is handed out. */
+static inline void *ty_alloc_nz(size_t size) {
+  size_t total = (size + TY_HDR + TY_ALIGN - 1) & ~(size_t)(TY_ALIGN - 1);
+  tythread *me = ty_self;
+  char *p = me->bump;
+  if ((uintptr_t)p + total > (uintptr_t)me->bump_end || me->alloc_since > ty_gc_threshold) {
+    return ty_alloc_slow_nz(total);
+  }
+  me->bump = p + total;
+  me->alloc_since += (int64_t)total;
+  *(uint64_t *)p = (uint64_t)total;
+  *(uint64_t *)(p + 8) = 0;
+  return p + TY_HDR;
 }
 void *ty_alloc_arr(int64_t len, size_t elemsize);
 void ty_gc_init(void);

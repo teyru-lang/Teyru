@@ -2529,7 +2529,14 @@ func (e *Emitter) callExpr(v *ast.Call) string {
 				return e.callTo(call, e.cfunc(impl)+"(", ")")
 			}
 		}
-		if (m.Selector >= 0 || m.VIndex >= 0) && !directBind(m) &&
+		// A class method no loaded subclass overrides (classDevirt) binds
+		// directly on this too: the runtime class of this is inside the
+		// enumerated hierarchy, which chaDirectOK checks.
+		cha := false
+		if plan := e.classDevirt(m); plan != nil && plan.impl == m && plan.unique && thisCl != nil {
+			cha = e.chaDirectOK(m, &ast.ClassType{Class: thisCl})
+		}
+		if (m.Selector >= 0 || m.VIndex >= 0) && !directBind(m) && !cha &&
 			(e.libraryCode() || !finalClass(thisCl)) {
 			return e.virtCall(m, cname(m.Owner)+"*", e.thisExpr(), v.Args, v)
 		}
@@ -2544,6 +2551,14 @@ func (e *Emitter) callExpr(v *ast.Call) string {
 		}
 		if impl := e.finalReceiverImpl(m, v.Recv.GetType()); impl != nil {
 			return e.bindCallAs(impl, m, cname(impl.Owner)+"*", v.Recv, v.Args, v)
+		}
+		if plan := e.classDevirt(m); plan != nil && plan.impl != nil {
+			if plan.impl == m && plan.unique && e.chaDirectOK(m, v.Recv.GetType()) {
+				return e.bindCall(m, cname(m.Owner)+"*", v.Recv, v.Args, v)
+			}
+			if !e.libraryCode() && len(plan.same) > 0 && len(plan.same) <= maxGuardClasses {
+				return e.guardedCall(plan, m, v.Recv, v.Args, v)
+			}
 		}
 		return e.virtCallTemp(v.Recv, m, v.Args, v)
 	}
@@ -2564,13 +2579,16 @@ func (e *Emitter) callExpr(v *ast.Call) string {
 // by being listed in it rather than by extending it, so Subclasses records
 // nothing about the implementations an interface call can reach.
 //
-// "Nothing in this program extends it" would be a wider rule, and a sound one,
-// but it is deliberately not used here: it also binds the methods of a class
-// that merely happens not to have a subclass yet, which lets the optimiser drop
-// the allocation behind a call like `new Cell(i).value()` -- measured on
-// examples/bench_alloc, the program then allocates nothing at all and the
-// benchmark stops measuring allocation (0.1325s -> 0.0234s for a hundred
-// million iterations). What a program may rely on is the declaration it wrote.
+// "Nothing in this program overrides it" is used elsewhere, by classDevirt
+// in devirt.go, under gates that keep the answer sound for the unit being
+// emitted. It is not folded in here because this predicate carries no unit
+// with it: it answers from the declaration alone, in every unit, including
+// a cached library unit that was compiled before the program existed. Note
+// what binding does to a benchmark either way: `new Cell(i).value()` with a
+// direct call lets the optimiser drop the allocation it can already see
+// does not escape (measured on examples/bench_alloc, 0.1325s -> 0.0234s for
+// a hundred million iterations), which is the right code and a benchmark
+// that stops measuring allocation.
 func directBind(m *ast.Method) bool {
 	return m.Selector < 0 && m.VIndex >= 0 && (m.Mods.Has(ast.ModFinal) ||
 		(m.Owner != nil && m.Owner.Mods.Has(ast.ModFinal)))
@@ -2641,11 +2659,13 @@ func (e *Emitter) selectorImpl(cl *ast.Class, sel int) *ast.Method {
 // class chain and an interface map before an indirect jump.
 //
 // A split build's library unit is compiled before the program exists and is
-// cached, so the classes it can see are not the whole program. There the lookup
-// stays: binding it against a set that does not include the program's classes
-// would be a wrong answer, not a slow one.
+// cached, so the classes it can see are not the whole program; libraryCode
+// is what keeps the lookup there. The split build on its own is not a
+// barrier: the program's unit is emitted from the whole checked program
+// (library and program classes alike), so its enumeration is complete and
+// this binding is sound there exactly as in a one-unit build.
 func (e *Emitter) devirtInterface(m *ast.Method) *ast.Method {
-	if m == nil || m.Selector < 0 || e.split || e.libraryCode() || e.prog == nil {
+	if m == nil || m.Selector < 0 || e.libraryCode() || e.prog == nil {
 		return nil
 	}
 	if got, ok := e.ifaceDevirt[m]; ok {

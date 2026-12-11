@@ -1595,6 +1595,18 @@ static void *block_object(char *p, size_t total) {
   return obj;
 }
 
+/* block_object without the zeroing, for ty_alloc_slow_nz: the header words
+   and the class word are written here, and the caller writes the rest of the
+   payload before the object can be reached -- see ty_alloc_slow_nz in tyrt.h
+   for what that takes. */
+static void *block_object_nz(char *p, size_t total) {
+  *(uint64_t *)p = (uint64_t)total;
+  *(uint64_t *)((char *)p + 8) = 0;
+  void *obj = p + TY_HDR;
+  *(void **)obj = NULL;
+  return obj;
+}
+
 /* Builds the object at `p` and holds it on this thread's shadow stack until the
    caller has handed it out. Called with the heap lock held, for a block that
    came from memory a collection can already see -- off a free list, or the
@@ -1637,7 +1649,7 @@ static void *handout_begin(char *p, size_t total) {
   return obj;
 }
 
-void *ty_alloc_slow(size_t total) {
+static void *ty_alloc_slow_impl(size_t total, int zero) {
   /* The batch first, and before the lock: a block this thread took from the
      free list in a batch of TY_BATCH is handed out here without the heap lock
      at all, which is the whole point of taking it in a batch. The budget is
@@ -1662,7 +1674,7 @@ void *ty_alloc_slow(size_t total) {
     void *p = me->batch[k];
     me->batch[k] = *(void **)((char *)p + 8);
     me->alloc_since += (int64_t)total;
-    return block_object(p, total);
+    return zero ? block_object(p, total) : block_object_nz(p, total);
   }
   /* Stop first: a collection may be asked for while this runs, and a thread must
      not be holding the heap lock while it waits for one to end. */
@@ -1696,7 +1708,7 @@ void *ty_alloc_slow(size_t total) {
     me->bump = p + total;
     me->alloc_since += (int64_t)total;
     ty_heap_unlock();
-    return block_object(p, total);
+    return zero ? block_object(p, total) : block_object_nz(p, total);
   }
   /* The slab is exhausted. Free blocks come as a batch when they are in a size
      class at all: the sweep links a whole slab of dead blocks onto these lists
@@ -1749,11 +1761,15 @@ void *ty_alloc_slow(size_t total) {
      heap lock, so that a large array is not zeroed while everybody else waits
      for the heap. */
   if (rooted) {
-    memset(obj, 0, total - TY_HDR);
+    if (zero) memset(obj, 0, total - TY_HDR);
     TY_ROOT_POP();
   }
   return obj;
 }
+
+void *ty_alloc_slow(size_t total) { return ty_alloc_slow_impl(total, 1); }
+
+void *ty_alloc_slow_nz(size_t total) { return ty_alloc_slow_impl(total, 0); }
 
 /* ---- narrowing a floating-point value to an integer -------------------- */
 
@@ -3565,13 +3581,44 @@ static int64_t str_measure(const char *data, int64_t len, int *ascii) {
   return u;
 }
 
+/* Copies a string's bytes into a fresh allocation. Below 17 bytes the
+   head/tail word copies need no memcpy call -- the copies overlap or touch
+   inside dst, which is sound where src and dst are different allocations
+   (every caller here), and a constant-size memcpy is what the optimiser
+   turns into plain loads and stores. The bound is 16 rather than a round
+   32 because head and tail cover [0,8) and [n-8,n): past 16 there is a gap
+   between them that nothing would copy. At 17 bytes and up the library
+   call earns its keep. */
+static inline void str_copy(char *dst, const char *src, int64_t n) {
+  if (n <= 0) return;
+  if (n < 17) {
+    if (n >= 8) {
+      memcpy(dst, src, 8);
+      memcpy(dst + n - 8, src + n - 8, 8);
+    } else if (n >= 4) {
+      memcpy(dst, src, 4);
+      memcpy(dst + n - 4, src + n - 4, 4);
+    } else {
+      int64_t i;
+      for (i = 0; i < n; i++) dst[i] = src[i];
+    }
+    return;
+  }
+  memcpy(dst, src, (size_t)n);
+}
+
 /* One string, one allocation: the header, the bytes, their terminator, and the
    breadcrumb table's space (which this leaves unbuilt). Callers that already
-   know both lengths come here directly; ty_str_new measures first. */
+   know both lengths come here directly; ty_str_new measures first.
+   The block is not zeroed: the four stores below are the whole header, and
+   every caller writes the bytes and the terminator immediately, before any
+   allocation or safepoint can make the string reachable, which is what
+   ty_alloc_nz requires. The rounding slack and the unbuilt breadcrumb space
+   are not read until the table is built over them. */
 static tystr *str_alloc(int64_t blen, int64_t ulen, int ascii) {
   size_t nbc = ascii ? 0 : (size_t)(ulen >> 6) + 1;
   size_t pad = ascii ? 0 : 3; /* room to align the table after the NUL */
-  tystr *s = (tystr *)ty_alloc(sizeof(tystr) + (size_t)blen + 1 + pad + nbc * sizeof(int32_t));
+  tystr *s = (tystr *)ty_alloc_nz(sizeof(tystr) + (size_t)blen + 1 + pad + nbc * sizeof(int32_t));
   s->obj.cls = TY_STRING;
   s->blen = blen;
   s->ulen = (int32_t)ulen;
@@ -3595,7 +3642,7 @@ tystr *ty_str_new(const char *data, int64_t len) {
   }
   ulen = str_measure(data, len, &ascii);
   s = str_alloc(len, ulen, ascii);
-  memcpy(TY_STR_DATA(s), data, (size_t)len);
+  str_copy(TY_STR_DATA(s), data, len);
   TY_STR_DATA(s)[len] = 0;
   return s;
 }
@@ -3677,6 +3724,14 @@ static void str_build_bc(tystr *s) {
   int32_t *bc = TY_STR_BC(s);
   int64_t at = 0;
   int32_t u = 0;
+  /* Entries the walk never reaches -- a boundary a four-byte sequence jumps
+     over -- stay zero and are read back as "start at the beginning".
+     The space is not zeroed by the allocation any more (ty_alloc_nz), so
+     it is cleared here, once, on first use. */
+  {
+    int32_t k, n = (int32_t)TY_STR_NBC(s);
+    for (k = 0; k < n; k++) __atomic_store_n(&bc[k], 0, __ATOMIC_RELAXED);
+  }
   __atomic_store_n(&bc[0], 0, __ATOMIC_RELAXED);
   while (at < s->blen) {
     int n = seq_len_in(d, s->blen, at);
@@ -3991,14 +4046,14 @@ tystr *ty_str_concat(tystr *a, tystr *b) {
   tystr *r = str_alloc(na + nb + (join ? 4 : 0), a->ulen + b->ulen,
                        TY_STR_ASCII(a) && TY_STR_ASCII(b));
   char *out = TY_STR_DATA(r);
-  memcpy(out, da, (size_t)na);
+  str_copy(out, da, na);
   if (join) {
     int32_t hi = seq_cp(da + na, 3), lo = seq_cp(db, 3);
     out += seq_put(out + na, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
   } else {
     out += na;
   }
-  memcpy(out, db + (join ? 3 : 0), (size_t)nb);
+  str_copy(out, db + (join ? 3 : 0), nb);
   TY_STR_DATA(r)[r->blen] = 0;
   return r;
 }
@@ -4064,7 +4119,7 @@ tystr *ty_str_concatN(int64_t n, tystr **parts) {
     int64_t next = i + 1;
     while (next < n && parts[next]->blen == 0) next++;
     if (next < n && str_ends_high(s) && str_starts_low(parts[next])) len -= 3;
-    memcpy(out, d + skip, (size_t)len);
+    str_copy(out, d + skip, len);
     out += len;
     prev = i;
   }
@@ -4161,19 +4216,28 @@ tystr *ty_str_of_long(int64_t v) {
   char *p = buf + sizeof buf;
   uint64_t u = (uint64_t)v;
   int neg = v < 0;
+  tystr *s;
+  int64_t len;
   if (neg) u = 0 - u;
   do {
     *--p = (char)('0' + (int)(u % 10));
     u /= 10;
   } while (u);
   if (neg) *--p = '-';
-  return ty_str_new(p, (int64_t)(buf + sizeof buf - p));
+  /* Digits and a minus are ASCII, so both lengths are the byte count and
+     there is nothing to measure. */
+  len = (int64_t)(buf + sizeof buf - p);
+  s = str_alloc(len, len, 1);
+  str_copy(TY_STR_DATA(s), p, len);
+  TY_STR_DATA(s)[len] = 0;
+  return s;
 }
 tystr *ty_str_of_int(int64_t v) { return ty_str_of_long(v); }
 tystr *ty_str_of_bool(int32_t v) { return ty_str_intern(v ? "true" : "false"); }
 tystr *ty_str_of_char(uint16_t c) {
   char buf[4];
   int n = 0;
+  tystr *s;
   if (c < 0x80) {
     buf[n++] = (char)c;
   } else if (c < 0x800) {
@@ -4184,7 +4248,12 @@ tystr *ty_str_of_char(uint16_t c) {
     buf[n++] = (char)(0x80 | ((c >> 6) & 0x3F));
     buf[n++] = (char)(0x80 | (c & 0x3F));
   }
-  return ty_str_new(buf, n);
+  /* One char is one code unit however long its encoding, and ASCII exactly
+     when the char is. */
+  s = str_alloc(n, 1, c < 0x80);
+  str_copy(TY_STR_DATA(s), buf, n);
+  TY_STR_DATA(s)[n] = 0;
+  return s;
 }
 /* Shortest representation that reads back exactly, formatted the way Java's
    Double.toString does: plain decimal when 1e-3 <= |v| < 1e7, scientific
@@ -4277,12 +4346,20 @@ static int fmt_float(char *buf, size_t cap, float v) {
 tystr *ty_str_of_double(double v) {
   char buf[96];
   int n = fmt_double(buf, sizeof buf, v);
-  return ty_str_new(buf, n);
+  /* fmt_double writes only ASCII (digits, '-', '.', 'E', "NaN", "Infinity"),
+     so both lengths are n and there is nothing to measure. */
+  tystr *s = str_alloc(n, n, 1);
+  str_copy(TY_STR_DATA(s), buf, n);
+  TY_STR_DATA(s)[n] = 0;
+  return s;
 }
 tystr *ty_str_of_float(float v) {
   char buf[96];
   int n = fmt_float(buf, sizeof buf, v);
-  return ty_str_new(buf, n);
+  tystr *s = str_alloc(n, n, 1); /* ASCII, like ty_str_of_double above */
+  str_copy(TY_STR_DATA(s), buf, n);
+  TY_STR_DATA(s)[n] = 0;
+  return s;
 }
 
 tystr *ty_object_tostring(void *o) {
@@ -5976,6 +6053,10 @@ tystr *ty_str_repeat(tystr *s, int32_t n) {
   join = n > 1 && str_ends_high(s) && str_starts_low(s);
   r = str_alloc((int64_t)n * s->blen, (int64_t)n * s->ulen, TY_STR_ASCII(s));
   for (i = 0; i < n; i++) memcpy(TY_STR_DATA(r) + i * s->blen, TY_STR_DATA(s), (size_t)s->blen);
+  /* The terminator is written either way: str_finish writes it at the folded
+     length, and without a fold it is the byte just past the copies -- which
+     the unzeroed allocation left holding whatever the block held before. */
+  TY_STR_DATA(r)[r->blen] = 0;
   if (join) str_finish(r);
   return r;
 }

@@ -1079,6 +1079,27 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   `TYPLAT_WANT_SOCKETS`（否則交叉建置 0/375，修後 **360/375**，其餘 15 是具名 TLS 拒絕）；
   `EAGAIN` 在 mingw 是 11、`EWOULDBLOCK` 是 140 而 EWOULDBLOCK 映射被改成 EAGAIN、
   `EINPROGRESS` 112 補進 `inProgress()`，t324 在 Wine 下由 FAIL 轉 PASS。
+- **效能波第二彈（2026-12-11，長跑對 Java 的差距逐項拆解後）**：長規模數字是
+  alloc 37×、invoke 9.4×、oop 8.4×、escape 6.0×、loop 2.0×、string 1.4×、fib 打平。
+  拆解結論先行：**oop 與 alloc 在 -O2 單一翻譯單元裡本來就已被既有的
+  `devirtInterface`/`directBind` 去虛擬化**（產生 C 裡看得到直接呼叫），那兩列的長跑
+  差距不是分派，是 JIT 的迴圈最佳化對上 AOT 直譯——調分派不會把 8.4× 調成比 Java 快，
+  這一點量過之後寫在這裡，不假裝。實際落地的三件：①**CHA 類別方法直接綁定與單實作
+  guard**（新檔 `internal/codegen/devirt.go`）：列舉 `prog.Classes` 的子類別集合，不變式
+  完整時（非 library 單元、非 `Object`、非 enum、接收者靜態型別在層次內）直接呼叫；
+  抽象擁有者只有一個具體主體時發 `cls == &cls_B ? B_f(...) : vtable` 的 guard。
+  量測（交錯、`taskset -c 5`）：`bench_invoke` 直接迴圈 109–110ms → 100ms（約 1.09×），
+  oop/alloc 只在 ±10% 佈局雜訊內；曾在 library 程式碼開 CHA-direct，反射迴圈一致慢
+  24–30%（LTO 佈局），已否決、範圍收回程式碼單元。②**字串配置免歸零**（`ty_alloc_nz`）：
+  `str_alloc` 的標頭寫入加呼叫端位元組寫入就是整個 payload，歸零是純浪費；契約寫在宣告處，
+  順帶修掉兩個偷用歸零的點（`ty_str_repeat` 的 NUL、`str_build_bc` 的麵包屑表）。小拷貝
+  （<17 位元組）走常數尺寸 load/store 不進 `memcpy@plt`。量測：`bench_string` 32M
+  0.869 → 0.609s（1.43×，交錯 min-of-5、checksum 相同），16M 本機 0.52 → 0.30s，
+  長跑由慢 Java 1.4× 變快約 1.3×。③**stack check 兩個便宜寫法都量測否決**：區域變數取址
+  慢 51%（丟掉 clang 的尾遞迴→迴圈轉換）、`__builtin_stack_address` 慢 1.6%（check 已被
+  外提），都還原，維持 `__builtin_frame_address(0)`。`bench_loop` 內層已無 frame
+  registration，殘餘是每輪 safepoint 與邊界檢查。`bench_escape` 與反射段本次無改善
+  （常數尺寸 memset 已由編譯器展開、`call_invoker` 在 `tyrt_reflect.c`）。
 - **HTTP/2、HTTP/3 與非同步 channel（`lib/73`、`lib/74`、`tyrt_quic.c`、`lib/70`）**：HTTP/2 是
   子集：循序單流（無多路複用）、CONTINUATION 重組、完整 HPACK 解碼（Huffman 與動態表）、編碼端只發
   literal-without-indexing；接收窗不補充，超窗的 body 在送出 HEADERS 前具名拒絕。TLS 的 ALPN 在這輪
