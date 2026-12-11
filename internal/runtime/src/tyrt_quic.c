@@ -1039,20 +1039,24 @@ static int ty_quic_load_locked(void) {
       ty_quic_symbol(h, "ngtcp2_ccerr_default", (void **)&q_ccerr_default) < 0 ||
       ty_quic_symbol(h, "ngtcp2_conn_get_tls_alert", (void **)&q_tls_alert) < 0 ||
       ty_quic_symbol(h, "ngtcp2_conn_get_ccerr", (void **)&q_get_ccerr) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_encode_0rtt_transport_params",
-                     (void **)&q_encode_0rtt_tp) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_decode_and_set_0rtt_transport_params",
-                     (void **)&q_decode_0rtt_tp) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_tls_early_data_rejected",
-                     (void **)&q_conn_tls_early_rejected_call) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_get_tls_early_data_rejected",
-                     (void **)&q_conn_get_tls_early_rejected) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_get_client_chosen_version",
-                     (void **)&q_get_client_chosen_version) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_get_negotiated_version",
-                     (void **)&q_get_negotiated_version) < 0 ||
-      ty_quic_symbol(h, "ngtcp2_conn_initiate_immediate_migration",
-                     (void **)&q_initiate_immediate_migration) < 0 ||
+      /* The 0-RTT and migration symbols are optional, like the OpenSSL
+         session slice: a library old enough to lack them still serves plain
+         1-RTT connections, and the paths that need them refuse by name. */
+      (ty_quic_symbol_opt(h, "ngtcp2_conn_encode_0rtt_transport_params",
+                          (void **)&q_encode_0rtt_tp),
+       ty_quic_symbol_opt(h, "ngtcp2_conn_decode_and_set_0rtt_transport_params",
+                          (void **)&q_decode_0rtt_tp),
+       ty_quic_symbol_opt(h, "ngtcp2_conn_tls_early_data_rejected",
+                          (void **)&q_conn_tls_early_rejected_call),
+       ty_quic_symbol_opt(h, "ngtcp2_conn_get_tls_early_data_rejected",
+                          (void **)&q_conn_get_tls_early_rejected),
+       ty_quic_symbol_opt(h, "ngtcp2_conn_get_client_chosen_version",
+                          (void **)&q_get_client_chosen_version),
+       ty_quic_symbol_opt(h, "ngtcp2_conn_get_negotiated_version",
+                          (void **)&q_get_negotiated_version),
+       ty_quic_symbol_opt(h, "ngtcp2_conn_initiate_immediate_migration",
+                          (void **)&q_initiate_immediate_migration),
+       0) ||
       ty_quic_symbol(hc, "ngtcp2_crypto_client_initial_cb",
                      &q_crypto_client_initial_cb) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_recv_client_initial_cb",
@@ -1094,8 +1098,13 @@ static int ty_quic_load_locked(void) {
                      (void **)&q_ossl_configure_client) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_ossl_configure_server_session",
                      (void **)&q_ossl_configure_server) < 0 ||
-      ty_quic_symbol(hc, "ngtcp2_crypto_generate_retry_token2",
-                     (void **)&q_retry_token2) < 0 ||
+      /* The version-1 and version-2 retry-token generators have identical
+         prototypes (only the token format differs), so one slot serves both;
+         an older library may have only the version-1 symbol. */
+      (ty_quic_symbol_opt(hc, "ngtcp2_crypto_generate_retry_token2",
+                          (void **)&q_retry_token2) < 0 &&
+       ty_quic_symbol(hc, "ngtcp2_crypto_generate_retry_token",
+                      (void **)&q_retry_token2) < 0) ||
       ty_quic_symbol(hc, "ngtcp2_crypto_write_retry", (void **)&q_write_retry) < 0 ||
       ty_quic_symbol(hc, "ngtcp2_crypto_generate_stateless_reset_token",
                      (void **)&q_reset_token) < 0 ||
@@ -1258,7 +1267,7 @@ static int ty_quic_handshake_completed_cb(ngtcp2_conn *conn, void *user_data) {
         if (q_ssl_get_early_status(c->ssl) == TYQ_SSL_EARLY_DATA_ACCEPTED) {
           c->early_accepted = 1;
         } else {
-          q_conn_tls_early_rejected_call(conn);
+          if (q_conn_tls_early_rejected_call) q_conn_tls_early_rejected_call(conn);
         }
       }
     }
@@ -2193,7 +2202,7 @@ int32_t ty_quic_client_new(tystr *host, int32_t port, tystr *sni, tystr *trust,
       uint8_t tpbuf[4096];
       size_t tpn = fread(tpbuf, 1, sizeof tpbuf, f);
       fclose(f);
-      if (tpn > 0 &&
+      if (tpn > 0 && q_decode_0rtt_tp &&
           q_decode_0rtt_tp(c->conn, tpbuf, tpn) == 0) {
         c->early_attempted = 1;
       }
@@ -2738,6 +2747,11 @@ int32_t ty_quic_migrate(int64_t id) {
   path.remote.addr = (struct sockaddr *)&c->remote;
   path.remote.addrlen = c->remote_len;
   path.user_data = c;
+  if (!q_initiate_immediate_migration) {
+    ty_quic_set_err(c->err, "QUIC migration is not available in this ngtcp2");
+    close(nfd);
+    return -1;
+  }
   int rv = q_initiate_immediate_migration(c->conn, &path, ty_quic_now());
   if (rv != 0) {
     char msg[256];

@@ -20,17 +20,28 @@ class TodoController {
   }
 
   @GetMapping("/{id}")
-  Todo one(@PathVariable("id") int id) { return store.find(id) }
+  Todo one(@PathVariable("id") int id) {
+    return store.find(id)
+  }
 
   @GetMapping("/count")
-  String count() { return "count=" + store.count() }
+  String count() {
+    return "count=" + store.count()
+  }
 
   // The body is a JSON object, and the record it binds to is the same kind of
-  // type the response is written from: the compiler generated both directions
-  // for Todo and NewTodo, so neither call needs a cast or a parser here.
+  // type the response is written from: both directions are runtime binding.
+  // Routes.body calls JsonBinding.readFrom(req.bodyText(), type), which reads
+  // NewTodo's fields by reflection at run time, and the Todo returned is
+  // written by JsonBinding.writeTo -- so neither call needs a cast or a
+  // parser here.
   @PostMapping("")
-  Todo add(@RequestBody NewTodo body) { return store.add(body.text()) }
+  Todo add(@RequestBody NewTodo body) {
+    return store.add(body.text())
+  }
 
   @PostMapping("/{id}/done")
-  Todo complete(@PathVariable("id") int id) { return store.complete(id) }
+  Todo complete(@PathVariable("id") int id) {
+    return store.complete(id)
+  }
 }

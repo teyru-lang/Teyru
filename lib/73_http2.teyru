@@ -1233,6 +1233,7 @@ class Http2Stream {
   private Http2Client client = null
   private Http2Connection conn = null
   private Http2StreamState state = null
+  private Http2MuxResponse awaited = null
 
   Http2Stream(Http2Client client, Http2Connection conn, Http2StreamState state) {
     this.client = client
@@ -1259,8 +1260,11 @@ class Http2Stream {
 
   // await blocks until this stream's answer is complete (or it is reset,
   // which throws Http2ProtocolException naming the wire error code).
-  public Http2MuxResponse await() {
-    return client.awaitStream(this)
+  public synchronized Http2MuxResponse await() {
+    if (awaited == null) {
+      awaited = client.awaitStream(this)
+    }
+    return awaited
   }
 
   // reset sends RST_STREAM(CANCEL) for this stream. Only this stream
@@ -1464,7 +1468,9 @@ class Http2Client {
       }
       throw new Http2ProtocolException(errorCode, error);
     }
-    return st.response
+    Http2MuxResponse answered = st.response
+    st.response = null
+    return answered
   }
 
   // resetStream resets one stream with RST_STREAM(CANCEL). Its awaiting
@@ -1755,6 +1761,9 @@ class Http2Client {
     // by the notify below always reads a finished body.
     st.response.bodyBytes = st.body.toByteArray()
     st.response.body = new String(st.response.bodyBytes)
+    // As on the server half: the copies live on the response now, so the
+    // accumulation buffer goes.
+    st.body = new ByteArrayOutputStream()
     synchronized (c) {
       if (st.done) {
         return
@@ -2143,6 +2152,11 @@ class Http2Server {
     Http2Request request = st.request
     request.bodyBytes = st.body.toByteArray()
     request.body = new String(request.bodyBytes)
+    // The materialised copy is what the handler reads; the accumulation
+    // buffer is dropped so a long-lived server connection does not retain
+    // every byte it ever served. The state itself stays for late frames.
+    st.body = new ByteArrayOutputStream()
+    st.request = null
     synchronized (conn) {
       st.done = true
       conn.notifyAll()

@@ -1016,6 +1016,9 @@ final class Pkcs12Codec {
     byte[] salt = Der.body(all, saltTlv)
     int[] iterTlv = Der.next(all, saltTlv[3])
     long iterV = uintValue(all, iterTlv)
+    if (iterV <= 0 || iterV > 100000000L) {
+      throw new IOException("bad PKCS12 MAC iteration count " + iterV)
+    }
     int iterations = iterV > 2147483647L ? 2147483647 : (int) iterV
     boolean[] isHmacOid = new boolean[] { false }
     String hashName = hashForOid(alg.oid, isHmacOid)

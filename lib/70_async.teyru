@@ -542,9 +542,19 @@ class AsynchronousSocketChannel {
     }
   }
 
+  /* A queued connect that was cancelled before it ran settles here: the
+     in-flight flag clears and waiters wake, exactly as a connect that ran
+     and failed would leave them. */
+  void connectCancelled() {
+    synchronized (this) {
+      connecting = false
+      this.notifyAll()
+    }
+  }
+
   public Future<Void> connect(InetSocketAddress addr) {
     beginConnect(addr)
-    FutureTask<Void> task = new FutureTask<Void>(new AsyncSocketConnectTask(this, addr))
+    FutureTask<Void> task = new AsyncConnectFutureTask(this, new AsyncSocketConnectTask(this, addr))
     try {
       executor.execute(task)
     } catch (RejectedExecutionException e) {
@@ -717,7 +727,7 @@ class AsynchronousSocketChannel {
   public Future<Integer> read(ByteBuffer dst) {
     checkIo(dst)
     enterIo(true)
-    FutureTask<Integer> task = new FutureTask<Integer>(new AsyncSocketIoTask(this, dst, true))
+    FutureTask<Integer> task = new AsyncIoFutureTask(this, true, new AsyncSocketIoTask(this, dst, true))
     try {
       executor.execute(task)
     } catch (RejectedExecutionException e) {
@@ -761,7 +771,7 @@ class AsynchronousSocketChannel {
   public Future<Integer> write(ByteBuffer src) {
     checkIo(src)
     enterIo(false)
-    FutureTask<Integer> task = new FutureTask<Integer>(new AsyncSocketIoTask(this, src, false))
+    FutureTask<Integer> task = new AsyncIoFutureTask(this, false, new AsyncSocketIoTask(this, src, false))
     try {
       executor.execute(task)
     } catch (RejectedExecutionException e) {
@@ -832,7 +842,51 @@ final class AsyncSocketConnectTask implements Callable<Void> {
   }
 }
 
-final class AsyncSocketIoTask implements Callable<Integer> {
+final /* A socket IO future whose cancel() also clears the channel's in-flight
+   flag. FutureTask.cancel on a not-yet-started task marks it done and the
+   worker's later run() returns without calling the Callable, so without
+   this the flag AsyncSocketIoTask's finally would clear stays set forever
+   and every later op fails with a pending exception. */
+final class AsyncIoFutureTask extends FutureTask<Integer> {
+  private final AsynchronousSocketChannel channel
+  private final boolean reading
+
+  AsyncIoFutureTask(AsynchronousSocketChannel channel, boolean reading, Callable<Integer> task) {
+    super(task)
+    this.channel = channel
+    this.reading = reading
+  }
+
+  public boolean cancel() {
+    boolean cancelled = super.cancel()
+    if (cancelled) {
+      channel.ioFinished(reading)
+    }
+    return cancelled
+  }
+}
+
+/* The connect twin of AsyncIoFutureTask: a queued connect cancelled before
+   it runs must clear `connecting`, or every later connect throws
+   AlreadyConnectedException on an idle channel. */
+final class AsyncConnectFutureTask extends FutureTask<Void> {
+  private final AsynchronousSocketChannel channel
+
+  AsyncConnectFutureTask(AsynchronousSocketChannel channel, Callable<Void> task) {
+    super(task)
+    this.channel = channel
+  }
+
+  public boolean cancel() {
+    boolean cancelled = super.cancel()
+    if (cancelled) {
+      channel.connectCancelled()
+    }
+    return cancelled
+  }
+}
+
+class AsyncSocketIoTask implements Callable<Integer> {
   private final AsynchronousSocketChannel channel
   private final ByteBuffer buffer
   private final boolean reading

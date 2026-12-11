@@ -332,8 +332,11 @@ class Mapper<T> {
     }
     b.append(")")
     Statement st = conn.createStatement()
-    st.executeUpdate(b.toString())
-    st.close()
+    try {
+      st.executeUpdate(b.toString())
+    } finally {
+      st.close()
+    }
   }
 
   /* insert writes the entity as a new row, without its @Id: SQLite assigns
@@ -362,25 +365,34 @@ class Mapper<T> {
     }
     String sql = "INSERT INTO " + table + " (" + cols.toString() + ") VALUES (" + marks.toString() + ")"
     PreparedStatement ps = conn.prepareStatement(sql)
-    at = 0
-    for (int i = 0 : i < fields.length : i++) {
-      if (isId(fields[i])) {
-        continue
+    try {
+      at = 0
+      for (int i = 0 : i < fields.length : i++) {
+        if (isId(fields[i])) {
+          continue
+        }
+        at = at + 1
+        bindField(ps, at, fields[i], obj)
       }
-      at = at + 1
-      bindField(ps, at, fields[i], obj)
+      ps.executeUpdate()
+    } finally {
+      ps.close()
     }
-    ps.executeUpdate()
-    ps.close()
 
-    Statement st = conn.createStatement()
-    ResultSet rs = st.executeQuery("SELECT last_insert_rowid()")
     long generated = 0
-    if (rs.next()) {
-      generated = rs.getLong(1)
+    Statement st = conn.createStatement()
+    try {
+      ResultSet rs = st.executeQuery("SELECT last_insert_rowid()")
+      try {
+        if (rs.next()) {
+          generated = rs.getLong(1)
+        }
+      } finally {
+        rs.close()
+      }
+    } finally {
+      st.close()
     }
-    rs.close()
-    st.close()
     writeId(obj, generated)
     return generated
   }
@@ -407,44 +419,54 @@ class Mapper<T> {
     }
     String sql = "UPDATE " + table + " SET " + sets.toString() + " WHERE " + idColumn + " = ?"
     PreparedStatement ps = conn.prepareStatement(sql)
-    at = 0
-    for (int i = 0 : i < fields.length : i++) {
-      if (isId(fields[i])) {
-        continue
+    try {
+      at = 0
+      for (int i = 0 : i < fields.length : i++) {
+        if (isId(fields[i])) {
+          continue
+        }
+        at = at + 1
+        bindField(ps, at, fields[i], obj)
       }
       at = at + 1
-      bindField(ps, at, fields[i], obj)
+      ps.setLong(at, readId(obj))
+      return ps.executeUpdate()
+    } finally {
+      ps.close()
     }
-    at = at + 1
-    ps.setLong(at, readId(obj))
-    int changed = ps.executeUpdate()
-    ps.close()
-    return changed
   }
 
   // deleteById removes the row with the given id and answers how many rows
   // it removed: 1, or 0 when there was no such row.
   public int deleteById(long id) {
     PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE " + idColumn + " = ?")
-    ps.setLong(1, id)
-    int changed = ps.executeUpdate()
-    ps.close()
-    return changed
+    try {
+      ps.setLong(1, id)
+      return ps.executeUpdate()
+    } finally {
+      ps.close()
+    }
   }
 
   // findById reads the row with the given id as an entity, or null when
   // there is no such row.
   public T findById(long id) {
     PreparedStatement ps = conn.prepareStatement("SELECT " + selectColumns() + " FROM " + table + " WHERE " + idColumn + " = ?")
-    ps.setLong(1, id)
-    ResultSet rs = ps.executeQuery()
-    T out = null
-    if (rs.next()) {
-      out = row(rs)
+    try {
+      ps.setLong(1, id)
+      ResultSet rs = ps.executeQuery()
+      try {
+        T out = null
+        if (rs.next()) {
+          out = row(rs)
+        }
+        return out
+      } finally {
+        rs.close()
+      }
+    } finally {
+      ps.close()
     }
-    rs.close()
-    ps.close()
-    return out
   }
 
   // findAll reads every row, in @Id order.
@@ -484,14 +506,20 @@ class Mapper<T> {
   // collect runs a prepared read to the end, closing both handles before
   // it returns the entities it built.
   private List<T> collect(PreparedStatement ps) {
-    ResultSet rs = ps.executeQuery()
-    ArrayList<T> out = new ArrayList<T>()
-    while (rs.next()) {
-      out.add(row(rs))
+    try {
+      ResultSet rs = ps.executeQuery()
+      try {
+        ArrayList<T> out = new ArrayList<T>()
+        while (rs.next()) {
+          out.add(row(rs))
+        }
+        return out
+      } finally {
+        rs.close()
+      }
+    } finally {
+      ps.close()
     }
-    rs.close()
-    ps.close()
-    return out
   }
 
   private long readId(Object obj) {
