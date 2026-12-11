@@ -1372,7 +1372,12 @@ class Method {
   }
 
   public Object invoke(Object obj, Object...args) {
-    checkAccess()
+    /* The access test inlined: checkAccess is called only when it would
+       throw, so the common path pays neither the call nor that method's
+       frame map. checkAccess re-tests and builds the message. */
+    if (!accessible && (mods & 1) == 0) {
+      checkAccess()
+    }
     return Class.methodInvokeOf(cm, declared, idx, obj, args)
   }
 
