@@ -280,6 +280,26 @@ typedef struct tycatch {
   struct tyframe *frames;
 } tycatch;
 
+/* A reflective-invoke wrap marker: the lazy replacement for the setjmp catch
+   frame call_invoker used to arm around every invoker call. Arming a jmp_buf
+   per invoke cost ~5.8 ns on the bench_invoke loop (AGENTS.md section 10),
+   paid on every call for the rare throw. A marker is two words pushed on the
+   invoking thread's wrap_chain (a field of tythread, so a virtual thread
+   carries its own across a carrier switch exactly as it carries its catch
+   chain), and ty_throw is the only reader: when a throw's landing frame is
+   the marker's `below` -- the catch frame that was innermost when the invoke
+   began -- the exception escaped the invoked method, so ty_throw pops the
+   marker and wraps the exception in InvocationTargetException before the
+   jump, which is the landing the setjmp frame used to make. A throw caught
+   inside the invoked method never has `below` as its landing frame, so its
+   marker is untouched, and a rethrow out of a handler steps the landing
+   frame outward (generated catch code restores ty_cur_catch to prev before
+   rethrowing) until it reaches `below` if the exception still escapes. */
+typedef struct tywrap {
+  struct tywrap *prev;
+  struct tycatch *below;
+} tywrap;
+
 /* Per thread: see tyrt_thread.c's empty catch frames and ty_throw. */
 extern _Thread_local tycatch *ty_cur_catch;
 
@@ -734,6 +754,11 @@ struct tythread {
      uses to reach the program's own run() the way thread_body does. */
   int32_t vsel;
   struct tythread *next;  /* the registry the collector walks */
+  /* Head of this thread's reflective-invoke wrap markers (tywrap above).
+     Appended after `next` so every earlier offset -- the ones the LLVM back
+     end's truncated tythreadLayout names -- is unchanged; only C runtime
+     code reads it, and a thread entry is calloc'd, so it starts NULL. */
+  struct tywrap *wrap_chain;
 };
 
 /* What a thread is doing, as the stop-the-world protocol cares: a RUNNING
@@ -1070,6 +1095,25 @@ int64_t ty_str_len(tystr *s);
 int64_t ty_str_blen(tystr *s);
 tystr *ty_str_concat(tystr *a, tystr *b);
 tystr *ty_str_concatN(int64_t n, tystr **parts);
+/* ty_str_concatV is ty_str_concatN for a chain whose parts include
+   primitives: kinds[i] says what part i is, and formatting a primitive part
+   into the result directly -- instead of building a temporary string for it
+   first, as ty_str_of_long and friends do -- is the whole point, because
+   `base + "-" + i` allocated two strings per iteration where the JDK's
+   invokedynamic concat allocates one byte array and writes the digits into
+   it. For a TY_CONCAT_LONG part prims[i] is the value, for TY_CONCAT_CHAR the
+   code unit, for TY_CONCAT_BOOL 0 or 1; parts[i] is ignored for those and
+   prims[i] ignored for a string part (kind 0). Only the kinds whose text
+   length is known without formatting them are offered: a long's digit count
+   comes from comparing against powers of ten, a char's and a bool's from
+   the value, while a double's or float's length is known only after
+   formatting it, and formatting twice would cost more than the one
+   allocation it saved -- so those keep arriving as ordinary string parts. */
+#define TY_CONCAT_LONG 1
+#define TY_CONCAT_CHAR 2
+#define TY_CONCAT_BOOL 3
+tystr *ty_str_concatV(int64_t n, tystr **parts, const int64_t *prims,
+                      const int32_t *kinds);
 int32_t ty_str_eq(tystr *a, tystr *b);
 int32_t ty_str_cmp(tystr *a, tystr *b);
 int32_t ty_str_hash(tystr *s);
@@ -1449,6 +1493,20 @@ int8_t ty_rv_byte(void *o);
 uint16_t ty_rv_char(void *o);
 int32_t ty_rv_bool(void *o);
 void *ty_rv_ref(void *o, tyclass *want);
+
+/* Direct result boxing for a reflective invoker (emitInvokerBody): builds
+   the wrapper around v without a call through the prelude's valueOf method,
+   whose generated frame and cache array indexing cost more per invoke than
+   the allocation itself. Only kinds the caller has already established are
+   outside valueOf's cache range (or uncached: float, double) may use these;
+   inside the range valueOf's singleton is the observable object and the
+   invoker still calls it. */
+void *ty_box_short(int16_t v);
+void *ty_box_char(uint16_t v);
+void *ty_box_int(int32_t v);
+void *ty_box_long(int64_t v);
+void *ty_box_float(float v);
+void *ty_box_double(double v);
 
 /* SHA-1 of a byte array, which RFC 6455's handshake asks for. */
 tyarr *ty_sha1_bytes(tyarr *data);

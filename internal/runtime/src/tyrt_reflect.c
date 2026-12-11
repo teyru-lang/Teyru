@@ -105,32 +105,25 @@ static int32_t prim_size(int32_t kind) {
 /* Java wraps whatever an invoked method throws in InvocationTargetException,
    with the thrown object as its cause, and a program that reflects is written
    against that: catching InvocationTargetException and reading getCause is how
-   it finds out what went wrong inside. The invoker runs under a catch frame of
-   our own, so whatever comes out of one arrives here first.
+   it finds out what went wrong inside.
 
-   The caught object is pushed as a root before the wrapper is allocated: the
-   only other reference to it is the frame on this C stack, and an allocation
-   can collect. */
+   The wrap used to run under a setjmp catch frame armed here per call --
+   ~5.8 ns of every invoke on the bench_invoke loop, paid to save registers
+   for a throw that almost never comes. It now runs under a tywrap marker
+   (tyrt.h): two stores to push, and ty_throw does the wrapping itself when
+   the exception escapes past this frame, with the thrown object as cause.
+   The wrapper allocation that used to root-push frame.ex here is rooted in
+   ty_throw the same way. Conversion errors thrown by the invoker itself
+   (a null or foreign box) are inside the marker exactly as they were inside
+   the setjmp, so they wrap exactly as they did. */
 static void *call_invoker(void *fn, void *self, void **a) {
-  tycatch frame;
-  frame.prev = ty_cur_catch;
-  frame.frames = ty_frames;
-  frame.ex = NULL;
-  ty_cur_catch = &frame;
-  if (setjmp(frame.buf) == 0) {
-    void *r = ((void *(*)(void *, void **))fn)(self, a);
-    ty_cur_catch = frame.prev;
-    return r;
-  }
-  ty_cur_catch = frame.prev;
-  TY_ROOT_PUSH(frame.ex);
-  tyobj *e = (tyobj *)ty_make_ex(TY_INVOCATION, NULL);
-  /* make_ex writes the message and a null cause; the cause is the second word
-     of the payload, which is where Throwable keeps it. */
-  ((void **)((char *)e + sizeof(tyobj)))[1] = frame.ex;
-  TY_ROOT_POP();
-  ty_throw(e);
-  return NULL;
+  tywrap frame;
+  frame.prev = ty_self->wrap_chain;
+  frame.below = ty_cur_catch;
+  ty_self->wrap_chain = &frame;
+  void *r = ((void *(*)(void *, void **))fn)(self, a);
+  ty_self->wrap_chain = frame.prev;
+  return r;
 }
 
 /* The field table of a class, or NULL when the class has none. `declared`
@@ -1011,3 +1004,8 @@ void *ty_rv_ref(void *o, tyclass *want) {
   }
   return o;
 }
+
+/* The invoker's result box for values valueOf would allocate fresh anyway
+   (see tyrt.h) is the runtime's ty_box_* in tyrt.c: the same allocation and
+   payload store the wrapper constructor performs, without the
+   generated-method call around it. */

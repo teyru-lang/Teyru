@@ -3250,6 +3250,22 @@ void ty_prof_init_env(void) {}
 
 void ty_throw(void *e) {
   if (e) ty_trace_capture(e);
+  /* Invoke wrapping (tywrap in tyrt.h): pop each marker whose below is
+     this throw's landing frame and wrap e in InvocationTargetException. */
+  if (e && ty_self && TY_INVOCATION) {
+    while (ty_self->wrap_chain && ty_self->wrap_chain->below == ty_cur_catch) {
+      char *fp = (char *)__builtin_frame_address(0);
+      ty_self->wrap_chain = ty_self->wrap_chain->prev;
+      if (!ty_stack_limit || (uintptr_t)fp - (uintptr_t)ty_stack_limit >= 262144) {
+        TY_ROOT_PUSH(e);
+        tyobj *ite = (tyobj *)ty_make_ex(TY_INVOCATION, NULL);
+        ((void **)((char *)ite + sizeof(tyobj)))[1] = e;
+        TY_ROOT_POP();
+        e = ite;
+        ty_trace_capture(e);
+      }
+    }
+  }
   if (!ty_cur_catch) ty_uncaught(e);
   ty_cur_catch->ex = (tyobj*)e;
   /* The landing frame's map, not the call's. longjmp drops every frame between
@@ -4007,21 +4023,31 @@ int64_t ty_str_units(tystr *s, uint16_t *out) {
    whether the first is a low surrogate with no high one before it. The pair of
    tests is what ty_str_concat and the builder use to join the halves; both are
    three-byte-sequence tests, since a paired surrogate is never stored alone. */
-static int str_ends_high(tystr *a) {
-  const char *d = TY_STR_DATA(a);
-  int64_t n = a->blen;
+static int str_data_ends_high(const char *d, int64_t n) {
   if (n < 3) return 0;
   unsigned char c1 = (unsigned char)d[n - 3], c2 = (unsigned char)d[n - 2], c3 = (unsigned char)d[n - 1];
   if ((c1 & 0xF0) != 0xE0 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return 0;
   int32_t cp = ((c1 & 0x0F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
   return cp >= 0xD800 && cp <= 0xDBFF;
 }
-static int str_starts_low(tystr *b) {
-  const unsigned char *d = (const unsigned char *)TY_STR_DATA(b);
-  if (b->blen < 3) return 0;
-  if ((d[0] & 0xF0) != 0xE0 || (d[1] & 0xC0) != 0x80 || (d[2] & 0xC0) != 0x80) return 0;
-  int32_t cp = ((d[0] & 0x0F) << 12) | ((d[1] & 0x3F) << 6) | (d[2] & 0x3F);
+static int str_data_starts_low(const char *d, int64_t n) {
+  const unsigned char *u = (const unsigned char *)d;
+  if (n < 3) return 0;
+  if ((u[0] & 0xF0) != 0xE0 || (u[1] & 0xC0) != 0x80 || (u[2] & 0xC0) != 0x80) return 0;
+  int32_t cp = ((u[0] & 0x0F) << 12) | ((u[1] & 0x3F) << 6) | (u[2] & 0x3F);
   return cp >= 0xDC00 && cp <= 0xDFFF;
+}
+/* An ASCII string answers no without touching its bytes: a surrogate is
+   stored as a three-byte sequence, so a string holding one is never ASCII,
+   and the flag is one load where the sequence test is three. These two are
+   what every other caller means by the tests above. */
+static int str_ends_high(tystr *a) {
+  if (TY_STR_ASCII(a)) return 0;
+  return str_data_ends_high(TY_STR_DATA(a), a->blen);
+}
+static int str_starts_low(tystr *b) {
+  if (TY_STR_ASCII(b)) return 0;
+  return str_data_starts_low(TY_STR_DATA(b), b->blen);
 }
 
 /* String.length() is the number of UTF-16 code units, which is what a Java
@@ -4133,6 +4159,273 @@ tystr *ty_str_concatN(int64_t n, tystr **parts) {
     str_copy(out, d + skip, len);
     out += len;
     prev = i;
+  }
+  TY_STR_DATA(r)[r->blen] = 0;
+  return r;
+}
+
+/* Digit count by threshold comparison, not division: the measuring
+   pass of ty_str_concatV must not pay for the divisions the copy pass
+   pays once. One entry per digit past the first; a long's magnitude is
+   under 10^19, so eighteen entries cover every value. */
+static inline __attribute__((always_inline)) int64_t long_dec_len(int64_t v) {
+  static const uint64_t pow10[] = {
+      10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+      100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL,
+      1000000000000ULL, 10000000000000ULL, 100000000000000ULL,
+      1000000000000000ULL, 10000000000000000ULL, 100000000000000000ULL,
+      1000000000000000000ULL};
+  uint64_t u = (uint64_t)v;
+  int64_t n = 1;
+  int64_t i;
+  if (v < 0) { u = 0 - u; n = 2; }
+  for (i = 0; i < 18 && u >= pow10[i]; i++) n++;
+  return n;
+}
+
+/* The decimal text of v at out, which must hold long_dec_len(v) bytes.
+   Digits are built backwards in a scratch array, as ty_str_of_long
+   builds them, then copied forwards: one division per digit, once. */
+static char *long_put(char *out, int64_t v) {
+  char tmp[24];
+  char *p = tmp + sizeof tmp;
+  uint64_t u = (uint64_t)v;
+  int neg = v < 0;
+  int64_t n;
+  if (neg) u = 0 - u;
+  do {
+    *--p = (char)('0' + (int)(u % 10));
+    u /= 10;
+  } while (u);
+  if (neg) *--p = '-';
+  n = (int64_t)(tmp + sizeof tmp - p);
+  /* str_copy, not memcpy: at bench_string's digit counts the copy is one
+     or two word copies, where a variable-size memcpy is a PLT call into
+     glibc's memmove -- measurably a third of the loop. */
+  str_copy(out, p, n);
+  return out + n;
+}
+
+/* Whether the next part at or after idx (skipping empty string parts, which
+   contribute nothing and so make their neighbours adjacent) starts with a
+   low surrogate. Asked only on the joining path of ty_str_concatV, never on
+   the common one: a part that ends with a high surrogate is the precondition,
+   and ASCII parts admit neither half. */
+static inline __attribute__((always_inline)) int
+next_starts_low_at(tystr **parts, const int64_t *prims, const int32_t *kinds,
+                   int64_t n, int64_t idx) {
+  for (; idx < n; idx++) {
+    int kind = kinds ? kinds[idx] : 0;
+    tystr *s;
+    if (kind == TY_CONCAT_CHAR) {
+      uint16_t cp = (uint16_t)prims[idx];
+      return cp >= 0xDC00 && cp <= 0xDFFF;
+    }
+    if (kind == TY_CONCAT_LONG || kind == TY_CONCAT_BOOL) return 0;
+    s = parts[idx];
+    if (!s) return 0;
+    if (s->blen == 0) continue;
+    return !TY_STR_ASCII(s) && str_data_starts_low(TY_STR_DATA(s), s->blen);
+  }
+  return 0;
+}
+
+/* ty_str_concatN with primitive parts, formatted into the one result
+   allocation instead of into a temporary string each: see TY_CONCAT_*
+   in tyrt.h for the kinds. The join rule and the empty-part rule are
+   ty_str_concatN's: an empty string part contributes nothing and the
+   parts either side of it are adjacent; a high surrogate ending one part
+   and a low starting the next are one four-byte sequence, two bytes less
+   than the sum, and the code unit total is the plain sum either way.
+   Primitive parts are never empty. The passes resolve each part inline,
+   into scalars, rather than through a part struct: at bench_string's
+   shape the resolution itself was the cost the saved allocation bought. */
+static tystr *ty_str_concatV_slow(int64_t n, tystr **parts, const int64_t *prims,
+                                  const int32_t *kinds) {
+  int64_t i, blen = 0, ulen = 0;
+  int ascii = 1, joins = 0, prev_ends_high = 0;
+  tystr *r;
+  char *out;
+  if (n <= 0) return ty_str_intern("");
+  for (i = 0; i < n; i++) {
+    int kind = kinds ? kinds[i] : 0;
+    int64_t prim = prims ? prims[i] : 0;
+    if (kind == TY_CONCAT_LONG) {
+      int64_t dlen = long_dec_len(prim);
+      blen += dlen;
+      ulen += dlen;
+      prev_ends_high = 0;
+    } else if (kind == TY_CONCAT_CHAR) {
+      uint16_t cp = (uint16_t)prim;
+      blen += cp < 0x80 ? 1 : cp < 0x800 ? 2 : 3;
+      ulen += 1;
+      ascii = ascii && cp < 0x80;
+      if (prev_ends_high && cp >= 0xDC00 && cp <= 0xDFFF) { joins = 1; blen -= 2; }
+      prev_ends_high = cp >= 0xD800 && cp <= 0xDBFF;
+    } else if (kind == TY_CONCAT_BOOL) {
+      int64_t len = prim ? 4 : 5;
+      blen += len;
+      ulen += len;
+      prev_ends_high = 0;
+    } else {
+      tystr *s = parts[i];
+      int s_ascii;
+      if (!s) {
+        blen += 4;
+        ulen += 4;
+        prev_ends_high = 0;
+        continue;
+      }
+      if (s->blen == 0) continue;
+      s_ascii = TY_STR_ASCII(s);
+      blen += s->blen;
+      ulen += s->ulen;
+      ascii = ascii && s_ascii;
+      if (!s_ascii) {
+        const char *data = TY_STR_DATA(s);
+        if (prev_ends_high && str_data_starts_low(data, s->blen)) { joins = 1; blen -= 2; }
+        prev_ends_high = str_data_ends_high(data, s->blen);
+      } else {
+        prev_ends_high = 0;
+      }
+    }
+  }
+  r = str_alloc(blen, ulen, ascii);
+  out = TY_STR_DATA(r);
+  prev_ends_high = 0;
+  {
+    int32_t prev_high = 0;
+    for (i = 0; i < n; i++) {
+      int kind = kinds ? kinds[i] : 0;
+      int64_t prim = prims ? prims[i] : 0;
+      if (kind == TY_CONCAT_LONG) {
+        out = long_put(out, prim);
+        prev_ends_high = 0;
+      } else if (kind == TY_CONCAT_CHAR) {
+        uint16_t cp = (uint16_t)prim;
+        int join_prev = joins && prev_ends_high && cp >= 0xDC00 && cp <= 0xDFFF;
+        if (join_prev) {
+          out += seq_put(out, 0x10000 + ((prev_high - 0xD800) << 10) + (cp - 0xDC00));
+        } else if (joins && cp >= 0xD800 && cp <= 0xDBFF &&
+                   next_starts_low_at(parts, prims, kinds, n, i + 1)) {
+          /* The joined sequence is written by the next part. */
+        } else {
+          out += seq_put(out, cp);
+        }
+        prev_ends_high = cp >= 0xD800 && cp <= 0xDBFF;
+        prev_high = cp;
+      } else if (kind == TY_CONCAT_BOOL) {
+        const char *data = prim ? "true" : "false";
+        int64_t len = prim ? 4 : 5;
+        str_copy(out, data, len);
+        out += len;
+        prev_ends_high = 0;
+      } else {
+        tystr *s = parts[i];
+        const char *data;
+        int join_prev = 0, join_next = 0, s_ascii;
+        if (!s) {
+          str_copy(out, "null", 4);
+          out += 4;
+          prev_ends_high = 0;
+          continue;
+        }
+        if (s->blen == 0) continue;
+        data = TY_STR_DATA(s);
+        s_ascii = TY_STR_ASCII(s);
+        if (joins && !s_ascii) {
+          if (prev_ends_high && str_data_starts_low(data, s->blen)) join_prev = 1;
+          if (str_data_ends_high(data, s->blen)) {
+            join_next = next_starts_low_at(parts, prims, kinds, n, i + 1);
+            prev_high = seq_cp(data + s->blen - 3, 3);
+          }
+        }
+        if (join_prev) {
+          int32_t lo = seq_cp(data, 3);
+          out += seq_put(out, 0x10000 + ((prev_high - 0xD800) << 10) + (lo - 0xDC00));
+        }
+        {
+          int64_t skip = join_prev ? 3 : 0;
+          int64_t len = s->blen - skip - (join_next ? 3 : 0);
+          str_copy(out, data + skip, len);
+          out += len;
+        }
+        prev_ends_high = joins && !s_ascii && str_data_ends_high(data, s->blen);
+        if (prev_ends_high && !join_next) prev_high = seq_cp(data + s->blen - 3, 3);
+      }
+    }
+  }
+  TY_STR_DATA(r)[r->blen] = 0;
+  return r;
+}
+
+/* The common chain: every part a string part with only ASCII in it, a long,
+   or a bool. No part can end or start with a surrogate half -- an ASCII
+   string holds none, a long's digits and a bool's literal are ASCII, and a
+   char part, the one kind that could hold a half on its own, is excluded --
+   so no join can occur, the byte total is the plain sum, and neither pass
+   carries join state. That leanness is the point: when the optimiser cannot
+   flatten the general passes' per-part join tests into the caller's loop,
+   they cost more than the temporary allocation this call exists to save,
+   which is exactly the bench_string shape (two literals and an int).
+   Anything outside the shape goes to the general implementation above,
+   which remeasures from the parts; landing here cost one kind test. */
+tystr *ty_str_concatV(int64_t n, tystr **parts, const int64_t *prims,
+                      const int32_t *kinds) {
+  int64_t i, blen = 0, ulen = 0;
+  tystr *r;
+  char *out;
+  if (n <= 0) return ty_str_intern("");
+  for (i = 0; i < n; i++) {
+    int kind = kinds ? kinds[i] : 0;
+    int64_t prim = prims ? prims[i] : 0;
+    if (kind == TY_CONCAT_LONG) {
+      int64_t dlen = long_dec_len(prim);
+      blen += dlen;
+      ulen += dlen;
+    } else if (kind == TY_CONCAT_BOOL) {
+      int64_t len = prim ? 4 : 5;
+      blen += len;
+      ulen += len;
+    } else if (kind == TY_CONCAT_CHAR) {
+      return ty_str_concatV_slow(n, parts, prims, kinds);
+    } else {
+      tystr *s = parts[i];
+      if (!s) {
+        blen += 4;
+        ulen += 4;
+      } else if (s->blen == 0) {
+        continue;
+      } else if (!TY_STR_ASCII(s)) {
+        return ty_str_concatV_slow(n, parts, prims, kinds);
+      } else {
+        blen += s->blen;
+        ulen += s->ulen;
+      }
+    }
+  }
+  r = str_alloc(blen, ulen, 1);
+  out = TY_STR_DATA(r);
+  for (i = 0; i < n; i++) {
+    int kind = kinds ? kinds[i] : 0;
+    int64_t prim = prims ? prims[i] : 0;
+    if (kind == TY_CONCAT_LONG) {
+      out = long_put(out, prim);
+    } else if (kind == TY_CONCAT_BOOL) {
+      const char *data = prim ? "true" : "false";
+      int64_t len = prim ? 4 : 5;
+      str_copy(out, data, len);
+      out += len;
+    } else {
+      tystr *s = parts[i];
+      if (!s) {
+        str_copy(out, "null", 4);
+        out += 4;
+      } else if (s->blen > 0) {
+        str_copy(out, TY_STR_DATA(s), s->blen);
+        out += s->blen;
+      }
+    }
   }
   TY_STR_DATA(r)[r->blen] = 0;
   return r;

@@ -488,7 +488,33 @@ func (e *Emitter) emitInvokerBody(name string, m *ast.Method, call string) {
 		// The invoker hands the runtime an object, so a primitive result is
 		// boxed here -- through the wrapper's valueOf, the same call an
 		// autoboxing site in the program makes.
-		fmt.Fprintf(e.meta, "  return (void*)(%s);\n}\n\n", e.boxedValue(ast.PrimKind(kind), "r"))
+		// Through valueOf only where valueOf's cache makes the identity
+		// observable: Integer/Short/Long cache -128..127 and Character
+		// 0..127 (lib/04_boxing.teyru), and every Byte and Boolean is a
+		// cached singleton, so those kinds always call valueOf. Outside
+		// the cache valueOf allocates a fresh wrapper by calling the
+		// constructor; ty_box_* (tyrt_reflect.c) is that same allocation
+		// and payload store without the generated-method call around it,
+		// which on the bench_invoke loop is a frame_enter, a cache-range
+		// test and an array load per result. Float and Double cache
+		// nothing, so they always take the direct path.
+		vof := e.boxedValue(ast.PrimKind(kind), "r")
+		switch kind {
+		case 5: // int
+			fmt.Fprintf(e.meta, "  return (void*)((r >= -128 && 128 > r) ? %s : ty_box_int(r));\n}\n\n", vof)
+		case 6: // long
+			fmt.Fprintf(e.meta, "  return (void*)((r >= -128 && 128 > r) ? %s : ty_box_long(r));\n}\n\n", vof)
+		case 3: // short
+			fmt.Fprintf(e.meta, "  return (void*)((r >= -128 && 128 > r) ? %s : ty_box_short(r));\n}\n\n", vof)
+		case 4: // char
+			fmt.Fprintf(e.meta, "  return (void*)(128 > r ? %s : ty_box_char(r));\n}\n\n", vof)
+		case 7: // float
+			fmt.Fprintf(e.meta, "  return (void*)ty_box_float(r);\n}\n\n")
+		case 8: // double
+			fmt.Fprintf(e.meta, "  return (void*)ty_box_double(r);\n}\n\n")
+		default: // boolean, byte: every value is a cached singleton
+			fmt.Fprintf(e.meta, "  return (void*)(%s);\n}\n\n", vof)
+		}
 		return
 	}
 	fmt.Fprintf(e.meta, "  return (void*)(%s);\n}\n\n", call)

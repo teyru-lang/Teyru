@@ -40,8 +40,7 @@ package teyru
    a checked exception here: Teyru does not check, so a program is free to let
    one out of main, as it lets any other. */
 class ReflectiveOperationException extends Exception {
-  public ReflectiveOperationException() {
-  }
+  public ReflectiveOperationException() {}
   public ReflectiveOperationException(String message) {
     super(message)
   }
@@ -54,8 +53,7 @@ class ReflectiveOperationException extends Exception {
 }
 
 class ClassNotFoundException extends ReflectiveOperationException {
-  public ClassNotFoundException() {
-  }
+  public ClassNotFoundException() {}
   public ClassNotFoundException(String message) {
     super(message)
   }
@@ -65,32 +63,28 @@ class ClassNotFoundException extends ReflectiveOperationException {
 }
 
 class NoSuchFieldException extends ReflectiveOperationException {
-  public NoSuchFieldException() {
-  }
+  public NoSuchFieldException() {}
   public NoSuchFieldException(String message) {
     super(message)
   }
 }
 
 class NoSuchMethodException extends ReflectiveOperationException {
-  public NoSuchMethodException() {
-  }
+  public NoSuchMethodException() {}
   public NoSuchMethodException(String message) {
     super(message)
   }
 }
 
 class IllegalAccessException extends ReflectiveOperationException {
-  public IllegalAccessException() {
-  }
+  public IllegalAccessException() {}
   public IllegalAccessException(String message) {
     super(message)
   }
 }
 
 class InstantiationException extends ReflectiveOperationException {
-  public InstantiationException() {
-  }
+  public InstantiationException() {}
   public InstantiationException(String message) {
     super(message)
   }
@@ -100,8 +94,7 @@ class InstantiationException extends ReflectiveOperationException {
    thrown object, and getTargetException is the name Java had for it before
    getCause existed. */
 class InvocationTargetException extends ReflectiveOperationException {
-  public InvocationTargetException() {
-  }
+  public InvocationTargetException() {}
   public InvocationTargetException(Throwable target) {
     super(target)
   }
@@ -377,7 +370,7 @@ class Annotation {
      twenty lines of it here would be the same comparison written once per
      value kind. */
   public boolean equals(Object o) {
-    if ((Object)this == o) {
+    if ((Object) this == o) {
       return true
     }
     if (!(o instanceof Annotation)) {
@@ -435,8 +428,7 @@ class Parameter {
     int n = declared ? Class.paramAnnCountOf(cm, true, idx, pos) : Class.ctorParamAnnCountOf(cm, idx, pos)
     Annotation[] out = new Annotation[n]
     for (int i = 0 : i < n : i++) {
-      out[i] = declared ? new Annotation(Class.paramAnnAtOf(cm, true, idx, pos, i))
-          : new Annotation(Class.ctorParamAnnAtOf(cm, idx, pos, i))
+      out[i] = declared ? new Annotation(Class.paramAnnAtOf(cm, true, idx, pos, i)) : new Annotation(Class.ctorParamAnnAtOf(cm, idx, pos, i))
     }
     return out
   }
@@ -752,11 +744,11 @@ class Class implements Type {
     throw new NoSuchFieldException(name)
   }
 
-  public Method getDeclaredMethod(String name, Class... params) {
+  public Method getDeclaredMethod(String name, Class...params) {
     return findMethod(name, params, true)
   }
 
-  public Method getMethod(String name, Class... params) {
+  public Method getMethod(String name, Class...params) {
     return findMethod(name, params, false)
   }
 
@@ -794,11 +786,11 @@ class Class implements Type {
     throw new NoSuchMethodException(getName() + "." + name + "(" + sig + ")")
   }
 
-  public Constructor getDeclaredConstructor(Class... params) {
+  public Constructor getDeclaredConstructor(Class...params) {
     return findCtor(params, true)
   }
 
-  public Constructor getConstructor(Class... params) {
+  public Constructor getConstructor(Class...params) {
     return findCtor(params, false)
   }
 
@@ -820,7 +812,6 @@ class Class implements Type {
     }
     throw new NoSuchMethodException(getName() + "(" + sig + ")")
   }
-
 
   /* Java's AnnotatedElement, as far as annotations are carried: the ones
      written on this class, looked up by type. */
@@ -964,13 +955,13 @@ class Class implements Type {
   }
 
   public boolean equals(Object o) {
-    if ((Object)this == o) {
+    if ((Object) this == o) {
       return true
     }
     if (!(o instanceof Class)) {
       return false
     }
-    Class other = (Class)o
+    Class other = (Class) o
     return getName().equals(other.getName())
   }
 }
@@ -1026,7 +1017,7 @@ class ParameterizedType implements Type {
   }
 
   public boolean equals(Object o) {
-    if ((Object)this == o) {
+    if ((Object) this == o) {
       return true
     }
     if (!(o instanceof ParameterizedType)) {
@@ -1177,9 +1168,9 @@ class Field {
      declaring class standing in for the caller, which this runtime cannot
      name. */
   private void checkAccess() {
-    if (!accessible && !Modifier.isPublic(getModifiers())) {
+    if (!accessible &&!Modifier.isPublic(getModifiers())) {
       throw new IllegalAccessException("cannot access " + Modifier.toString(getModifiers()) +
-          " field " + getDeclaringClass().getName() + "." + getName())
+        " field " + getDeclaringClass().getName() + "." + getName())
     }
   }
 
@@ -1250,27 +1241,31 @@ class Field {
   }
 
   public int hashCode() {
-    return (int)cm * 31 + idx
+    return (int) cm * 31 + idx
   }
 
   public boolean equals(Object o) {
-    if ((Object)this == o) {
+    if ((Object) this == o) {
       return true
     }
     if (!(o instanceof Field)) {
       return false
     }
-    Field f = (Field)o
+    Field f = (Field) o
     return cm == f.cm && declared == f.declared && idx == f.idx
   }
 }
 
 // ---- Method --------------------------------------------------------------
-
 class Method {
   private long cm
   private boolean declared
   private int idx
+  /* The modifiers, read once at construction: a method's modifiers never
+     change, and checkAccess runs on every invoke, so asking the runtime for
+     them per call was a native round-trip and a method-table walk on the
+     bench_invoke hot path. */
+  private int mods
   /* setAccessible(true): a non-public method can be invoked after it. There is
      no caller class to consult, so every non-public method is refused until
      the program says otherwise. */
@@ -1280,6 +1275,7 @@ class Method {
     this.cm = cm
     this.declared = declared
     this.idx = idx
+    this.mods = Class.methodModsOf(cm, declared, idx)
   }
 
   public String getName() {
@@ -1291,7 +1287,7 @@ class Method {
   }
 
   public int getModifiers() {
-    return Class.methodModsOf(cm, declared, idx)
+    return mods
   }
 
   public Class getReturnType() {
@@ -1324,7 +1320,7 @@ class Method {
     Type[] out = new Type[n]
     for (int i = 0 : i < n : i++) {
       out[i] = Class.genericOf(Class.methodSigParamOf(cm, declared, idx, i),
-          Class.makeOf(Class.methodParamOf(cm, declared, idx, i)))
+        Class.makeOf(Class.methodParamOf(cm, declared, idx, i)))
     }
     return out
   }
@@ -1375,7 +1371,7 @@ class Method {
     return out
   }
 
-  public Object invoke(Object obj, Object... args) {
+  public Object invoke(Object obj, Object...args) {
     checkAccess()
     return Class.methodInvokeOf(cm, declared, idx, obj, args)
   }
@@ -1389,9 +1385,11 @@ class Method {
   }
 
   private void checkAccess() {
-    if (!accessible && !Modifier.isPublic(getModifiers())) {
+    /* Modifier.PUBLIC is bit 1; the cached field replaces the native call
+       getModifiers() used to make here on every invoke. */
+    if (!accessible && (mods & 1) == 0) {
       throw new IllegalAccessException("cannot access " + Modifier.toString(getModifiers()) +
-          " method " + getDeclaringClass().getName() + "." + getName())
+        " method " + getDeclaringClass().getName() + "." + getName())
     }
   }
 
@@ -1412,23 +1410,22 @@ class Method {
   }
 
   public int hashCode() {
-    return (int)cm * 31 + idx
+    return (int) cm * 31 + idx
   }
 
   public boolean equals(Object o) {
-    if ((Object)this == o) {
+    if ((Object) this == o) {
       return true
     }
     if (!(o instanceof Method)) {
       return false
     }
-    Method m = (Method)o
+    Method m = (Method) o
     return cm == m.cm && declared == m.declared && idx == m.idx
   }
 }
 
 // ---- Constructor ---------------------------------------------------------
-
 class Constructor {
   private long cm
   private int idx
@@ -1473,7 +1470,7 @@ class Constructor {
     Type[] out = new Type[n]
     for (int i = 0 : i < n : i++) {
       out[i] = Class.genericOf(Class.ctorSigParamOf(cm, idx, i),
-          Class.makeOf(Class.ctorParamOf(cm, idx, i)))
+        Class.makeOf(Class.ctorParamOf(cm, idx, i)))
     }
     return out
   }
@@ -1520,7 +1517,7 @@ class Constructor {
     return out
   }
 
-  public Object newInstance(Object... args) {
+  public Object newInstance(Object...args) {
     checkAccess()
     return Class.ctorNewOf(cm, idx, args)
   }
@@ -1534,9 +1531,9 @@ class Constructor {
   }
 
   private void checkAccess() {
-    if (!accessible && !Modifier.isPublic(getModifiers())) {
+    if (!accessible &&!Modifier.isPublic(getModifiers())) {
       throw new IllegalAccessException("cannot access " + Modifier.toString(getModifiers()) +
-          " constructor " + getDeclaringClass().getName() + "(" + getParameterCount() + ")")
+        " constructor " + getDeclaringClass().getName() + "(" + getParameterCount() + ")")
     }
   }
 
@@ -1557,17 +1554,17 @@ class Constructor {
   }
 
   public int hashCode() {
-    return (int)cm * 31 + idx
+    return (int) cm * 31 + idx
   }
 
   public boolean equals(Object o) {
-    if ((Object)this == o) {
+    if ((Object) this == o) {
       return true
     }
     if (!(o instanceof Constructor)) {
       return false
     }
-    Constructor c = (Constructor)o
+    Constructor c = (Constructor) o
     return cm == c.cm && idx == c.idx
   }
 }
@@ -1584,8 +1581,7 @@ class Array {
   static native Object getOf(Object a, int i)
   static native void setOf(Object a, int i, Object v)
 
-  private Array() {
-  }
+  private Array() {}
 
   public static Object newInstance(Class component, int length) {
     if (component == null) {
