@@ -1105,8 +1105,13 @@ private`——那是 **Vercel 的 GitHub App 沒有裝在 `teyru-lang` 組織上
   （<17 位元組）走常數尺寸 load/store 不進 `memcpy@plt`。量測：`bench_string` 32M
   0.869 → 0.609s（1.43×，交錯 min-of-5、checksum 相同），16M 本機 0.52 → 0.30s，
   長跑由慢 Java 1.4× 變快約 1.3×。③**stack check 兩個便宜寫法都量測否決**：區域變數取址
-  慢 51%（丟掉 clang 的尾遞迴→迴圈轉換）、`__builtin_stack_address` 慢 1.6%（check 已被
-  外提），都還原，維持 `__builtin_frame_address(0)`。`bench_loop` 內層已無 frame
+  慢 51%（丟掉 clang 的尾遞迴→迴圈轉換）、`__builtin_stack_address` 慢 1.6%（check 已被外提）。fib 長跑整機複測（交錯 7 輪、`taskset -c 5`、`/usr/bin/time -v` CPU）：基線
+  min 1.87s／中位 1.88s，`__builtin_stack_address` min 1.90s／中位 1.93s，慢的仍是這 1.6%；反編譯看原因是省下的
+  `push %rbp`／`mov %rsp,%rbp`／`pop %rbp` 被 16 位元組對齊的 `push %rax`／`add $8,%rsp` 逐一replace，stack 流量不變，
+  真正的成本是每次呼叫與迴圈迭代各一次對 TLS `ty_stack_limit` 的 `cmp`＋`jb`（無檢查的微測快 33%，快掉的是它）。gcc 下
+  `__builtin_stack_address` 微測慢 31%（迫出大 frame）。`bench_loop` 整機長跑（1M、同法 5 輪）基線 min 1.18s、`__builtin_stack_address` 1.27s（慢 8%）。全樹沒有 `-fno-omit-frame-pointer`：frame pointer 是
+  `__builtin_frame_address` 自己逼的，而且 `ty_frame_enter` 在別處還在用它；區域變數取址則丟掉 fib 第二個遞迴呼叫的
+  迴圈化，微測慢 38%。都還原，維持 `__builtin_frame_address(0)`。`bench_loop` 內層已無 frame
   registration，殘餘是每輪 safepoint 與邊界檢查。`bench_escape` 與反射段本次無改善
   （常數尺寸 memset 已由編譯器展開、`call_invoker` 在 `tyrt_reflect.c`）。
 - **HTTP/2、HTTP/3 與非同步 channel（`lib/73`、`lib/74`、`tyrt_quic.c`、`lib/70`）**：HTTP/2 是
