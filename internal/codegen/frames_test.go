@@ -177,6 +177,42 @@ class FrameStack {
     System.out.println(h.at(0))
   }
 }`,
+	}, {
+		name: "reassign",
+		// A local created by `new` and then given a second object of the same
+		// class. escape.go does not promote it (a promoted local's pointer word
+		// is left out of the map -- see the exemption below), so its declaration
+		// is an ordinary registered one. If promotion were allowed here, the
+		// second assignment would put a heap object in a word the map does not
+		// name, and the check reads the absence of a registration as exactly
+		// that: a missing root rather than a cost.
+		src: `
+class FrameBox {
+  long v
+  FrameBox(long x) { v = x }
+  long get() { return v }
+}
+class FrameReassign {
+  static void churn(int n) {
+    Object[] keep = new Object[64]
+    for (int i = 0 : i < n : i++) {
+      keep[i % 64] = new Object()
+    }
+  }
+  public static void main(String[] args) {
+    FrameBox b = new FrameBox(1)
+    long s = 0
+    for (int i = 0 : i < 100 : i++) {
+      if ((i & 1) == 0) {
+        b = new FrameBox(i)
+      }
+      s += b.get()
+    }
+    churn(100)
+    System.gc()
+    System.out.println(s)
+  }
+}`,
 	}}
 }
 
@@ -216,6 +252,7 @@ type frameCounts struct {
 	atStart   int // ... at the very start of a body
 	fields    int // reference fields of stack-promoted objects examined
 	copied    int // ... copy temporaries exempt from registration (frames.go)
+	stackptr  int // ... pointers to stack-promoted objects exempt from it
 }
 
 // frameCheckCase runs the whole check over one program.
@@ -251,6 +288,9 @@ func frameCheckCase(t *testing.T, tc frameCase) {
 	}
 	if counts.copied == 0 {
 		t.Error("no copy temporary was exempt from registration; the array-access shape is not covered")
+	}
+	if counts.stackptr == 0 {
+		t.Error("no pointer to a stack-promoted object was exempt from registration; the promotion shape is not covered")
 	}
 }
 
@@ -422,6 +462,22 @@ func frameCheckDecls(t *testing.T, f frameFunc, body string, named map[string]bo
 			// callee has no collecting call and its arguments here are
 			// call-free), so frames.go leaves it unregistered by name.
 			if strings.HasPrefix(name, "_tl") && term == "=" {
+				continue
+			}
+			// A pointer to an object the emitter laid out in this frame
+			// (`_stack_...`) names no heap object, so its word is left out
+			// of the map: the object's reference fields are the frame's
+			// words and are registered where it is declared (the `fields`
+			// count above), and a stack address is not something the
+			// collector's validity test can free. The condition that makes
+			// it safe is re-derived here from the text alone: the pointer is
+			// never reseated, because escape.go refuses to promote a
+			// variable that is (findStackLocals), and a reseated one stays
+			// on the heap with an ordinary registered declaration. A kill of
+			// the promoted object's own pointer (`v = NULL`) is not a
+			// reseat.
+			if term == "=" && testStackObjectPointer(body[m[10]+1:end-1]) && !testReseated(body, name, end) {
+				counts.stackptr++
 				continue
 			}
 			// A copy temporary of a named word, consumed in its own
@@ -691,6 +747,51 @@ func testCopySource(init string) (string, bool) {
 		return "", false
 	}
 	return t, true
+}
+
+// testStackObjectPointer reports whether an initializer is `&_stack_<name>`,
+// the address of an object the emitter laid out in this frame. Read
+// independently of frames.go's stackObjectPointer on purpose: the check must be
+// able to disagree with the pass.
+func testStackObjectPointer(init string) bool {
+	t := strings.TrimSpace(init)
+	if !strings.HasPrefix(t, "&_stack_") {
+		return false
+	}
+	for _, c := range t[1:] {
+		if !strings.ContainsRune("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// testReseated reports whether `name` is assigned after position `from` with
+// anything but NULL, which is what would make an unregistered pointer word able
+// to name a heap object later. `name == NULL` is a comparison, and
+// `name = NULL` is the statement-end kill, so neither counts.
+func testReseated(body, name string, from int) bool {
+	for _, at := range wordOccurrences(body[from:], name) {
+		i := from + at + len(name)
+		for i < len(body) && (body[i] == ' ' || body[i] == '\t' || body[i] == '\n') {
+			i++
+		}
+		if i >= len(body) || body[i] != '=' {
+			continue
+		}
+		if i+1 < len(body) && body[i+1] == '=' {
+			continue
+		}
+		j := i + 1
+		for j < len(body) && (body[j] == ' ' || body[j] == '\t' || body[j] == '\n') {
+			j++
+		}
+		if strings.HasPrefix(body[j:], "NULL") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // frameCheckStackFields checks the words of an object the emitter laid out in

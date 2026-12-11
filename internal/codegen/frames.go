@@ -419,8 +419,20 @@ func framePassRange(s string, n *int, pending *[]framePending, named map[string]
 				// and bindCallAs only takes the name when every rendered
 				// argument is call-free too -- so registering it would
 				// only take its address and spill it in a loop.
-				exempt := regs && !isCatch && eq >= 0 && strings.HasPrefix(name, "_") &&
-					(strings.HasPrefix(name, "_tl") || copyTempExempt(s, eq, end, name, named))
+				//
+				// A pointer to a stack-promoted object (stackObjectPointer)
+				// is not a heap reference at all: the object is a struct in
+				// this frame whose reference fields have their own slots
+				// (frameFieldsMark), and the collector's validity test
+				// rejects a stack address. Registering it would only take
+				// the pointer's address, which keeps it -- and the object it
+				// points at, whose address reaches it -- in memory: measured
+				// on examples/bench_alloc, 0.87 s to 0.34 s for 800M cells at
+				// -O2, and the whole promoted object is then scalarized away.
+				exempt := regs && !isCatch && eq >= 0 &&
+					(stackObjectPointer(s[eq+1:end-1]) ||
+						strings.HasPrefix(name, "_") &&
+							(strings.HasPrefix(name, "_tl") || copyTempExempt(s, eq, end, name, named)))
 				if eq >= 0 {
 					// The initializer is scanned for declarations of its own;
 					// the registration of this one is written after them, and
@@ -514,6 +526,45 @@ func copyTempExempt(s string, eq, end int, name string, named map[string]bool) b
 		ext = i
 	}
 	return !regionBreaksExemption(s[end:last+ext], src, name, strict)
+}
+
+// stackObjectPointer reports whether an initializer is the address of a
+// stack-promoted object -- `&_stack_<name>`, the one shape emit_stmt.go's
+// stackNew writes for the pointer a promoted local is bound to.
+//
+// Such a word cannot name a heap object: the object is the struct that lives in
+// this very frame, so the only value the pointer can hold is its address (the
+// collector's validity test rejects anything outside the heap's slabs), and its
+// reference fields are separately registered where the emitter lays the struct
+// out (frameFieldsMark, stackFieldWords). Registering the pointer would take its
+// address for no root, which is not free: the word then lives in memory for the
+// whole scope, and so does everything its address reaches, so a loop that
+// promotes one small object per iteration pays a store, a cap test and an
+// extent update per iteration and the object's fields are never promoted to
+// registers.
+//
+// What makes it safe to leave out is that the pointer is never reseated with a
+// heap object: findStackLocals refuses to promote a variable that is assigned
+// after its declaration (except `= null`), so a promoted local's pointer can
+// only ever hold the `_stack_` struct's address. A variable that is reseated
+// stays on the heap, is declared like any other local, and its word is
+// registered like any other.
+func stackObjectPointer(init string) bool {
+	t := strings.TrimSpace(init)
+	if !strings.HasPrefix(t, "&") {
+		return false
+	}
+	t = strings.TrimSpace(t[1:])
+	if !strings.HasPrefix(t, "_stack_") || len(t) == len("_stack_") {
+		return false
+	}
+	for i := range len(t) {
+		c := t[i]
+		if c > 127 || !isIdentByte(c) {
+			return false
+		}
+	}
+	return t[0] < '0' || t[0] > '9'
 }
 
 // simpleCopySource strips casts and wrapping parentheses from an initializer

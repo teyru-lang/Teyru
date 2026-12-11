@@ -68,6 +68,17 @@ func (e *Emitter) findStackLocals(body *ast.Block) map[*ast.Var]*ast.New {
 		}
 		w := &escWalk{e: e, target: v}
 		w.stmt(body)
+		if w.assigned {
+			// The variable is reseated somewhere, so the pointer the promoted
+			// object would be reached through is not its only name: a later
+			// `x = other` can put a heap object in it. That matters because
+			// framePass leaves the pointer's own word out of the map (the
+			// address of a `_stack_` object is not a heap reference, so naming
+			// it only costs an address-taken word -- see stackObjectPointer).
+			// Leaving the object on the heap keeps the map honest instead.
+			debugf("%s: heap, the variable is assigned after its declaration", v.Name)
+			continue
+		}
 		if !w.escapes {
 			out[v] = nw
 			debugf("%s: on the stack", v.Name)
@@ -183,6 +194,13 @@ type escWalk struct {
 	target  *ast.Var
 	escapes bool
 	reason  string
+	// assigned is set when the variable itself is written after its
+	// declaration, other than with null: `x = other`. Reading the object is
+	// what escapes, and that is what escapes has always covered; this is the
+	// other way the frame's pointer can stop naming the promoted object, and
+	// findStackLocals needs it because a promoted object's pointer word is
+	// deliberately not registered (frames.go's stackObjectPointer).
+	assigned bool
 }
 
 // mark records the reason the object was judged to escape.
@@ -431,6 +449,11 @@ func (w *escWalk) canHoldTarget(sel *ast.Select) bool {
 
 // assign walks `X = Y` (or a compound assignment).
 func (w *escWalk) assign(v *ast.Assign) {
+	// the variable itself is reseated -- `x = other`, not `x.f = other` and
+	// not `x = null`, which only drops the object
+	if id, ok := v.X.(*ast.Ident); ok && w.isTarget(id) && !isNullValue(v.Y) {
+		w.assigned = true
+	}
 	// the destination is written through: `c.f = x` keeps the object in place
 	w.receiver(assignTarget(v.X))
 	if w.isTarget(v.Y) {
@@ -441,6 +464,23 @@ func (w *escWalk) assign(v *ast.Assign) {
 		}
 	} else {
 		w.expr(v.Y)
+	}
+}
+
+// isNullValue reports whether an expression is the `null` literal, possibly
+// behind a cast, which is what `x = null` may be lowered to.
+func isNullValue(x ast.Expr) bool {
+	for {
+		switch v := x.(type) {
+		case *ast.Literal:
+			return v.Kind == ast.LitNull
+		case *ast.Cast:
+			x = v.X
+		case *ast.Conv:
+			x = v.X
+		default:
+			return false
+		}
 	}
 }
 
