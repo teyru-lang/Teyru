@@ -1004,6 +1004,14 @@ func (e *Emitter) spElideFor(v *ast.For) bool {
 	if !ok || !(bound >= start) {
 		return false
 	}
+	// The counter is a C object of its declared width: a bound at or past
+	// that width's range lets the increment wrap before the exit test
+	// fails, and the loop then does not end where the trip count says it
+	// does -- the one thing this elision may not do.
+	lo, hi, fits := spTypeRange(sym.Type)
+	if !fits || start < lo || bound > hi || (inclusive && bound == hi) {
+		return false
+	}
 	trips := bound - start
 	if inclusive {
 		trips++
@@ -1016,6 +1024,30 @@ func (e *Emitter) spElideFor(v *ast.For) bool {
 		return false
 	}
 	return !spAssignsVar(v.Body, sym)
+}
+
+// spTypeRange is the range of the C object a numeric local is emitted as
+// (emit.go's ctype): int8_t for a byte, int16_t for a short, uint16_t for a
+// char, int32_t for an int, int64_t for a long. A type it does not answer for
+// gets no elision.
+func spTypeRange(t ast.Type) (lo, hi int64, ok bool) {
+	p, isPrim := t.(*ast.PrimType)
+	if !isPrim {
+		return 0, 0, false
+	}
+	switch p.Kind {
+	case ast.Byte:
+		return -1 << 7, 1<<7 - 1, true
+	case ast.Short:
+		return -1 << 15, 1<<15 - 1, true
+	case ast.Char:
+		return 0, 1<<16 - 1, true
+	case ast.Int:
+		return -1 << 31, 1<<31 - 1, true
+	case ast.Long:
+		return -1 << 63, 1<<63 - 1, true
+	}
+	return 0, 0, false
 }
 
 // spBound reads a countable condition: the loop variable against a literal
