@@ -268,7 +268,15 @@ func (e *Emitter) stmtBody(s ast.Stmt) {
 			e.leaveFinallys(-1)
 			e.line("return;\n")
 		} else if len(e.finallys) == 0 {
-			e.line("return %s;\n", e.coerce(e.expr(v.X), v.X.GetType(), e.retType))
+			/* exprRaw, not expr: the value goes straight to the return, so
+			   nothing after its creation can collect while it is in flight --
+			   the frame word frameTemp would put it in protects it only
+			   against calls that follow it in the same statement, and a
+			   return statement has none. Creations inside the expression
+			   still go through expr in their own lowering (cast and binary
+			   operands, call arguments), so a value waiting for a sibling
+			   call keeps its word. */
+			e.line("return %s;\n", e.coerce(e.exprRaw(v.X), v.X.GetType(), e.retType))
 		} else {
 			// the value is computed first, then every pending finally action
 			// runs, and only then does the method return

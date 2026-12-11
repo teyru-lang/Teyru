@@ -283,7 +283,15 @@ func (w *escWalk) stmt(s ast.Stmt) {
 	case *ast.Switch:
 		w.expr(v.X)
 		for _, cs := range v.Cases {
+			for _, l := range cs.Labels {
+				w.expr(l)
+			}
 			w.expr(cs.Guard)
+			// Arrow bodies are exclusive (ArrowX holds the expression,
+			// Body stays empty), so a reseat there is invisible unless it
+			// is walked: `case 0 -> c = new Cell(...)` must deny promotion
+			// exactly like the same assignment in a block body.
+			w.expr(cs.ArrowX)
 			for _, st := range cs.Body {
 				w.stmt(st)
 			}
@@ -395,6 +403,12 @@ func (w *escWalk) expr(x ast.Expr) {
 		}
 	case *ast.Unary:
 		// ++/-- write back, which can only happen through a field or an index
+		// today because sema requires a numeric operand; hardening: a ++/--
+		// directly on the candidate denies promotion anyway, so the guard
+		// cannot silently fail if that constraint ever loosens.
+		if (v.Op == "++" || v.Op == "--" || v.Op == "++pre" || v.Op == "--pre") && w.isTarget(v.X) {
+			w.assigned = true
+		}
 		w.receiver(v.X)
 	case *ast.Binary:
 		w.expr(v.X)
