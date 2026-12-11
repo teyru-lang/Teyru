@@ -208,6 +208,23 @@ func init() {
 	} {
 		refuseStdlib[n] = validation
 	}
+	/* The data-format readers and writers, the connection pool and ORM, and
+	   the HTTP/3 handler interface are Teyru's own APIs: they have the shapes
+	   of the libraries they stand in for (RFC 4180, XML 1.0, a JDBC subset)
+	   but no java.* class to print. A program naming one is refused by name
+	   rather than printed into Java javac cannot find symbols in. */
+	datafmt := "the data-format layer is Teyru's: java.* has no CSV, TOML, YAML or XML reader of this shape"
+	for _, n := range []string{
+		"CsvReader", "CsvWriter", "XmlDocument", "TomlDocument", "YamlDocument",
+	} {
+		refuseStdlib[n] = datafmt
+	}
+	dbshape := "the database layer is Teyru's JDBC subset over SQLite: java.sql has different drivers and no ORM"
+	for _, n := range []string{"SimplePool", "Migrator", "Table"} {
+		refuseStdlib[n] = dbshape
+	}
+	refuseStdlib["Http3RequestHandler"] = web
+	refuseStdlib["Profiler"] = "the CPU sampling profiler is Teyru's diagnostic: java.* has no Profiler class"
 	for _, n := range []string{
 		"ZipFields", "ZipEntryStream", "Gzip", "ModifiedUtf8", "PosixTz",
 		"TzifBlock", "TzifData",
@@ -294,6 +311,9 @@ func init() {
 		if _, ok := annotationReasons[n]; !ok {
 			annotationReasons[n] = "the validation layer is Teyru's: java.* has no validation API"
 		}
+	}
+	for _, n := range []string{"Table", "Id", "Column"} {
+		annotationReasons[n] = "the ORM annotations are Teyru's: java.* has no mapping annotations"
 	}
 }
 

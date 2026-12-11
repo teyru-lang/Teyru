@@ -56,7 +56,8 @@ func init() {
 		"UUID", "Random", "StringTokenizer", "BitSet", "Base64", "HexFormat",
 		"Comparator", "Spliterator", "StringJoiner", "Enumeration",
 		"NoSuchElementException", "InputMismatchException",
-		"Scanner", "Date", "Calendar", "TimeZone",
+		"Scanner", "Date", "Calendar", "TimeZone", "Locale", "ResourceBundle",
+		"GregorianCalendar",
 	} {
 		javaClasses[n] = "java.util." + n
 	}
@@ -155,16 +156,44 @@ func init() {
 		javaClasses[n] = "java.nio.file." + n
 	}
 	for _, n := range []string{
+		"ByteBuffer", "CharBuffer", "ShortBuffer", "IntBuffer", "LongBuffer",
+		"FloatBuffer", "DoubleBuffer", "ByteOrder",
+	} {
+		javaClasses[n] = "java.nio." + n
+	}
+	for _, n := range []string{"Charset", "StandardCharsets"} {
+		javaClasses[n] = "java.nio.charset." + n
+	}
+	for _, n := range []string{
+		"FileChannel", "FileLock", "DatagramChannel", "SocketChannel", "ServerSocketChannel",
+	} {
+		javaClasses[n] = "java.nio.channels." + n
+	}
+	for _, n := range []string{
 		"Executor", "ExecutorService", "Callable", "Future", "Executors",
 		"FutureTask", "ConcurrentHashMap", "CountDownLatch", "TimeUnit",
 		"RejectedExecutionException", "ExecutionException", "CancellationException",
 		"ConcurrentMap", "CopyOnWriteArrayList", "BlockingQueue",
 		"LinkedBlockingQueue", "ArrayBlockingQueue", "Semaphore", "ThreadFactory",
+		"CompletableFuture", "CompletionService", "ExecutorCompletionService",
+		"Phaser", "RecursiveTask", "RecursiveAction", "ForkJoinPool", "ForkJoinTask",
+		"Exchanger",
 	} {
 		javaClasses[n] = "java.util.concurrent." + n
 	}
-	for _, n := range []string{"AtomicInteger", "AtomicLong", "AtomicBoolean", "AtomicReference"} {
+	for _, n := range []string{"ReentrantReadWriteLock", "ReadWriteLock", "Lock", "Condition"} {
+		javaClasses[n] = "java.util.concurrent.locks." + n
+	}
+	for _, n := range []string{
+		"AtomicInteger", "AtomicLong", "AtomicBoolean", "AtomicReference",
+		"AtomicIntegerFieldUpdater", "AtomicLongFieldUpdater", "AtomicReferenceFieldUpdater",
+	} {
 		javaClasses[n] = "java.util.concurrent.atomic." + n
+	}
+	for _, n := range []string{
+		"DriverManager", "Connection", "Statement", "PreparedStatement", "ResultSet", "SQLException",
+	} {
+		javaClasses[n] = "java.sql." + n
 	}
 	for _, n := range []string{"Field", "Method", "Constructor", "Modifier", "Parameter"} {
 		javaClasses[n] = "java.lang.reflect." + n
