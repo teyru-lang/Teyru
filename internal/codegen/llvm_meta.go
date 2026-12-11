@@ -559,7 +559,7 @@ func (e *llvmEmitter) invokerTrap(m *ast.Method) string {
 	e.invNames[key] = n
 	e.invOrder = append(e.invOrder, n)
 	e.decl("ty_unimplemented", "void", []string{"ptr"}, " noreturn")
-	fmt.Fprintf(&e.defs, "define internal ptr @%s(ptr %%self, ptr %%args) {\nentry:\n  call void @ty_unimplemented(ptr %s)\n  unreachable\n}\n\n",
+	fmt.Fprintf(&e.defs, "define internal ptr @%s(ptr %%self, ptr %%args) uwtable {\nentry:\n  call void @ty_unimplemented(ptr %s)\n  unreachable\n}\n\n",
 		n, e.cstring(m.Owner.Full+"."+m.Name+" (llvm reflective invoke)"))
 	return "ptr @" + n
 }

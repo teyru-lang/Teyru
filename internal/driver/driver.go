@@ -335,7 +335,7 @@ func Compile(paths []string, opts Options) (*Result, error) {
 	// What every unit is compiled with, and what the objects are linked with.
 	// The link names the objects where the compile named the sources, and the
 	// libraries come after them, which is the order a static link needs.
-	cflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w", "-I", rtDir}
+	cflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", rtDir}
 	cflags = append(cflags, targetCflags(tgt, cc)...)
 	if opts.Debug {
 		// The compiler writes the DWARF; the emitter has already put the line
@@ -343,7 +343,7 @@ func Compile(paths []string, opts Options) (*Result, error) {
 		cflags = append(cflags, "-g")
 	}
 	cflags = append(cflags, opts.ExtraCC...)
-	ldflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w", "-I", rtDir}
+	ldflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", rtDir}
 	ldflags = append(ldflags, tgt.cflags...)
 	if opts.Debug {
 		// The link is where link-time optimisation produces the debug info of
@@ -509,14 +509,14 @@ func compileSplit(prog *sema.Program, opts Options, tgt *target, opt, cc string)
 	if err != nil {
 		return res, err
 	}
-	cflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w",
+	cflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w",
 		"-ffunction-sections", "-fdata-sections", "-I", rtDir}
 	cflags = append(cflags, targetCflags(tgt, cc)...)
 	if opts.Debug {
 		cflags = append(cflags, "-g")
 	}
 	cflags = append(cflags, opts.ExtraCC...)
-	ldflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w", "-I", rtDir}
+	ldflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", rtDir}
 	ldflags = append(ldflags, tgt.cflags...)
 	if opts.Debug {
 		ldflags = append(ldflags, "-g")
@@ -609,7 +609,7 @@ func libraryUnit(entry *cache.Entry, rtDir, cc string, tgt *target, opt string, 
 		return "", "", err
 	}
 	objFile := filepath.Join(rtDir, "prelude.o")
-	args := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w",
+	args := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w",
 		"-ffunction-sections", "-fdata-sections", "-I", rtDir}
 	args = append(args, targetCflags(tgt, cc)...)
 	if debug {
@@ -885,10 +885,10 @@ func compileLLVM(prog *sema.Program, opts Options, diags *source.Diagnostics) (*
 	if tgt.suffix != "" && !strings.HasSuffix(exe, tgt.suffix) {
 		exe += tgt.suffix
 	}
-	cflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w", "-I", rtDir}
+	cflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", rtDir}
 	cflags = append(cflags, tgt.cflags...)
 	cflags = append(cflags, opts.ExtraCC...)
-	ldflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w", "-I", rtDir}
+	ldflags := []string{opt, "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", rtDir}
 	ldflags = append(ldflags, tgt.cflags...)
 	ldflags = append(ldflags, tgt.ldflags...)
 	ldflags = append(ldflags, objectList(units)...)
@@ -973,7 +973,7 @@ func writeLLVMIR(cc, opt, cfile, rtDir, out string) error {
 	if out == "" {
 		return nil
 	}
-	irArgs := []string{"-S", "-emit-llvm", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-w",
+	irArgs := []string{"-S", "-emit-llvm", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-ffp-contract=off", "-w",
 		"-I", rtDir, cfile, "-o", out}
 	if opt != "" {
 		irArgs = append(irArgs, opt)

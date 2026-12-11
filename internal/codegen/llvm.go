@@ -1173,7 +1173,7 @@ func (e *llvmEmitter) emitMethodBody(m *ast.Method) {
 			names = append(names, fmt.Sprintf("%%a%d", len(m.Params)+i))
 		}
 	}
-	fmt.Fprintf(&e.defs, "define internal %s @%s(%s) {\n", ret, e.methodSymbol(m), joinParams(params, names))
+	fmt.Fprintf(&e.defs, "define internal %s @%s(%s) uwtable {\n", ret, e.methodSymbol(m), joinParams(params, names))
 	f.entry()
 	e.stackCheck(f)
 	if m.Lambda != nil {
@@ -1559,7 +1559,7 @@ func (e *llvmEmitter) trapStub(name string, m *ast.Method, ret string, params []
 	for i := range params {
 		names[i] = fmt.Sprintf("%%p%d", i)
 	}
-	fmt.Fprintf(&b, "define internal %s @%s(%s) {\n", ret, name, joinParams(params, names))
+	fmt.Fprintf(&b, "define internal %s @%s(%s) uwtable {\n", ret, name, joinParams(params, names))
 	b.WriteString("entry:\n")
 	e.decl("ty_unimplemented", "void", []string{"ptr"}, " noreturn")
 	fmt.Fprintf(&b, "  call void @ty_unimplemented(ptr %s)\n", e.cstring(m.Owner.Full+"."+m.Name+" (llvm vtable trap)"))
@@ -1711,7 +1711,7 @@ func (e *llvmEmitter) entry() {
 	f := newFB(e, nil, "i32")
 	e.fb = f
 	e.decl("ty_init", "void", nil, "")
-	f.def("define i32 @main(i32 %argc, ptr %argv) {")
+	f.def("define i32 @main(i32 %argc, ptr %argv) uwtable {")
 	f.entry()
 	f.ins("call void @ty_init()")
 	// main's own check, like every other generated function's: it can never
