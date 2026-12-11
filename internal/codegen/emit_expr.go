@@ -322,6 +322,12 @@ type seqOperand struct {
 	// array built out of several Java arguments, so it holds a side effect the
 	// node behind it -- which is none -- does not describe.
 	effect bool
+	// primKind is nonzero only for a string-concatenation part that is a
+	// primitive this emitter passes to ty_str_concatV to format into the
+	// result itself: 1 a long (byte/short/int/long), 2 a char, 3 a boolean,
+	// the TY_CONCAT_* codes in tyrt.h. text is then the primitive's value,
+	// not a tystr*, and no temporary string is built for the part.
+	primKind int
 }
 
 // receiver is the operand of a call's target. Java evaluates it before the
@@ -2128,6 +2134,41 @@ func (e *Emitter) concatParts(head []seqOperand, x ast.Expr) string {
 	}
 	collect(x)
 	return e.sequence(parts, func(a []string) string {
+		// A chain with a primitive part is one ty_str_concatV call over
+		// three parallel arrays: the string parts, the primitive values
+		// and the kind of each slot, 0 for a string. A primitive's slot in
+		// the string array is NULL and a string's slot in the value array
+		// is 0; the runtime reads only the array each kind names. The
+		// operands were evaluated in Java's order by sequence, into
+		// temporaries where they had to be, exactly as for the pairwise
+		// form -- and a primitive value in a temporary needs no frame
+		// word, there being no object for a collection to find or lose.
+		hasPrim := false
+		for _, p := range parts {
+			if p.primKind != 0 {
+				hasPrim = true
+				break
+			}
+		}
+		if hasPrim {
+			strs := make([]string, len(a))
+			vals := make([]string, len(a))
+			kinds := make([]string, len(a))
+			for i, p := range parts {
+				kinds[i] = fmt.Sprint(p.primKind)
+				if p.primKind != 0 {
+					strs[i] = "NULL"
+					vals[i] = a[i]
+				} else {
+					strs[i] = a[i]
+					vals[i] = "0"
+				}
+			}
+			return "ty_str_concatV(" + fmt.Sprint(len(a)) +
+				", (tystr*[]){" + strings.Join(strs, ", ") +
+				"}, (int64_t[]){" + strings.Join(vals, ", ") +
+				"}, (int32_t[]){" + strings.Join(kinds, ", ") + "})"
+		}
 		if len(a) > 2 && !e.libraryCode() {
 			return "ty_str_concatN(" + fmt.Sprint(len(a)) + ", (tystr*[]){" + strings.Join(a, ", ") + "})"
 		}
@@ -2163,6 +2204,26 @@ func foldableStringConcat(b *ast.Binary) bool {
 func (e *Emitter) stringPart(x ast.Expr) seqOperand {
 	t := x.GetType()
 	_, prim := t.(*ast.PrimType)
+	// A byte/short/int/long, char or boolean part goes to the joining call
+	// as its value, and ty_str_concatV formats it into the result: building
+	// ty_str_of_long's temporary string for it first allocated a string per
+	// part per iteration. A float or double keeps the temporary -- its text
+	// length is known only after formatting, and the runtime formats it
+	// twice to avoid the allocation, which costs more than the allocation
+	// saved. Library code keeps the temporary form too, as it keeps the
+	// pairwise join: its emitted unit is compiled into every program, and
+	// leaving it byte-identical keeps this change from moving whole-program
+	// code layout (see concat).
+	if prim && !e.libraryCode() {
+		switch t.(*ast.PrimType).Kind {
+		case ast.Byte, ast.Short, ast.Int, ast.Long:
+			return seqOperand{x: x, text: "(int64_t)(" + e.expr(x) + ")", primKind: 1}
+		case ast.Char:
+			return seqOperand{x: x, text: "(int64_t)(uint16_t)(" + e.expr(x) + ")", primKind: 2}
+		case ast.Boolean:
+			return seqOperand{x: x, text: "(int64_t)(" + e.expr(x) + ")", primKind: 3}
+		}
+	}
 	return seqOperand{x: x, text: e.stringOperand(x), effect: !prim && !e.isStringType(t)}
 }
 
@@ -2718,7 +2779,29 @@ func (e *Emitter) bindCallAs(callee, named *ast.Method, recvT string, recv ast.E
 		recvT = "void*"
 	}
 	n := e.tmpName()
-	inner := e.callTo(e.argsFor(seqOperand{text: n}, args, callee, call), e.cfunc(callee)+"(", ")")
+	parts := e.argsFor(seqOperand{text: n}, args, callee, call)
+	if e.leafFuncs[e.cfunc(callee)] {
+		// The callee body collects nowhere (leafBodyNoCollect), so the
+		// receiver temp under registration only costs its address taken
+		// in a loop -- unless an argument evaluation collects first,
+		// reseating the receiver's source while the temp is its only
+		// name. Take the _tl name (framePass leaves those alone) only
+		// when every rendered operand is call-free in the same sense.
+		safe := true
+		for _, p := range parts {
+			if !leafBodyNoCollect(p.text) {
+				safe = false
+			}
+		}
+		if safe {
+			renamed := strings.Replace(n, "_t", "_tl", 1)
+			if len(parts) != 0 {
+				parts[0].text = strings.Replace(parts[0].text, n, renamed, 1)
+			}
+			n = renamed
+		}
+	}
+	inner := e.callTo(parts, e.cfunc(callee)+"(", ")")
 	npe := e.npeCall(e.npeInvokeSig(named), e.npeCauseOf(recv))
 	if ret := e.ctype(callee.Result); ret != "void" {
 		return "({ " + recvT + " " + n + " = (" + recvT + ")" + e.expr(recv) + "; " +

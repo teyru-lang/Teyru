@@ -128,6 +128,11 @@ type Emitter struct {
 	// while with its update at the end of the body, so an unlabelled
 	// continue must jump over the rest of the body to reach that update
 	loops []string
+	// spElided is, per enclosing loop (innermost last), whether that loop's
+	// head emits no safepoint poll: a provably bounded countable loop inside
+	// a loop that polls (see safepoint in emit_stmt.go). Like loops it is a
+	// stack the loop emissions push and pop around their bodies.
+	spElided []bool
 	// finally blocks of the try statements being emitted, innermost last; an
 	// abrupt exit has to run them before it leaves
 	finallys []finFrame
@@ -140,6 +145,12 @@ type Emitter struct {
 	// ifaceDevirt caches devirtInterface's answer per interface method: the
 	// whole-program scan behind it is not something to repeat per call site.
 	ifaceDevirt map[*ast.Method]*ast.Method
+	// leafFuncs names the C functions emitMappedBody found leaf (no
+	// collecting call, see leafBodyNoCollect in frames.go), filled as
+	// bodies are emitted. bindCallAs consults it: a receiver temp for a
+	// leaf callee needs no frame registration. A callee not yet emitted
+	// is simply absent, which registers as before.
+	leafFuncs map[string]bool
 	// primitive types named by a class literal, whose class objects the emitter
 	// synthesizes; filled in while the function bodies are emitted and written
 	// out with the rest of the metadata, before them

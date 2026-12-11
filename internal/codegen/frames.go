@@ -329,12 +329,21 @@ func declEnd(body string, i int) int {
 // declaration inside it unnamed, which is what framePassRange exists to avoid.
 // One shape is not registered: an emitter temporary that is a plain copy of a
 // word the map already names, consumed within its own statement with nothing
-// between the copy and its last use that could run the collector (the array
-// temps of boundCheck/elemStore). copyTempExempt states the exact condition.
-func framePass(body string, first int, named map[string]bool) (string, int) {
+// that reseats the source word or takes either word's address (the array
+// temps of boundCheck/elemStore, and the receiver temp of a call on a named
+// variable). copyTempExempt states the exact condition.
+func framePass(body string, first int, named map[string]bool, regs bool) (string, int) {
 	n := first
-	var pending []int
-	return framePassRange(body, &n, &pending, named), n - first
+	var pending []framePending
+	return framePassRange(body, &n, &pending, named, regs), n - first
+}
+
+// framePending is one temporary whose slot is given back at the statement's
+// end. The name rides along so the word stops being one the map names when
+// its slot is cleared: a copy of it after that point copies a stale word.
+type framePending struct {
+	slot int
+	name string
 }
 
 // framePassRange is framePass over one range of a body: the body itself, or the
@@ -354,15 +363,22 @@ func framePass(body string, first int, named map[string]bool) (string, int) {
 // as often as any other, and a scan that only looked just past a `;` or a `{`
 // left the first one out. A declaration inside a loop is registered once per
 // iteration with the same index (see the fixed-site note below).
-func framePassRange(s string, n *int, pending *[]int, named map[string]bool) string {
+//
+// With `regs` false no registration is written at all: the marker text is
+// still consumed and initialisers still recursed into, but no `ty_frame_put`
+// reaches the output. That is the shape of a body with no map (see
+// emitMappedBody's leaf case), whose words nobody reads precisely because
+// nothing in it can stop a thread.
+func framePassRange(s string, n *int, pending *[]framePending, named map[string]bool, regs bool) string {
 	var out strings.Builder
 	out.Grow(len(s) + len(s)/8)
 	for i := 0; i < len(s); {
 		if strings.HasPrefix(s[i:], frameStmtEnd) {
 			// The statement that just ended can no longer have a value in
 			// flight, so the words its temporaries were recorded in go back.
-			for _, k := range *pending {
-				fmt.Fprintf(&out, " %s(&%s, %d, NULL);", framePut, frameVar, k)
+			for _, p := range *pending {
+				fmt.Fprintf(&out, " %s(&%s, %d, NULL);", framePut, frameVar, p.slot)
+				delete(named, p.name)
 			}
 			*pending = (*pending)[:0]
 			i += len(frameStmtEnd)
@@ -381,8 +397,10 @@ func framePassRange(s string, n *int, pending *[]int, named map[string]bool) str
 				break
 			}
 			for _, nm := range strings.Fields(s[i+len(frameFieldsMark) : i+end]) {
-				fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s);", framePut, frameVar, *n, nm)
-				*n++
+				if regs {
+					fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s);", framePut, frameVar, *n, nm)
+					*n++
+				}
 			}
 			i += end + len("*/")
 			continue
@@ -395,14 +413,20 @@ func framePassRange(s string, n *int, pending *[]int, named map[string]bool) str
 				   counter that advanced each time would walk off the end of
 				   the slot array on the second one; writing the same index
 				   again is the same word. */
-				exempt := !isCatch && eq >= 0 && strings.HasPrefix(name, "_") &&
-					copyTempExempt(s, eq, end, name, named)
+				// A _tl temporary is a bindCallAs receiver bound for a leaf
+				// callee (emit_expr.go): no collection can run while it
+				// holds the receiver -- the callee has no collecting call
+				// and bindCallAs only takes the name when every rendered
+				// argument is call-free too -- so registering it would
+				// only take its address and spill it in a loop.
+				exempt := regs && !isCatch && eq >= 0 && strings.HasPrefix(name, "_") &&
+					(strings.HasPrefix(name, "_tl") || copyTempExempt(s, eq, end, name, named))
 				if eq >= 0 {
 					// The initializer is scanned for declarations of its own;
 					// the registration of this one is written after them, and
 					// after the `;` that ends it.
 					out.WriteString(s[i:eq])
-					out.WriteString(framePassRange(s[eq:end], n, pending, named))
+					out.WriteString(framePassRange(s[eq:end], n, pending, named, regs))
 				} else {
 					out.WriteString(s[i:end])
 				}
@@ -416,21 +440,23 @@ func framePassRange(s string, n *int, pending *[]int, named map[string]bool) str
 					i = end
 					continue
 				}
-				if isCatch {
-					// The pending exception is the one reference a catch frame
-					// holds.
-					fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s.ex);", framePut, frameVar, *n, name)
-				} else {
-					fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s);", framePut, frameVar, *n, name)
-					named[name] = true
-					// The emitter's own temporaries start with an underscore;
-					// the variables of the source do not. Only a temporary is
-					// given back by the statement that declared it.
-					if strings.HasPrefix(name, "_") {
-						*pending = append(*pending, *n)
+				if regs {
+					if isCatch {
+						// The pending exception is the one reference a catch frame
+						// holds.
+						fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s.ex);", framePut, frameVar, *n, name)
+					} else {
+						fmt.Fprintf(&out, " %s(&%s, %d, (void*)&%s);", framePut, frameVar, *n, name)
+						named[name] = true
+						// The emitter's own temporaries start with an underscore;
+						// the variables of the source do not. Only a temporary is
+						// given back by the statement that declared it.
+						if strings.HasPrefix(name, "_") {
+							*pending = append(*pending, framePending{slot: *n, name: name})
+						}
 					}
+					*n++
 				}
-				*n++
 				i = end
 				continue
 			}
@@ -443,13 +469,29 @@ func framePassRange(s string, n *int, pending *[]int, named map[string]bool) str
 
 // copyTempExempt: temporary `name` declared at s[eq:end] needs no
 // registration iff it is a plain copy of a named identifier, its last use
-// is before the statement end, and no call/statement-expression (except the
-// throwing ty_npe_msg/ty_aioobe) and no assignment/inc/dec/address-of of
-// source or temporary intervenes. See regionBreaksExemption for the proof.
+// is before the statement end, and no statement-expression, indirect call,
+// goto and no assignment/inc/dec/address-of of source or temporary
+// intervenes. A plain call may intervene: the word copied from is named by
+// the map and is neither reseated nor address-taken in between, so at any
+// collection the call triggers the object is still named by its source word.
+// See regionBreaksExemption for the proof.
 func copyTempExempt(s string, eq, end int, name string, named map[string]bool) bool {
 	src, ok := simpleCopySource(s[eq+1 : end-1])
+	strict := false
 	if !ok || !named[src] {
-		return false
+		// A copy of a static field's current value needs no word either:
+		// the static is a GC root the collector walks by address, so the
+		// object is named for the copy's whole life -- provided nothing
+		// between the copy and its last use can reseat the static.
+		// regionBreaksExemption with strict=true admits only runtime
+		// helpers that never write the static's cell (among them the
+		// array-store barrier), so a user call that might store to the
+		// field keeps the registration.
+		g, gok := staticCopySource(s[eq+1 : end-1])
+		if !gok {
+			return false
+		}
+		src, strict = g, true
 	}
 	occ := wordOccurrences(s[end:], name)
 	if len(occ) == 0 {
@@ -471,7 +513,7 @@ func copyTempExempt(s string, eq, end int, name string, named map[string]bool) b
 	if i := strings.Index(s[last:], frameStmtEnd); i >= 0 && i < ext {
 		ext = i
 	}
-	return !regionBreaksExemption(s[end:last+ext], src, name)
+	return !regionBreaksExemption(s[end:last+ext], src, name, strict)
 }
 
 // simpleCopySource strips casts and wrapping parentheses from an initializer
@@ -508,6 +550,57 @@ func simpleCopySource(init string) (string, bool) {
 		return "", false
 	}
 	return t, true
+}
+
+// staticCopySource reports the static field a copy initializer loads, when
+// the initializer is that load and nothing else: casts and wrapping
+// parentheses stripped, and a comma is read as the class-initialisation
+// guard the emitter writes before a static read, whose value operand is the
+// load. The name has the `G_` prefix every static field's C name carries;
+// a local never does.
+func staticCopySource(init string) (string, bool) {
+	t := strings.TrimSpace(init)
+	for strings.HasPrefix(t, "(") {
+		match := matchingParen(t)
+		if match == -1 {
+			return "", false
+		}
+		rest := strings.TrimSpace(t[match+1:])
+		if rest == "" {
+			t = strings.TrimSpace(topLevelLastOperand(t[1:match]))
+			continue
+		}
+		if !isCastInner(t[1:match]) {
+			return "", false
+		}
+		t = rest
+	}
+	src, ok := simpleCopySource(strings.TrimSpace(topLevelLastOperand(t)))
+	if !ok || !strings.HasPrefix(src, "G_") {
+		return "", false
+	}
+	return src, true
+}
+
+// topLevelLastOperand returns the text after the last comma at bracket
+// depth zero. A comma inside a string literal mispredicts it, which can
+// only make the caller reject: the remainder is then not an identifier.
+func topLevelLastOperand(t string) string {
+	last := 0
+	depth := 0
+	for i := 0; i != len(t); i++ {
+		switch t[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				last = i + 1
+			}
+		}
+	}
+	return t[last:]
 }
 
 func matchingParen(t string) int {
@@ -561,15 +654,20 @@ func wordOccurrences(s, name string) []int {
 }
 
 // regionBreaksExemption scans the text between a copy's declaration and its
-// last use for the things that disqualify it: a call (an identifier followed
-// by `(` other than if/while/for/switch/sizeof/return and the two throwing
-// helpers, plus the indirect shapes `(*` and `](`), a statement expression,
-// and an assignment, increment, decrement or address-of of the source or the
-// temporary. A call may collect while the copy is the only name; a reseat of
-// the source leaves the copy alone with the object; the throwing helpers are
-// exempt because ty_throw does not return and, on the way in, none of this
-// has run yet.
-func regionBreaksExemption(region, src, name string) bool {
+// last use for the things that disqualify it: a goto, the indirect-call
+// shapes `(*` and `](`, a statement expression, and an assignment,
+// increment, decrement or address-of of the source or the temporary.
+// A plain call does not disqualify: it may collect, but while it runs the
+// source word still names the same object (nothing in the region reseats
+// it, and its address is never taken, so the callee cannot reseat it
+// either), and the copy is passed to it by value. A reseat of the source
+// leaves the copy alone with the object, which is what the scan below
+// rejects; the indirect shapes stay rejected because the text scan cannot
+// see what a function pointer loaded from memory will do with a pointer
+// argument -- and it is also never produced for a plain copy temp. The
+// switch below therefore has no rejecting arm any more; it is kept so the
+// scan's shape stays readable next to the goto arm.
+func regionBreaksExemption(region, src, name string, strict bool) bool {
 	if strings.Contains(region, "({") || strings.Contains(region, "(*") || strings.Contains(region, "](") {
 		return true
 	}
@@ -598,9 +696,19 @@ func regionBreaksExemption(region, src, name string) bool {
 		}
 		if k < len(region) && region[k] == '(' {
 			switch word {
-			case "ty_npe_msg", "ty_aioobe", "if", "switch", "sizeof", "return":
 			default:
-				return true
+				if strict {
+					// The source is a static field (see copyTempExempt):
+					// only a runtime helper that cannot write the
+					// static's cell may run in between. Anything else
+					// could store a new array into the field and leave
+					// the copy as the only name of the old one.
+					switch word {
+					case "ty_npe_msg", "ty_aioobe", "ty_ioobe", "ty_array_store_ref", "ty_frame_put", "if", "while", "for", "switch", "sizeof", "return":
+					default:
+						return true
+					}
+				}
 			}
 		}
 		i = j
@@ -768,6 +876,17 @@ func (e *Emitter) emitMappedBody(cname string, extra []string, body func()) {
 	e.frameMap = true
 	text := e.capture(body)
 	e.frameMap, e.useNow = prevMap, prevUse
+	if len(e.frameTemps) == 0 && leafBodyNoCollect(text) {
+		// The pass still runs, with no registrations: it consumes the
+		// statement-end markers the emitter left in the text.
+		if e.leafFuncs == nil {
+			e.leafFuncs = map[string]bool{}
+		}
+		e.leafFuncs[cname] = true
+		reg, _ := framePass(text, 0, make(map[string]bool), false)
+		e.code.WriteString(reg)
+		return
+	}
 	temps := e.frameTemps
 	words := append(append([]string{}, extra...), temps...)
 	// The words the prologue registers itself -- parameters and values in
@@ -777,7 +896,7 @@ func (e *Emitter) emitMappedBody(cname string, extra []string, body func()) {
 	for _, nm := range words {
 		named[nm] = true
 	}
-	reg, n := framePass(text, len(words), named)
+	reg, n := framePass(text, len(words), named, true)
 	if n == 0 && len(words) == 0 {
 		e.code.WriteString(reg)
 		return
@@ -803,6 +922,79 @@ func (e *Emitter) emitMappedBody(cname string, extra []string, body func()) {
 	}
 	e.code.WriteString(reg)
 	e.line("ty_frame_leave(&%s);\n", frameVar)
+}
+
+// leafBodyNoCollect reports whether an emitted body has no call that could
+// run the collector or park this thread while the frame is live. The check
+// is on the emitted text, so it answers for what the C compiler runs,
+// including runtime calls hidden in an expression lowering (class
+// initialisation, an array store barrier, string concatenation).
+//
+// Safety: collection is cooperative -- another thread parks this one only
+// at a safepoint, and this thread collects only on an allocation slow
+// path or in a waiting call. A body with neither cannot be stopped, and
+// cannot stop itself, while its words are live. Caller-handed words are
+// named in the caller's frame for the whole call (values in flight), and
+// every other word copies one of those or reaches through one, with no
+// call to reseat its source. So when a collection can run, its objects
+// are named without this frame, or the frame is gone. bench_oop's
+// Rect.area is the shape: devirtualised, inlined by clang, yet paying a
+// noinline ty_frame_enter_, a registration and a leave per call.
+//
+// Allowances: ty_npe_msg/ty_aioobe throw out and never return, so a live
+// word is dead before anything they allocate can collect (a catching
+// body lowers to rejected calls, so this frame never unwinds into its
+// own handler); keywords and __typeof__ are not calls. Rejected also:
+// the indirect call shape, goto, volatile (the try shape) and a
+// stack-promoted field mark (words no declaration scan can see).
+func leafBodyNoCollect(text string) bool {
+	if strings.Contains(text, frameFieldsMark) || strings.Contains(text, "goto") || strings.Contains(text, "volatile") {
+		return false
+	}
+	n := len(text)
+	idx := 0
+	for {
+		p := strings.Index(text[idx:], "(*")
+		if p == -1 {
+			break
+		}
+		at := idx + p
+		closeRel := strings.Index(text[at:], ")")
+		if closeRel == -1 {
+			return false
+		}
+		rest := strings.TrimLeft(text[at+closeRel+1:], " \t\n")
+		if strings.HasPrefix(rest, "(") {
+			return false
+		}
+		idx = at + 2
+	}
+	i := 0
+	for i != n {
+		c := text[i]
+		if !isIdentByte(c) || strings.ContainsRune("0123456789", rune(c)) {
+			i++
+			continue
+		}
+		j := i
+		for j != n && isIdentByte(text[j]) {
+			j++
+		}
+		word := text[i:j]
+		k := j
+		for k != n && (text[k] == ' ' || text[k] == '\t' || text[k] == '\n') {
+			k++
+		}
+		if k != n && text[k] == '(' {
+			switch word {
+			case "ty_npe_msg", "ty_aioobe", "if", "while", "for", "switch", "sizeof", "return", "__typeof__", "__typeof", "__alignof__":
+			default:
+				return false
+			}
+		}
+		i = j
+	}
+	return true
 }
 
 // frameTemp returns a C expression whose value is `v` -- a reference-valued

@@ -182,12 +182,14 @@ func (e *Emitter) stmtBody(s ast.Stmt) {
 		labels := e.takeLabels()
 		inner := e.capture(func() {
 			e.hoistPatterns(v.Cond)
+			e.pushSpLoop(false)
 			e.line("while (%s) {\n", e.cond(v.Cond))
 			e.indent++
 			e.safepoint()
 			e.pushLoop("")
 			e.stmtAsBlock(v.Body)
 			e.popLoop()
+			e.popSpLoop()
 			e.contLabels(labels)
 			e.indent--
 			e.line("}\n")
@@ -206,12 +208,14 @@ func (e *Emitter) stmtBody(s ast.Stmt) {
 		// the body would drop the record of which patterns this condition
 		// declared, and the text must still name them
 		cond := e.cond(v.Cond)
+		e.pushSpLoop(false)
 		e.line("do {\n")
 		e.indent++
 		e.safepoint()
 		e.pushLoop("")
 		e.stmtAsBlock(v.Body)
 		e.popLoop()
+		e.popSpLoop()
 		e.contLabels(labels)
 		e.indent--
 		e.line("} while (%s);\n", cond)
@@ -238,12 +242,14 @@ func (e *Emitter) stmtBody(s ast.Stmt) {
 		// the update lives at the end of the body, so both an unlabelled
 		// continue and a labelled one must jump over the rest of the body
 		cont := e.tmpName()
+		e.pushSpLoop(e.spElideFor(v))
 		e.line("while (%s) {\n", cond)
 		e.indent++
 		e.safepoint()
 		e.pushLoop(cont)
 		e.stmtAsBlock(v.Body)
 		e.popLoop()
+		e.popSpLoop()
 		e.contLabels(labels)
 		e.line("%s: ;\n", cont)
 		if len(up) > 0 {
@@ -795,7 +801,10 @@ func (e *Emitter) forEach(v *ast.ForEach) {
 	if !v.Iterable {
 		ix := e.tmpName()
 		e.line("tyarr* %s = (tyarr*)%s;\n", ix, x)
+		pushed := false
 		if v.Var.Sym != nil {
+			e.pushSpLoop(false)
+			pushed = true
 			e.line("int64_t %s = 0;\n", ix+"_i")
 			e.line("for (%s = 0; %s < %s->len; %s++) {\n", ix+"_i", ix+"_i", ix, ix+"_i")
 			e.indent++
@@ -811,6 +820,9 @@ func (e *Emitter) forEach(v *ast.ForEach) {
 		e.pushLoop("")
 		e.stmtAsBlock(v.Body)
 		e.popLoop()
+		if pushed {
+			e.popSpLoop()
+		}
 		e.contLabels(labels)
 		e.indent--
 		e.line("}\n")
@@ -825,6 +837,7 @@ func (e *Emitter) forEach(v *ast.ForEach) {
 	nxSel := e.selectorOf(e.prog.Builtins.Iterator, "next")
 	it := e.tmpName()
 	e.line("void* %s = ((void*(*)(void*))ty_itab((tyobj*)%s, %d))((tyobj*)%s);\n", it, x, itSel, x)
+	e.pushSpLoop(false)
 	e.line("while (((int32_t(*)(void*))ty_itab((tyobj*)%s, %d))(%s)) {\n", it, hnSel, it)
 	e.indent++
 	e.safepoint()
@@ -838,6 +851,7 @@ func (e *Emitter) forEach(v *ast.ForEach) {
 	e.pushLoop("")
 	e.stmtAsBlock(v.Body)
 	e.popLoop()
+	e.popSpLoop()
 	e.contLabels(labels)
 	e.indent--
 	e.line("}\n")
@@ -900,10 +914,193 @@ func (e *Emitter) syncBlock(lock string, nullTest bool, body func()) {
 // (internal/runtime/src/tyrt_thread.c) is cooperative, and a loop that neither
 // allocates nor calls anything is otherwise a thread no collection can stop.
 // A loop is where a long-running thread spends its time, so a loop is where the
-// check has to be, and it is one load and one predicted branch where no
-// collection is running.
+// check has to be.
+//
+// The poll is one acquire load and a conditional call in the loop body, and
+// that is expensive in a way its two instructions are not: a call and an
+// atomic load in the loop keep the C compiler from unrolling the loop and
+// from hoisting invariant loads (an array length and data pointer) out of
+// it, so they also keep the bounds and null checks it would have hoisted.
+// Measured on bench_loop inner loop: removing the poll took 1.17 s to
+// 1.03 s of user time (the unrolled loop), and merely making the poll
+// cheaper did not -- a relaxed load measured the same as the acquire, and a
+// register counter polling every 1024th iteration measured the same too,
+// because the conditional call is still in the loop and still blocks the
+// unroll. So the poll cannot be thinned or lightened into harmlessness;
+// where it is not needed it has to be absent, and where it is present it
+// costs what it costs.
+//
+// Absence is sound only under a bound, and the bound is stop-the-world
+// latency: the collector stops threads at polls, and a thread in a loop
+// with no poll is stopped only when the loop ends or reaches a poll on
+// another path (an allocation, a blocking call; see tyrt_thread.c).
+// Another thread's allocation can be the one that needs the collection, so
+// a non-allocating loop that never polls and never ends stalls every
+// collection behind it for ever. That is why the general elision -- this
+// body allocates nothing, so it needs no poll -- is wrong even where the
+// premise is true.
+//
+// The one case with a bound is nested inside a poll: a countable loop
+// (spElideFor) whose trip count is a literal bound of at most
+// safepointElideMaxTrips, directly inside a loop that polls every
+// iteration. The enclosing poll then bounds the delay: a collection waits
+// for at most safepointElideMaxTrips iterations of the inner body (plus
+// the rest of that one outer iteration) from this thread. That is a bound
+// on iterations, not on time -- one iteration can be arbitrarily much work
+// -- but it is finite, which the unbounded case is not, and the outer poll
+// is reached again on every outer iteration however the inner loop exits:
+// by its bound, by break, by exception or by return out of the method.
+const safepointElideMaxTrips = 4096
+
+// pushSpLoop records whether the loop about to be emitted polls at its head.
+func (e *Emitter) pushSpLoop(elided bool) {
+	e.spElided = append(e.spElided, elided)
+}
+
+func (e *Emitter) popSpLoop() {
+	if n := len(e.spElided); n > 0 {
+		e.spElided = e.spElided[:n-1]
+	}
+}
+
 func (e *Emitter) safepoint() {
+	if n := len(e.spElided); n > 0 && e.spElided[n-1] {
+		return
+	}
 	e.line("ty_safepoint();\n")
+}
+
+// spElideFor reports whether the poll may be omitted from v head: v is a
+// countable loop over one local declared in its init with a literal start, a
+// literal bound and a ++ update, its body never writes that local, its trip
+// count is at most safepointElideMaxTrips, and the immediately enclosing
+// loop polls every iteration. Every condition is load-bearing: a body that
+// writes the local could keep resetting it (the trip bound would be a lie),
+// and an enclosing loop that does not poll bounds nothing.
+func (e *Emitter) spElideFor(v *ast.For) bool {
+	if n := len(e.spElided); n == 0 || e.spElided[n-1] {
+		return false
+	}
+	if len(v.Init) != 1 || len(v.Update) != 1 {
+		return false
+	}
+	lv, ok := v.Init[0].(*ast.LocalVar)
+	if !ok || len(lv.Vars) != 1 {
+		return false
+	}
+	sym := lv.Vars[0].Sym
+	if sym == nil || sym.Captured {
+		return false
+	}
+	start, ok := spIntLiteral(lv.Vars[0].Init)
+	if !ok {
+		return false
+	}
+	bin, ok := v.Cond.(*ast.Binary)
+	if !ok {
+		return false
+	}
+	bound, inclusive, ok := spBound(bin, sym)
+	if !ok || !(bound >= start) {
+		return false
+	}
+	trips := bound - start
+	if inclusive {
+		trips++
+	}
+	if trips > safepointElideMaxTrips {
+		return false
+	}
+	up, ok := v.Update[0].(*ast.Unary)
+	if !ok || up.Op != "++" || spIdentVar(up.X) != sym {
+		return false
+	}
+	return !spAssignsVar(v.Body, sym)
+}
+
+// spBound reads a countable condition: the loop variable against a literal
+// bound, either way round, strict or inclusive. The hex escapes spell the
+// less-than operators.
+func spBound(bin *ast.Binary, sym *ast.Var) (bound int64, inclusive bool, ok bool) {
+	switch bin.Op {
+	case "\x3c":
+		if spIdentVar(bin.X) == sym {
+			bound, ok = spIntLiteral(bin.Y)
+		}
+	case "\x3c=":
+		if spIdentVar(bin.X) == sym {
+			bound, ok = spIntLiteral(bin.Y)
+			inclusive = ok
+		}
+	case "\x3e":
+		if spIdentVar(bin.Y) == sym {
+			bound, ok = spIntLiteral(bin.X)
+		}
+	case "\x3e=":
+		if spIdentVar(bin.Y) == sym {
+			bound, ok = spIntLiteral(bin.X)
+			inclusive = ok
+		}
+	}
+	return bound, inclusive, ok
+}
+
+// spIntLiteral reads an integer literal, optionally negated. Magnitudes at
+// or over 2^61 are refused: they are no trip bound this code needs, and
+// refusing them keeps the trip arithmetic (bound minus start, plus the
+// inclusive step) inside int64 with room to spare.
+func spIntLiteral(e ast.Expr) (int64, bool) {
+	switch v := e.(type) {
+	case *ast.Literal:
+		if (v.Kind == ast.LitInt || v.Kind == ast.LitLong) && v.Int>>61 == 0 {
+			return int64(v.Int), true
+		}
+	case *ast.Unary:
+		if v.Op == "-" {
+			if n, ok := spIntLiteral(v.X); ok {
+				return -n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// spIdentVar reads the local a plain identifier names, or nil.
+func spIdentVar(e ast.Expr) *ast.Var {
+	if id, ok := e.(*ast.Ident); ok {
+		if s, ok := id.Ref.(*ast.Var); ok {
+			return s
+		}
+	}
+	return nil
+}
+
+// spAssignsVar reports whether anything in body writes sym: an assignment
+// or increment to it, or a lambda capturing it (a closure could write its
+// captured copy where this loop would not see the trip count change). The
+// walk is reflectScan walk, the tree walk the reflection scan uses; it
+// visits every statement and expression in body.
+func spAssignsVar(body ast.Stmt, sym *ast.Var) bool {
+	bad := false
+	(&reflectScan{}).walk(body, func(node any) {
+		switch t := node.(type) {
+		case *ast.Assign:
+			if spIdentVar(t.X) == sym {
+				bad = true
+			}
+		case *ast.Unary:
+			if (t.Op == "++" || t.Op == "--") && spIdentVar(t.X) == sym {
+				bad = true
+			}
+		case *ast.Lambda:
+			for _, c := range t.Captures {
+				if c == sym {
+					bad = true
+				}
+			}
+		}
+	})
+	return bad
 }
 
 func (e *Emitter) selectorOf(cl *ast.Class, name string) int {

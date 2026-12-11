@@ -417,6 +417,13 @@ func frameCheckDecls(t *testing.T, f frameFunc, body string, named map[string]bo
 			}
 		}
 		if !frameRegAt(body, end, name) {
+			// A _tl temporary is a receiver bound for a leaf callee:
+			// no collection can run while it holds the receiver (the
+			// callee has no collecting call and its arguments here are
+			// call-free), so frames.go leaves it unregistered by name.
+			if strings.HasPrefix(name, "_tl") && term == "=" {
+				continue
+			}
 			// A copy temporary of a named word, consumed in its own
 			// statement with no intervening call or reseat, needs no
 			// registration of its own: the word it was copied from names
@@ -532,7 +539,8 @@ func testEnclosingClose(body string, at int) int {
 // under which a copy temporary needs no registration: its initializer (after
 // eqPos, the `=` of its declaration, to declEnd) is a plain copy of an
 // identifier this frame's map names, and between the declaration and the
-// temporary's last mention there is no call and no reseat of either word.
+// temporary's last mention there is no reseat of either word (a plain call
+// is allowed: the source word still names the object while it runs).
 // Differences from the pass's own reading, all forced by reading the output
 // text: ty_frame_put is allowed among the calls (the registrations the pass
 // inserted for other temporaries are in this text, and none of them collects
@@ -543,8 +551,13 @@ func testEnclosingClose(body string, at int) int {
 // copy of the same expression in a later statement expression.
 func frameCopyExempt(body string, eqPos, declEnd int, name string, named map[string]bool) bool {
 	src, ok := testCopySource(body[eqPos+1 : declEnd-1])
+	strict := false
 	if !ok || !named[src] {
-		return false
+		g, gok := staticCopySource(body[eqPos+1 : declEnd-1])
+		if !gok {
+			return false
+		}
+		src, strict = g, true
 	}
 	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 	locs := re.FindAllStringIndex(body[declEnd:], -1)
@@ -571,7 +584,16 @@ func frameCopyExempt(body string, eqPos, declEnd int, name string, named map[str
 		switch m[1] {
 		case "ty_npe_msg", "ty_aioobe", "ty_frame_put", "ty_frame_leave", "if", "while", "for", "switch", "sizeof", "return":
 		default:
-			return false
+			// A plain call may run the collector, but the source word
+			// still names the object while it does (copyTempExempt in
+			// frames.go proves it), so the copy needs no word of its own.
+			if strict {
+				switch m[1] {
+				case "ty_npe_msg", "ty_aioobe", "ty_ioobe", "ty_array_store_ref":
+				default:
+					return false
+				}
+			}
 		}
 	}
 	for _, w := range []string{src, name} {
