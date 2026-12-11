@@ -1248,25 +1248,33 @@ func (e *Emitter) cast(v *ast.Cast) string {
 	dst := v.Type.Resolved
 	_, sp := src.(*ast.PrimType)
 	_, dp := dst.(*ast.PrimType)
-	inner := e.expr(v.X)
 	switch {
 	case sp && dp:
+		inner := e.expr(v.X)
 		if conv := e.saturatingConv(src.(*ast.PrimType), dst.(*ast.PrimType), inner); conv != "" {
 			return conv
 		}
 		return "((" + e.ctype(dst) + ")(" + inner + "))"
 	case sp && !dp:
-		return e.boxCall(inner, src.(*ast.PrimType), dst)
+		return e.boxCall(e.expr(v.X), src.(*ast.PrimType), dst)
 	case !sp && dp:
-		return e.unboxCall(inner, src, dst.(*ast.PrimType), nil)
+		return e.unboxCall(e.expr(v.X), src, dst.(*ast.PrimType), nil)
 	}
+	/* The operand is rendered in the branch that uses it, never before: a
+	   render that is thrown away still allocates the frame words its created
+	   values are put in (frames.go's frameTemp), and those words stay named and
+	   are given back at the statement end -- so a cast to a reference type would
+	   write and clear a word per discarded render, per execution of the
+	   statement. The reference branches below render through refExpr, which for
+	   an expression that creates its value is the render that reaches the
+	   output. */
 	if ct, ok := dst.(*ast.ClassType); ok {
 		return "((" + cname(ct.Class) + "*)ty_checkcast((tyobj*)" + e.refExpr(v.X) + ", &cls_" + mangle(ct.Class.Full) + "))"
 	}
 	if _, ok := dst.(*ast.ArrayType); ok {
 		return "((tyarr*)ty_checkcast((tyobj*)" + e.refExpr(v.X) + ", &cls_" + mangle(e.prog.ArrayClass().Full) + "))"
 	}
-	return "(" + e.ctype(dst) + ")(" + inner + ")"
+	return "(" + e.ctype(dst) + ")(" + e.expr(v.X) + ")"
 }
 
 // saturatingConv renders a conversion from a floating-point value to an
@@ -2119,6 +2127,13 @@ func isFloating(t ast.Type) bool {
 	return ast.IsPrim(t, ast.Double) || ast.IsPrim(t, ast.Float)
 }
 
+// isIntegral reports whether a type is one of the integral primitives -- the
+// targets a floating-point conversion has to clamp for (saturatingConv).
+func isIntegral(t ast.Type) bool {
+	return ast.IsPrim(t, ast.Byte) || ast.IsPrim(t, ast.Short) || ast.IsPrim(t, ast.Char) ||
+		ast.IsPrim(t, ast.Int) || ast.IsPrim(t, ast.Long)
+}
+
 // concat renders Java string concatenation.
 func (e *Emitter) concat(v *ast.Binary) string {
 	if e.libraryCode() {
@@ -2486,9 +2501,18 @@ func (e *Emitter) assignInner(v *ast.Assign, lv, read string) string {
 	// conversion a cast performs (JLS 15.26.2), while C's `x op= y` converts it
 	// with a plain cast, which is undefined for a value that does not fit. The
 	// statement C already emitted is kept wherever no clamping is needed.
-	call := "(" + read + " " + op + " " + e.operand(v.Y, v.OpType) + ")"
-	if conv := e.narrowTarget(v.OpType, v.X.GetType(), call); conv != call {
-		return "(" + lv + " = " + conv + ")"
+	//
+	// The operand is rendered inside that test only for the pair of types it can
+	// apply to: rendering it to find out discards the text, and a discarded
+	// render still allocates the frame words its created values are put in
+	// (frames.go's frameTemp), which the statement then writes and clears on
+	// every execution. Float-to-integral is the only pair saturatingConv answers
+	// for, so the other pairs render the operand once, below.
+	if isFloating(v.OpType) && isIntegral(v.X.GetType()) {
+		call := "(" + read + " " + op + " " + e.operand(v.Y, v.OpType) + ")"
+		if conv := e.narrowTarget(v.OpType, v.X.GetType(), call); conv != call {
+			return "(" + lv + " = " + conv + ")"
+		}
 	}
 	if read != lv {
 		// the target's value is in a temporary, so the operation is spelled out

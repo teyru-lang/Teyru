@@ -213,7 +213,43 @@ class FrameReassign {
     System.out.println(s)
   }
 }`,
-	}}
+	}, {
+		name: "arrowreassign",
+		// The same reseat through a switch arrow body: the assignment lives in
+		// ArrowX, not a statement block, so a walker that only walks Body
+		// never sees it and promotion would leave the heap object in an
+		// unregistered word (found by review; the C-text mirror catches the
+		// emitted assignment regardless of how the walk missed it).
+		src: `
+class FrameBox {
+  long v
+  FrameBox(long x) { v = x }
+  long get() { return v }
+}
+class FrameArrowReassign {
+  static void churn(int n) {
+    Object[] keep = new Object[64]
+    for (int i = 0 : i < n : i++) {
+      keep[i % 64] = new Object()
+    }
+  }
+  public static void main(String[] args) {
+    FrameBox b = new FrameBox(1)
+    long s = 0
+    for (int i = 0 : i < 100 : i++) {
+      switch (i & 1) {
+        case 0 -> b = new FrameBox(i)
+        default -> {}
+      }
+      s += b.get()
+    }
+    churn(100)
+    System.gc()
+    System.out.println(s)
+  }
+}`,
+	},
+	}
 }
 
 // frameFunc is one generated function: its text and the name its own frame
@@ -998,3 +1034,260 @@ var (
 	// frameTempWriteRe reads a write into a frame temp's word.
 	frameTempWriteRe = regexp.MustCompile(`(_tyft\d+) = \(void\*\)\(`)
 )
+
+// TestFactoryFrameElision pins the stop-point argument factoryBodyNoCollect
+// makes. A one-statement `return new C(args...)` factory may drop its frame map
+// although it allocates, because at the allocation no reference word of the
+// frame is live yet, and after it the body runs no stop point at all: the
+// constructor's whole exact-call graph is proved collect-free first.
+//
+// The cases below are the boundaries of that proof, and each unsafe one is the
+// one-line change that puts a collecting call where the fresh object is named
+// only by the unregistered word newExpr declares for it -- the shape that makes
+// an unsound elision a use-after-free (when the factory inlines into a mapped
+// caller, the word sits inside the caller's skipped extent).
+func TestFactoryFrameElision(t *testing.T) {
+	src := `
+class FacCell {
+  private long value
+  public FacCell(long v) {
+    value = v
+  }
+  public long value() {
+    return value
+  }
+}
+class FacDeep {
+  private long value
+  FacDeep(long v) {
+    chain(v)
+  }
+  private void chain(long v) {
+    value = v
+  }
+  public long value() {
+    return value
+  }
+}
+class FacAlloc {
+  Object kept
+  FacAlloc() {
+    kept = new Object()
+  }
+}
+class FacVirt {
+  private long value
+  FacVirt(long v) {
+    hook(v)
+  }
+  void hook(long v) {
+    value = v
+  }
+}
+class FacClinit {
+  static Object shared = new Object()
+  private long value
+  FacClinit(long v) {
+    value = v
+  }
+  public long value() {
+    return value
+  }
+}
+class FacArg {
+  private long value
+  FacArg(long v) {
+    value = v
+  }
+  public long value() {
+    return value
+  }
+}
+class FacMain {
+  private static Object other = new Object()
+  static FacCell makeSafe(long v) { return new FacCell(v) }
+  static FacDeep makeDeep(long v) { return new FacDeep(v) }
+  static FacAlloc makeAlloc() { return new FacAlloc() }
+  static FacVirt makeVirt(long v) { return new FacVirt(v) }
+  static FacClinit makeClinit(long v) { return new FacClinit(v) }
+  static long side() { return other.hashCode() }
+  static FacArg makeArg(long v) { return new FacArg(side()) }
+  public static void main(String[] args) {
+    long s = makeSafe(1).value() + makeDeep(2).value()
+    s += makeArg(3).value() + makeAlloc().hashCode()
+    s += makeVirt(4).hashCode() + makeClinit(5).value()
+    System.out.println(s)
+  }
+}`
+	c := emitFrameCase(t, src)
+	for _, tc := range []struct {
+		name   string
+		elided bool
+		why    string
+	}{
+		{"M_FacMain_makeSafe_0", true,
+			"the constructor's body is a primitive field store"},
+		{"M_FacMain_makeDeep_0", true,
+			"the constructor calls a private method with no call of its own"},
+		{"M_FacMain_makeAlloc_0", false,
+			"the constructor allocates"},
+		{"M_FacMain_makeVirt_0", false,
+			"the constructor makes a virtual call the graph cannot name"},
+		{"M_FacMain_makeClinit_0", false,
+			"the class needs a static initialiser, which runs after the allocation"},
+		{"M_FacMain_makeArg_0", false,
+			"an argument calls, between the allocation and the constructor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := emittedFuncText(t, c, tc.name)
+			hasMap := strings.Contains(body, "ty_frame_enter(")
+			if hasMap == tc.elided {
+				verdict := "kept its map"
+				if hasMap {
+					verdict = "dropped its map"
+				}
+				t.Errorf("frame %s %s (%s): want elided=%v\n%s",
+					tc.name, verdict, tc.why, tc.elided, body)
+				return
+			}
+			if !tc.elided {
+				return
+			}
+			// The proof above is about the AST; this is about the C. An
+			// elided body may contain no call but the stack check, the
+			// allocation, and the constructor itself -- anything else is
+			// an emitter lowering the walk did not model, and a walk that
+			// disagrees with the emitter while agreeing with itself
+			// proves nothing.
+			// The signature names the function, not a call: scan from the
+			// body's opening brace.
+			inner := body[strings.IndexByte(body, '{'):]
+			for _, m := range factoryCallRe.FindAllStringSubmatch(inner, -1) {
+				switch w := m[1]; w {
+				case "ty_stack_check", "ty_alloc", "__typeof__", "return", "sizeof":
+				default:
+					if !strings.Contains(w, "_init__") {
+						t.Errorf("elided frame %s contains a call the walk did not model: %s\n%s",
+							tc.name, w, body)
+					}
+				}
+			}
+		})
+	}
+}
+
+// emittedFuncText returns the definition of one emitted C function, failing the
+// test when the program did not emit it at all -- a factory the pruning dropped
+// would make the check above prove nothing.
+// factoryCallRe reads the callee of every call in an emitted body.
+var factoryCallRe = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
+
+func emittedFuncText(t *testing.T, c, name string) string {
+	t.Helper()
+	re := regexp.MustCompile(`(?s)\n[^\n]*[ *]` + regexp.QuoteMeta(name) + `\([^\n]*\) \{\n.*?\n\}`)
+	m := re.FindString(c)
+	if m == "" {
+		t.Fatalf("%s was not emitted", name)
+	}
+	return m
+}
+
+// TestCallerRootedFrameElision pins callerRootedBody's boundary: a body whose
+// only reference words are its parameters may drop its map even though it
+// calls something that can collect, because every object its map would keep is
+// already named by the caller's map for the whole call, and a frame with no
+// record is scanned conservatively.
+//
+// Each case is a one-line variant of the safe shape, and the shape that must
+// keep its map is also the one that would be wrong to elide for a different
+// reason: a local of its own would be retained from the conservative scan for
+// the frame's whole life, a reseated parameter would let the caller's word and
+// this frame's disagree, and two calls in one statement hold a created value
+// across the second one.
+func TestCallerRootedFrameElision(t *testing.T) {
+	src := `
+class CallerRootedBoxes {
+  private long v
+  CallerRootedBoxes(long v) {
+    this.v = v
+  }
+  long roundTrip(Object other) {
+    return v + other.hashCode()
+  }
+}
+class CallerRootedSink {
+  static Object keep = null
+  public static Object forward(Object o, Object[] args) {
+    if (args.length != 1) {
+      return twoCalls(o)
+    }
+    return keepOf(o)
+  }
+  public static Object local(Object o) {
+    Object copy = o
+    keep = copy
+    return copy
+  }
+  public static Object reseat(Object o) {
+    o = new Object()
+    return o
+  }
+  public static Object twoCalls(Object o) {
+    return String.valueOf(String.valueOf(o).hashCode())
+  }
+  public static Object plainForward(Object o) {
+    return keepOf(o)
+  }
+  static Object keepOf(Object o) {
+    keep = o
+    return o
+  }
+  public static long primitiveForward(long n) {
+    return n + 1
+  }
+}
+class CallerRootedMain {
+  public static void main(String[] args) {
+    Object o = new Object()
+    Object[] a = new Object[1]
+    System.out.println(CallerRootedSink.forward(o, a))
+    System.out.println(CallerRootedSink.local(o) == CallerRootedSink.keep)
+    System.out.println(CallerRootedSink.reseat(o).hashCode())
+    System.out.println(CallerRootedSink.twoCalls(o))
+    System.out.println(CallerRootedSink.plainForward(o) == o)
+    System.out.println(CallerRootedSink.primitiveForward(41))
+  }
+}`
+	c := emitFrameCase(t, src)
+	for _, tc := range []struct {
+		name   string
+		elided bool
+		why    string
+	}{
+		{"M_CallerRootedSink_forward_0", true,
+			"parameters, a cold branch and one direct call per statement"},
+		{"M_CallerRootedSink_primitiveForward_0", true,
+			"a value type parameter forwarded, no reference word at all"},
+		{"M_CallerRootedSink_plainForward_0", true,
+			"one call, its result returned"},
+		{"M_CallerRootedSink_local_0", false,
+			"a local of its own is a word the kills would have released"},
+		{"M_CallerRootedSink_reseat_0", false,
+			"the parameter is reseated"},
+		{"M_CallerRootedSink_twoCalls_0", false,
+			"a created value is held across a second call in the same statement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := emittedFuncText(t, c, tc.name)
+			hasMap := strings.Contains(body, "ty_frame_enter(")
+			if hasMap == tc.elided {
+				verdict := "kept its map"
+				if hasMap {
+					verdict = "dropped its map"
+				}
+				t.Errorf("frame %s %s (%s): want elided=%v\n%s",
+					tc.name, verdict, tc.why, tc.elided, body)
+			}
+		})
+	}
+}

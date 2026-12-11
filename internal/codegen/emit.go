@@ -151,6 +151,14 @@ type Emitter struct {
 	// leaf callee needs no frame registration. A callee not yet emitted
 	// is simply absent, which registers as before.
 	leafFuncs map[string]bool
+	// neverCollects is the callee-graph fixpoint of frames.go: the
+	// methods whose bodies can run no call that collects, computed from
+	// the AST over the whole program at once (emission-order
+	// independent, unlike leafFuncs) and consulted by the factory
+	// elision there. neverCollectsDone marks the computation done; the
+	// map holds every method of the program, true only for the proved.
+	neverCollects     map[*ast.Method]bool
+	neverCollectsDone bool
 	// primitive types named by a class literal, whose class objects the emitter
 	// synthesizes; filled in while the function bodies are emitted and written
 	// out with the rest of the metadata, before them
@@ -1317,7 +1325,7 @@ func (e *Emitter) emitMethod(cl *ast.Class, m *ast.Method, idx int) {
 	// (frames.go). The stack check stays the first statement, before it.
 	e.frameTemps = nil
 	e.frameBase = len(e.funcParams(m))
-	e.emitMappedBody(e.cfunc(m), e.funcParams(m), func() {
+	e.emitMappedBody(e.cfunc(m), e.funcParams(m), m, func() {
 		// The parameter copies are the body's own first declarations, and that
 		// is where they have to be: what tells the collector about a word is
 		// the registration the pass writes, and the pass writes it by reading

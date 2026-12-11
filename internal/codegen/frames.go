@@ -915,7 +915,7 @@ func (e *Emitter) frameReset() func() {
 // by the collector the way the runtime's own frames are. That is deliberate: a
 // frame with no map in it costs the collector nothing and can hide nothing,
 // because the conservative pass covers exactly the frames the maps do not.
-func (e *Emitter) emitMappedBody(cname string, extra []string, body func()) {
+func (e *Emitter) emitMappedBody(cname string, extra []string, m *ast.Method, body func()) {
 	if frameMapsOff {
 		// The body as it was before any of this: no map, no kill stores, no
 		// words for values in flight. The collector scans the frame the way it
@@ -934,6 +934,36 @@ func (e *Emitter) emitMappedBody(cname string, extra []string, body func()) {
 			e.leafFuncs = map[string]bool{}
 		}
 		e.leafFuncs[cname] = true
+		reg, _ := framePass(text, 0, make(map[string]bool), false)
+		e.code.WriteString(reg)
+		return
+	}
+	if len(e.frameTemps) == 0 && callerRootedBody(text, extra) {
+		// No map either, but for the opposite reason from the leaf above:
+		// this body may stop the world at its calls, yet every reference
+		// live at those calls is a parameter the caller handed in, named
+		// in the caller's map (or reached through a word that is) for the
+		// whole call -- see callerRootedBody. Not recorded in leafFuncs:
+		// the body does collect, so a caller must keep registering its
+		// receiver temp for it.
+		reg, _ := framePass(text, 0, make(map[string]bool), false)
+		e.code.WriteString(reg)
+		return
+	}
+	if !factoryOff && len(e.frameTemps) == 0 && e.factoryBodyNoCollect(m, text) {
+		// No map either, but neither of the reasons above: this body
+		// DOES collect, at its allocation, and is safe unmapped only
+		// because at that stop point no reference word of this frame is
+		// live yet and at every stop point after it there is none --
+		// see factoryBodyNoCollect for the proof per stop point. Not a
+		// leafFunc: bindCallAs's receiver-temp exemption rests on the
+		// callee collecting nowhere, and this one collects at ty_alloc.
+		//
+		// No frame temps: one would be a word holding a value across a
+		// sibling call, which is exactly the shape this elision has
+		// proved cannot occur -- a body that needed one keeps its map.
+		// With no registrations written the pass emits no words and no
+		// releases either, so the body goes out as it was captured.
 		reg, _ := framePass(text, 0, make(map[string]bool), false)
 		e.code.WriteString(reg)
 		return
@@ -1048,6 +1078,765 @@ func leafBodyNoCollect(text string) bool {
 	return true
 }
 
+// callerRootedBody reports whether a body may drop its frame map although
+// it makes calls that can collect or park the thread. It is the shape of
+// java.lang.reflect.Method.invoke: a few parameters forwarded to the
+// runtime, a conditional cold call, and a return of one native call.
+//
+// Not emitting a map is safe by itself -- a frame with no record is
+// scanned conservatively, in the gap between the mapped extents around it
+// (scan_unmapped) -- so what this rule decides is the one thing that
+// costs something: precision. The frame's map would name its parameters
+// and nothing else, and every one of those words holds what the caller
+// handed in, which the caller's own map names for the whole of the call
+// (a local, its own parameter, a value-in-flight temp, or a static).
+// Arguments read through a parameter are reachable from that parameter.
+// So at a collection inside this body the objects its map would have kept
+// are kept anyway, and dropping it removes a ty_frame_enter_, a
+// registration per parameter and a leave per call -- measured on
+// examples/bench_invoke's loop, 16.5 ns to 12.0 ns an iteration, where
+// the frame's words were the receiver and the argument array alone.
+//
+// The three conditions below all keep the frame's words to exactly those
+// parameters, which is what makes the trade free rather than merely safe:
+//
+//   - no pointer-typed declaration of its own, and no frame temps (the
+//     caller checks those): the frame holds no word of its own that a
+//     collection would find through the conservative scan and that the
+//     frame's kills would have released before the return.
+//   - a parameter is never reseated and its address is never taken: the
+//     parameter word keeps answering what the caller named, so the two
+//     words (the caller's and this frame's copy) cannot disagree about
+//     what is live.
+//   - at most one counted call per statement: a body that calls twice in
+//     one statement (`f(g(), h())`) could hold g()'s object in a register
+//     across h() -- the shape frameTemp exists for -- and in a body
+//     without a map that value would be found only if some callee happened
+//     to spill it. It is safe (the word a spill lands in is real) but it
+//     is the accident this rule does not want to depend on, and such a
+//     body is exactly the one whose frame grows a temp word anyway.
+//     ty_npe_msg/ty_aioobe do not count: they never return.
+//
+// Rejected as in leafBodyNoCollect: the indirect-call shape, goto,
+// volatile (the try shape, whose catch words this scan cannot see) and a
+// stack-promoted field mark. The scans are textual, like the leaf rule's,
+// so a string literal containing a declaration or a call shape only ever
+// rejects.
+func callerRootedBody(text string, params []string) bool {
+	if strings.Contains(text, frameFieldsMark) || strings.Contains(text, "goto") || strings.Contains(text, "volatile") {
+		return false
+	}
+	// No pointer-typed declaration, at the same positions the frame pass
+	// scans (framePassRange): a declaration here is a word that could
+	// hold a created object across a call. frameDeclAt already refuses
+	// primitive types, so loop counters and the like do not count.
+	for i := 0; i < len(text); i++ {
+		if i == 0 || strings.IndexByte(";{(\n}", text[i-1]) >= 0 {
+			if _, _, _, _, ok := frameDeclAt(text, i); ok {
+				return false
+			}
+		}
+	}
+	// No indirect call: the leaf scan's shape.
+	idx := 0
+	for {
+		p := strings.Index(text[idx:], "(*")
+		if p == -1 {
+			break
+		}
+		at := idx + p
+		closeRel := strings.Index(text[at:], ")")
+		if closeRel == -1 {
+			return false
+		}
+		rest := strings.TrimLeft(text[at+closeRel+1:], " \t\n")
+		if strings.HasPrefix(rest, "(") {
+			return false
+		}
+		idx = at + 2
+	}
+	// Parameters are read-only here.
+	for _, w := range params {
+		for _, at := range wordOccurrences(text, w) {
+			// Address taken (or a bitwise-and spelled before it, treated
+			// the same way): reject. `&&` is not an address-of.
+			k := at - 1
+			for k >= 0 && (text[k] == ' ' || text[k] == '\t' || text[k] == '\n') {
+				k--
+			}
+			if k >= 0 && text[k] == '&' && (k == 0 || text[k-1] != '&') {
+				return false
+			}
+			if k >= 1 && text[k] == '+' && text[k-1] == '+' {
+				return false
+			}
+			if k >= 1 && text[k] == '-' && text[k-1] == '-' {
+				return false
+			}
+			j := at + len(w)
+			for j < len(text) && (text[j] == ' ' || text[j] == '\t' || text[j] == '\n') {
+				j++
+			}
+			if j < len(text) {
+				if text[j] == '+' || text[j] == '-' {
+					if j+1 < len(text) && (text[j+1] == text[j] || text[j+1] == '=') {
+						return false
+					}
+				}
+				if strings.HasPrefix(text[j:], "=") && !strings.HasPrefix(text[j:], "==") {
+					return false
+				}
+				for _, op := range []string{"*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="} {
+					if strings.HasPrefix(text[j:], op) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	// At most one counted call per statement. Statements end at the
+	// marker the emitter writes after each of them (emitBlockInner); a
+	// compound statement's header shares a chunk with its first inner
+	// statement, which only ever rejects.
+	for _, stmt := range strings.Split(text, frameStmtEnd) {
+		calls := 0
+		for i := 0; i < len(stmt); {
+			c := stmt[i]
+			if !isIdentByte(c) || strings.ContainsRune("0123456789", rune(c)) {
+				i++
+				continue
+			}
+			j := i
+			for j < len(stmt) && isIdentByte(stmt[j]) {
+				j++
+			}
+			word := stmt[i:j]
+			k := j
+			for k < len(stmt) && (stmt[k] == ' ' || stmt[k] == '\t' || stmt[k] == '\n') {
+				k++
+			}
+			if k < len(stmt) && stmt[k] == '(' {
+				switch word {
+				case "ty_npe_msg", "ty_aioobe", "if", "while", "for", "switch", "sizeof", "return", "__typeof__", "__typeof", "__alignof__":
+				default:
+					calls++
+					if calls > 1 {
+						return false
+					}
+				}
+			}
+			i = j
+		}
+	}
+	return true
+}
+
+// factoryBodyNoCollect reports whether a body may drop its frame map
+// although it allocates: the one-statement factory
+//
+//	return new C(args...)
+//
+// whose constructor can run no collecting call at all. The argument is
+// stop-point liveness, stated for each place collection can happen in
+// the emitted text, because the emitted shape's words are the ones at
+// risk when this function inlines into a mapped caller (whose map
+// then covers this frame's extent and skips it):
+//
+//   - ty_alloc, the allocation itself: the fresh object's word (`_tN`
+//     in newExpr) has not been assigned yet -- the allocation is its
+//     initializer -- and this frame holds no other reference word:
+//     the body is one return statement, so there are no locals, and
+//     the parameters and receiver are copies of caller-handed values
+//     named in the caller's frame for the whole call (the callerRooted
+//     argument above). Nothing the collector must keep is named only
+//     here.
+//   - the class-initialisation guard newExpr writes after the
+//     allocation, while the fresh word is live: rejected outright
+//     (needsClinit, and a ty_clinit text check as a belt), so this
+//     stop point does not exist.
+//   - evaluating the constructor's arguments, between the allocation
+//     and the call, while the fresh word is live: each argument is
+//     restricted to factoryArgNoCollect -- a literal, a name, `this`,
+//     a cast or a plain unary over those -- which renders to loads
+//     and arithmetic with no call, no allocation and no
+//     clinit-guarded static read, so it cannot stop. (A call, a
+//     `new`, a boxing conversion or a field read through a fresh
+//     receiver would each be a stop point with the fresh object named
+//     only by its unregistered word.)
+//   - the constructor call itself, while the fresh word is live and
+//     passed as the receiver: proved collect-free by the callee-graph
+//     fixpoint (methodNeverCollects): the constructor's whole body,
+//     its field initializers, its super constructor and every method
+//     it calls exactly (private, final, static, super -- never a
+//     virtual dispatch) can run no allocation, no unknown call and no
+//     other stop point. By induction on that graph, no collection
+//     happens on any execution of the constructor.
+//
+// After the constructor returns, the fresh value sits in newExpr's
+// own temporary and is handed straight back as the return value; no
+// call intervenes (the body is one return statement), so nothing
+// collects while only this frame names it. If the frame is not
+// inlined, it is scanned conservatively like any unmapped frame,
+// which covers the same words anyway.
+//
+// bench_escape's make() is the shape: `return new EscCell(v)` with a
+// primitive-field constructor. Its map cost a ty_frame_enter_, two
+// registrations and two releases per call.
+func (e *Emitter) factoryBodyNoCollect(m *ast.Method, text string) bool {
+	if m == nil || e.prog == nil || m.IsCtor || m.Mods.Has(ast.ModSynchronized) {
+		return false
+	}
+	if strings.Contains(text, frameFieldsMark) || strings.Contains(text, "goto") ||
+		strings.Contains(text, "volatile") || strings.Contains(text, "ty_clinit") {
+		return false
+	}
+	body := bodyOf(m)
+	if body == nil || len(body.Stmts) != 1 {
+		return false
+	}
+	ret, ok := body.Stmts[0].(*ast.Return)
+	if !ok || ret.X == nil {
+		return false
+	}
+	if _, lowered := e.prog.Lowered(ret.X); lowered {
+		return false
+	}
+	nw, ok := ret.X.(*ast.New)
+	if !ok || nw.Body != nil || nw.Outer != nil || nw.Ctor == nil || nw.Ctor.Varargs {
+		return false
+	}
+	ct, ok := e.prog.Erased(nw.GetType()).(*ast.ClassType)
+	if !ok || ct.Class == nil {
+		return false
+	}
+	cl := ct.Class
+	if cl.Inner || cl.Special != "" || cl.Anon {
+		return false
+	}
+	if _, special := specialNew[cl.Name]; special {
+		return false
+	}
+	if _, native := nativeTable[nativeKey(nw.Ctor)]; native {
+		return false
+	}
+	if _, _, delegating := e.nativeDelegatingCtor(nw.Ctor); delegating {
+		return false
+	}
+	if len(e.prog.CapturedVars(cl)) > 0 || len(nw.Args) > len(nw.Ctor.Params) {
+		return false
+	}
+	if needsClinit(cl, map[*ast.Class]bool{}) {
+		return false
+	}
+	for _, a := range nw.Args {
+		if !e.factoryArgNoCollect(a) {
+			return false
+		}
+	}
+	return e.methodNeverCollects(nw.Ctor)
+}
+
+// factoryArgNoCollect reports whether an argument expression renders
+// to code with no call at all: a literal, a local or parameter name,
+// an instance field read through `this`, a non-clinit static read, a
+// cast or a plain unary over those. See factoryBodyNoCollect for why
+// anything else -- a call, an allocation, a conversion (boxing
+// allocates), a read through a receiver (its null test is a call) --
+// disqualifies: it would run while the fresh object is named only by
+// the word newExpr declared for it.
+func (e *Emitter) factoryArgNoCollect(x ast.Expr) bool {
+	if absent(x) {
+		return false
+	}
+	if _, lowered := e.prog.Lowered(x); lowered {
+		return false
+	}
+	switch v := x.(type) {
+	case *ast.Literal, *ast.This:
+		return true
+	case *ast.Ident:
+		switch r := v.Ref.(type) {
+		case *ast.Var:
+			return r != nil
+		case *ast.Field:
+			if r == nil {
+				return false
+			}
+			if r.ConstVal != nil {
+				return true
+			}
+			if r.Mods.Has(ast.ModStatic) {
+				return r.Owner != nil && !needsClinit(r.Owner, map[*ast.Class]bool{})
+			}
+			return true
+		}
+		return false
+	case *ast.Cast:
+		return e.factoryArgNoCollect(v.X)
+	case *ast.Unary:
+		switch v.Op {
+		case "+", "-", "!", "~":
+			return e.factoryArgNoCollect(v.X)
+		}
+	}
+	return false
+}
+
+// methodNeverCollects reports whether m's body can run no call that
+// collects or parks the thread, on any execution: no allocation, no
+// native or external call, no virtual dispatch (whose target the
+// graph cannot name), no class initialisation, no lock, no string
+// concatenation, no boxing. The fixpoint is over the callee graph of
+// the whole program, computed once from the AST (computeNeverCollects),
+// so it does not depend on emission order the way leafFuncs does: a
+// factory written before its constructor's class still gets the
+// elision, and a constructor whose callee collects is refused however
+// the classes are ordered.
+func (e *Emitter) methodNeverCollects(m *ast.Method) bool {
+	if m == nil || e.prog == nil {
+		return false
+	}
+	if !e.neverCollectsDone {
+		e.computeNeverCollects()
+	}
+	return e.neverCollects[m]
+}
+
+// computeNeverCollects builds the fixpoint. A method is "bad" (can
+// collect) when its own body has a stop point collectWalk can see, or
+// when a method it calls exactly is bad; badness propagates backwards
+// over exact-call edges. What is left is never-collecting by the
+// usual greatest-fixpoint argument: a cycle of methods none of which
+// has a stop point of its own collects nowhere on any execution,
+// because collection would have to happen at a first stop point.
+//
+// A method with no body to walk -- abstract, native, external, a
+// synthetic the emitter generates rather than writes -- is bad
+// unless it is a constructor, whose emitted parts (super call, field
+// initializers, body statements) collectWalk enumerates itself.
+// Calls whose target this analysis cannot name exactly are bad at
+// the call site, never edges: a virtual call can reach an override
+// the graph has not proved.
+func (e *Emitter) computeNeverCollects() {
+	e.neverCollectsDone = true
+	known := map[*ast.Method]bool{}
+	var methods []*ast.Method
+	add := func(m *ast.Method) {
+		if m != nil && !known[m] {
+			known[m] = true
+			methods = append(methods, m)
+		}
+	}
+	for _, cl := range e.prog.Classes {
+		for _, m := range cl.Ctors {
+			add(m)
+		}
+		for _, ms := range cl.Methods {
+			for _, m := range ms {
+				add(m)
+			}
+		}
+		add(cl.ClInit)
+	}
+	bad := map[*ast.Method]bool{}
+	callers := map[*ast.Method][]*ast.Method{}
+	for _, m := range methods {
+		w := &collectWalk{e: e, owner: m.Owner, known: known}
+		w.method(m)
+		if w.bad || m.External || (!m.IsCtor && bodyOf(m) == nil) {
+			bad[m] = true
+		}
+		for _, t := range w.targets {
+			callers[t] = append(callers[t], m)
+		}
+	}
+	queue := make([]*ast.Method, 0, len(bad))
+	for m := range bad {
+		queue = append(queue, m)
+	}
+	for len(queue) > 0 {
+		t := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		for _, c := range callers[t] {
+			if !bad[c] {
+				bad[c] = true
+				queue = append(queue, c)
+			}
+		}
+	}
+	e.neverCollects = make(map[*ast.Method]bool, len(methods))
+	for _, m := range methods {
+		e.neverCollects[m] = !bad[m]
+	}
+}
+
+// collectWalk is the per-method walk behind computeNeverCollects: it
+// records whether the body has a stop point of its own (bad) and the
+// exact call targets it makes (targets). Anything the walk does not
+// recognise is bad, so a construct added to the language is refused
+// until someone teaches the walk what it lowers to.
+type collectWalk struct {
+	e       *Emitter
+	owner   *ast.Class
+	known   map[*ast.Method]bool
+	bad     bool
+	targets []*ast.Method
+}
+
+func (w *collectWalk) method(m *ast.Method) {
+	if m.Mods.Has(ast.ModSynchronized) {
+		w.bad = true
+	}
+	// A lambda's synthetic members are emitted by emitLambdaMethod, which
+	// writes no constructor body at all -- there is no text here to reason
+	// about, so the walk refuses them.
+	if m.SynthKind == "lambda" || m.SynthKind == "lambda-ctor" {
+		w.bad = true
+	}
+	if m.IsCtor {
+		if _, _, delegating := w.e.nativeDelegatingCtor(m); delegating {
+			w.bad = true
+		}
+		// The super- or this-call emitCtorBody writes when the body
+		// has no explicit one (an explicit one is a Call the body
+		// walk below already sees).
+		body := bodyOf(m)
+		idx := -1
+		if body != nil {
+			idx = ctorCallIndex(body)
+		}
+		// emitCtorBody chains to Forward for an anon-ctor whether or not
+		// the body has an explicit this() call of its own, so the edge is
+		// added either way; the explicit call is an edge of its own from
+		// the body walk.
+		if m.SynthKind == "anon-ctor" && m.Forward != nil {
+			w.edge(m.Forward)
+		} else if idx < 0 {
+			if sup := w.implicitSuper(m); sup != nil {
+				w.edge(sup)
+			}
+		}
+		// Instance field initializers and initializer blocks, in the
+		// order emitFieldInits runs them.
+		if cl := m.Owner; cl != nil && cl.Decl != nil {
+			for _, mem := range cl.Decl.Members {
+				switch v := mem.(type) {
+				case *ast.FieldDecl:
+					for _, vd := range v.Vars {
+						if vd.Fld != nil && vd.Fld.Mods.Has(ast.ModStatic) {
+							continue
+						}
+						if vd.Init != nil {
+							w.expr(vd.Init)
+						}
+						if vd.Fld != nil && vd.Fld.DefaultExpr != nil {
+							w.bad = true
+						}
+					}
+				case *ast.InitBlock:
+					if !v.Static {
+						w.stmt(v.Body)
+					}
+				}
+			}
+		}
+	}
+	if b := bodyOf(m); b != nil {
+		w.stmt(b)
+	}
+}
+
+// implicitSuper is the superclass constructor emitCtorBody chains to
+// when the body does not: none for Object itself, whose chain the
+// emitter writes as nothing.
+func (w *collectWalk) implicitSuper(m *ast.Method) *ast.Method {
+	cl := m.Owner
+	if cl == nil || cl.Super == nil || cl.Super.Class == nil {
+		return nil
+	}
+	if w.e.prog.Builtins.Object != nil && cl.Super.Class == w.e.prog.Builtins.Object {
+		return nil
+	}
+	return w.e.findSuperCtor(cl)
+}
+
+func (w *collectWalk) edge(t *ast.Method) {
+	if t == nil || !w.known[t] {
+		w.bad = true
+		return
+	}
+	w.targets = append(w.targets, t)
+}
+
+func (w *collectWalk) stmt(s ast.Stmt) {
+	if absent(s) {
+		return
+	}
+	switch v := s.(type) {
+	case *ast.Block:
+		for _, st := range v.Stmts {
+			w.stmt(st)
+		}
+	case *ast.Empty, *ast.Break, *ast.Continue:
+	case *ast.LocalVar:
+		for _, d := range v.Vars {
+			w.expr(d.Init)
+		}
+	case *ast.ExprStmt:
+		w.expr(v.X)
+	case *ast.If:
+		w.expr(v.Cond)
+		w.stmt(v.Then)
+		w.stmt(v.Else)
+	case *ast.While:
+		w.expr(v.Cond)
+		w.stmt(v.Body)
+	case *ast.DoWhile:
+		w.stmt(v.Body)
+		w.expr(v.Cond)
+	case *ast.For:
+		for _, i := range v.Init {
+			w.stmt(i)
+		}
+		w.expr(v.Cond)
+		for _, u := range v.Update {
+			w.expr(u)
+		}
+		w.stmt(v.Body)
+	case *ast.ForEach:
+		w.expr(v.X)
+		if _, isArr := w.e.prog.Erased(v.X.GetType()).(*ast.ArrayType); !isArr {
+			w.bad = true
+		}
+		w.stmt(v.Body)
+	case *ast.Return:
+		w.expr(v.X)
+	case *ast.Try:
+		// A catch lowers to a handler frame and volatile locals; the
+		// leaf rule rejects that shape for the same reason.
+		w.bad = true
+		for _, r := range v.Resources {
+			w.stmt(r)
+		}
+		w.stmt(v.Body)
+		for _, c := range v.Catches {
+			w.stmt(c.Body)
+		}
+		w.stmt(v.Finally)
+	case *ast.Switch:
+		w.expr(v.X)
+		for _, cs := range v.Cases {
+			w.expr(cs.Guard)
+			for _, st := range cs.Body {
+				w.stmt(st)
+			}
+		}
+	case *ast.Sync:
+		w.bad = true
+		w.expr(v.Lock)
+		w.stmt(v.Body)
+	case *ast.Labeled:
+		w.stmt(v.Body)
+	case *ast.Assert:
+		w.bad = true
+		w.expr(v.Cond)
+		w.expr(v.Msg)
+	case *ast.Throw, *ast.Yield:
+		w.bad = true
+		w.expr(stmtValue(s))
+	default:
+		w.bad = true
+	}
+}
+
+func (w *collectWalk) expr(x ast.Expr) {
+	if absent(x) {
+		return
+	}
+	if lo, ok := w.e.prog.Lowered(x); ok && lo != x {
+		w.expr(lo)
+		return
+	}
+	switch v := x.(type) {
+	case *ast.Literal, *ast.This, *ast.SuperExpr:
+	case *ast.Ident:
+		// An unqualified name can be a static field read, and that
+		// read carries the class's initialisation guard
+		// (fieldAccess): ty_clinit runs after the fresh object's
+		// word is live, so it must be refused. A property name lowers
+		// to its getter at a call site this walk does not model.
+		if f, ok := v.Ref.(*ast.Field); ok && f != nil {
+			if f.IsProp {
+				w.bad = true
+			}
+			if f.Mods.Has(ast.ModStatic) && f.Owner != nil &&
+				needsClinit(f.Owner, map[*ast.Class]bool{}) {
+				w.bad = true
+			}
+		}
+	case *ast.Select:
+		w.expr(v.X)
+		if f, ok := v.Ref.(*ast.Field); ok && f != nil {
+			if f.IsProp {
+				w.bad = true
+			}
+			if f.Mods.Has(ast.ModStatic) && f.Owner != nil &&
+				needsClinit(f.Owner, map[*ast.Class]bool{}) {
+				w.bad = true
+			}
+		}
+	case *ast.Index:
+		w.expr(v.X)
+		w.expr(v.Index)
+	case *ast.Call:
+		w.expr(v.Recv)
+		for _, a := range v.Args {
+			w.expr(a)
+		}
+		if t, ok := w.exactCallTarget(v); ok {
+			w.edge(t)
+		} else {
+			w.bad = true
+		}
+	case *ast.New, *ast.NewArray, *ast.ArrayInit, *ast.Lambda, *ast.MethodRef, *ast.ClassLit:
+		w.bad = true
+	case *ast.Unary:
+		// ++ and -- on a boxed target re-box the result, and on a
+		// static one they carry the initialisation guard; neither is
+		// a shape a constructor needs.
+		switch v.Op {
+		case "++pre", "--pre", "post++", "post--":
+			w.bad = true
+		}
+		w.expr(v.X)
+	case *ast.Binary:
+		w.expr(v.X)
+		w.expr(v.Y)
+		if v.Op == "/" || v.Op == "%" {
+			w.bad = true
+		}
+		if v.Op == "+" && ast.IsRef(v.GetType()) {
+			w.bad = true
+		}
+	case *ast.Assign:
+		w.expr(v.X)
+		w.expr(v.Y)
+		if v.Op != "=" && ast.IsRef(v.GetType()) {
+			w.bad = true
+		}
+	case *ast.Cond:
+		w.expr(v.C)
+		w.expr(v.X)
+		w.expr(v.Y)
+	case *ast.Cast:
+		w.expr(v.X)
+		if primRefMismatch(v.X.GetType(), v.GetType()) {
+			w.bad = true
+		}
+	case *ast.Conv:
+		w.expr(v.X)
+		if primRefMismatch(v.X.GetType(), v.GetType()) {
+			w.bad = true
+		}
+	case *ast.InstanceOf:
+		w.expr(v.X)
+	case *ast.SwitchExpr:
+		w.stmt(v.S)
+	default:
+		w.bad = true
+	}
+}
+
+// primRefMismatch reports whether a cast or conversion crosses
+// between primitive and reference, which is boxing or unboxing: a
+// call that allocates. A missing type counts as a mismatch, so a
+// synthesized node the walk cannot type is refused.
+func primRefMismatch(a, b ast.Type) bool {
+	if a == nil || b == nil {
+		return true
+	}
+	return ast.IsRef(a) != ast.IsRef(b)
+}
+
+// exactCallTarget names the one method a call can reach, when the
+// emitter binds it directly, mirroring callExpr's binding choices
+// conservatively: directBind (final), private, static, super and
+// constructor chaining bind; everything else -- a virtual or
+// interface dispatch, a devirtualisation the walk cannot reproduce
+// for this call site, a native or external callee -- is refused, and
+// the caller treats the call as collecting. A static call through a
+// receiver may run the owner's class initialisation first
+// (clinitCall), so it is refused when the owner needs it.
+func (w *collectWalk) exactCallTarget(v *ast.Call) (*ast.Method, bool) {
+	if v.ThisCtor {
+		if v.Method == nil {
+			return nil, false
+		}
+		return v.Method, true
+	}
+	m := v.Method
+	if m == nil || m.External {
+		return nil, false
+	}
+	if _, native := nativeTable[nativeKey(m)]; native {
+		return nil, false
+	}
+	if v.Super {
+		return m, true
+	}
+	if m.IsStatic() || v.Static {
+		if v.Recv != nil && m.Owner != nil &&
+			needsClinit(m.Owner, map[*ast.Class]bool{}) {
+			return nil, false
+		}
+		return m, true
+	}
+	if v.Recv == nil {
+		if directBind(m) || m.Mods.Has(ast.ModPrivate) {
+			return m, true
+		}
+		if w.owner != nil && finalClass(w.owner) && !w.e.libraryCodeFor(w.owner) {
+			if m.Selector >= 0 {
+				if impl := w.e.selectorImpl(w.owner, m.Selector); impl != nil {
+					return impl, true
+				}
+				return nil, false
+			}
+			return m, true
+		}
+		return nil, false
+	}
+	if m.Mods.Has(ast.ModPrivate) || directBind(m) {
+		return m, true
+	}
+	if impl := w.finalReceiverImpl(m, v.Recv.GetType()); impl != nil {
+		return impl, true
+	}
+	return nil, false
+}
+
+// libraryCodeFor is libraryCode for a class the walk is analysing,
+// not for whichever method happens to be emitting when the fixpoint
+// runs: the walk's answers must not depend on the ambient emission.
+func (e *Emitter) libraryCodeFor(cl *ast.Class) bool {
+	return cl != nil && cl.Prelude()
+}
+
+// finalReceiverImpl is finalReceiverImpl without its libraryCode
+// gate: a final class cannot gain a subclass in any later unit, so
+// its implementation is fixed however incomplete the program the
+// walk sees is.
+func (w *collectWalk) finalReceiverImpl(m *ast.Method, t ast.Type) *ast.Method {
+	ct, ok := t.(*ast.ClassType)
+	if !ok || !finalClass(ct.Class) {
+		return nil
+	}
+	if m.Selector < 0 {
+		return m
+	}
+	return w.e.selectorImpl(ct.Class, m.Selector)
+}
+
 // frameTemp returns a C expression whose value is `v` -- a reference-valued
 // expression already rendered -- held in a word of the current frame.
 //
@@ -1130,13 +1919,18 @@ func (e *Emitter) funcParams(m *ast.Method) []string {
 	return out
 }
 
-// Two switches for the diagnosis of the mechanism itself, read from the
+// The switches for the diagnosis of the mechanism itself, read from the
 // environment so that a run can be repeated with one part of it off without the
 // compiler being rebuilt either way. They exist for the same reason
 // TEYRU_GC_NOEXCL does.
 var (
 	frameTempsOff = os.Getenv("TEYRU_NO_FRAME_TEMPS") != ""
 	killsOff      = os.Getenv("TEYRU_NO_KILLS") != ""
+	// factoryOff turns off the factory elision (factoryBodyNoCollect) alone,
+	// which is what an A/B of that one decision needs: the factory keeps its
+	// frame -- prologue, entry, registrations and releases -- and everything
+	// else stays as it is.
+	factoryOff = os.Getenv("TEYRU_NO_FACTORY_ELISION") != ""
 	// frameMapsOff turns the mechanism off: the body is emitted as it was
 	// before any of this, the collector scans the frame the way it scans the
 	// runtime's own, and neither the kills nor the words for values in flight
