@@ -1385,7 +1385,7 @@ class Method {
   }
 
   private void checkAccess() {
-    /* Modifier.PUBLIC is bit 1; the cached field replaces the native call
+    /* Modifier.PUBLIC is bit 0; the cached field replaces the native call
        getModifiers() used to make here on every invoke. */
     if (!accessible && (mods & 1) == 0) {
       throw new IllegalAccessException("cannot access " + Modifier.toString(getModifiers()) +

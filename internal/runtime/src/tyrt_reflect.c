@@ -765,8 +765,34 @@ int64_t ty_method_param(int64_t cm, int32_t declared, int32_t i, int32_t p) {
    for the method dispatches through the receiver's own class when the method
    is virtual, so an override runs. The receiver has to be an instance of the
    class the method was found on, or Java throws IllegalArgumentException. */
+
+/* The last method ty_method_invoke resolved, per thread. method_at walks the
+   owner's table -- every method before this one, constructors skipped for a
+   declared lookup -- to find by index what a Method object already named,
+   and the overwhelmingly common shape is one Method invoked in a loop (a
+   benchmark, a framework's dispatch), which paid that walk per call. The
+   tables are immutable statics, so the resolution is a pure function of
+   (cm, declared, i) and memoizing the last answer is sound; a miss costs
+   three compares and the walk as before. Thread-local because a shared
+   cache would need a lock on the path it exists to shorten, and a racing
+   overwrite would still only ever write a pointer another thread's key
+   might then match against a stale slot. */
+static _Thread_local const tymethod *invoke_last_m = NULL;
+static _Thread_local int64_t invoke_last_cm = 0;
+static _Thread_local int32_t invoke_last_decl = 0;
+static _Thread_local int32_t invoke_last_i = -1;
+
 void *ty_method_invoke(int64_t cm, int32_t declared, int32_t i, void *self, tyarr *args) {
-  const tymethod *m = method_at((tyclass *)(intptr_t)cm, declared, i);
+  const tymethod *m;
+  if (cm == invoke_last_cm && declared == invoke_last_decl && i == invoke_last_i && invoke_last_m) {
+    m = invoke_last_m;
+  } else {
+    m = method_at((tyclass *)(intptr_t)cm, declared, i);
+    invoke_last_cm = cm;
+    invoke_last_decl = declared;
+    invoke_last_i = i;
+    invoke_last_m = m;
+  }
   void **a = args && args->len ? (void **)args->data : NULL;
   if (args && args->len != m->nparams) {
     char *msg = describe(ty_class_jname(m->owner), m->name);

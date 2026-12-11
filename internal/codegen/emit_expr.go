@@ -177,11 +177,54 @@ func (e *Emitter) boxCall(v string, p *ast.PrimType, dst ast.Type) string {
 // method the language spells out in lib/04_boxing.teyru, so the wrapper's
 // value is the class's own field and nothing about it is a runtime secret.
 //
-// The class is initialized first, which is what a static call does anywhere
-// else; a wrapper whose statics are all constants needs no guard and gets none
-// (clinitCall answers "").
+// Outside the range valueOf caches, that call is all overhead: valueOf's
+// generated body enters a frame, tests the range again and calls the wrapper
+// constructor, which allocates and stores the payload -- exactly what
+// ty_box_int and its siblings in tyrt.c do, with the class word and the one
+// payload store the compiler itself asserts against the wrapper's struct
+// (emit.go's structOf). The identity a cache makes observable is the range
+// lib/04_boxing.teyru caches -- -128..127 for Integer/Long/Short and 0..127
+// for Character, every value for Byte and Boolean -- so those values still
+// go through valueOf, and every other value takes the direct allocation,
+// fresh like valueOf's own. Float and Double cache nothing and always take
+// it. This is the same split the reflect invokers have always made
+// (reflect.go's emitInvokerBody); boxing now makes it in one place.
+//
+// `v` is bound to a temporary first because the range test and the chosen
+// branch would otherwise evaluate it twice, and it is an arbitrary operand
+// expression, side effects included. The class is still initialized before
+// either branch, as the call through valueOf initialized it.
 func (e *Emitter) boxedValue(k ast.PrimKind, v string) string {
-	return e.wrapperCall(e.wrapperStatic(k, "valueOf"), v)
+	m := e.wrapperStatic(k, "valueOf")
+	if m == nil {
+		return ""
+	}
+	var cond, direct string
+	switch k {
+	case ast.Int:
+		cond, direct = "%s >= -128 && 128 > %s", "ty_box_int(%s)"
+	case ast.Long:
+		cond, direct = "%s >= -128 && 128 > %s", "ty_box_long(%s)"
+	case ast.Short:
+		cond, direct = "%s >= -128 && 128 > %s", "ty_box_short(%s)"
+	case ast.Char:
+		cond, direct = "128 > %s", "ty_box_char(%s)"
+	case ast.Float:
+		direct = "ty_box_float(%s)"
+	case ast.Double:
+		direct = "ty_box_double(%s)"
+	default: // boolean, byte: every value is a cached singleton
+		return e.wrapperCall(m, v)
+	}
+	t := e.tmpName()
+	ct := e.ctype(&ast.PrimType{Kind: k})
+	decl := ct + " " + t + " = (" + ct + ")(" + v + "); "
+	init := e.clinitCall(m.Owner)
+	if cond == "" {
+		return "({ " + decl + init + "(void*)(" + strings.Replace(direct, "%s", t, 1) + "); })"
+	}
+	return "({ " + decl + init + "(void*)(((" + strings.ReplaceAll(cond, "%s", t) + ") ? (void*)" +
+		e.cfunc(m) + "(" + t + ") : " + strings.Replace(direct, "%s", t, 1) + ")); })"
 }
 
 // wrapperStatic is the static method of a primitive's wrapper class that takes
@@ -1525,7 +1568,7 @@ func (e *Emitter) boxedUpdate(v *ast.Unary, k ast.PrimKind, xt ast.Type) string 
 		}
 		value = "(" + e.ctype(promoted) + ")((" + ut + ")(" + read + ")" + step + ")"
 	}
-	back := e.wrapperCall(e.wrapperStatic(k, "valueOf"), "("+e.ctype(&ast.PrimType{Kind: k})+")("+value+")")
+	back := e.boxedValue(k, "("+e.ctype(&ast.PrimType{Kind: k})+")("+value+")")
 	if v.Postfix {
 		old := e.tmpName()
 		return "({ " + decl + e.ctype(xt) + " " + old + " = " + ref + "; " +
@@ -1574,7 +1617,7 @@ func (e *Emitter) assignBoxed(v *ast.Assign, lv, read string, k ast.PrimKind) st
 	// (JLS 15.7.1): an unsequenced read beside that operand is undefined in C.
 	n := e.tmpName()
 	value := e.compoundOp(v, n, ot)
-	back := e.wrapperCall(e.wrapperStatic(k, "valueOf"), "("+e.ctype(own)+")("+value+")")
+	back := e.boxedValue(k, "("+e.ctype(own)+")("+value+")")
 	return "({ " + e.ctype(own) + " " + n + " = " + e.unboxCall(read, xt, own, nil) + "; " +
 		lv + " = " + back + "; })"
 }

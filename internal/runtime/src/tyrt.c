@@ -3256,7 +3256,10 @@ void ty_throw(void *e) {
     while (ty_self->wrap_chain && ty_self->wrap_chain->below == ty_cur_catch) {
       char *fp = (char *)__builtin_frame_address(0);
       ty_self->wrap_chain = ty_self->wrap_chain->prev;
-      if (!ty_stack_limit || (uintptr_t)fp - (uintptr_t)ty_stack_limit >= 262144) {
+      /* The reserve must fit inside the usable stack, not equal the margin:
+         a virtual thread's usable stack is one margin wide (512 KB total),
+         so a 256 KB reserve would disable wrapping there entirely. */
+      if (!ty_stack_limit || (uintptr_t)fp - (uintptr_t)ty_stack_limit >= 65536) {
         TY_ROOT_PUSH(e);
         tyobj *ite = (tyobj *)ty_make_ex(TY_INVOCATION, NULL);
         ((void **)((char *)ite + sizeof(tyobj)))[1] = e;
@@ -4972,10 +4975,17 @@ void *ty_arr_ref(tyarr *a, int64_t i) { return *(void **)ty_arr_slot_ref(a, i); 
 
 /* ------------------------------------------------------------------ boxing */
 
+/* A box's whole state is its class word and its one payload word, both
+   written below before anything else runs, and no wrapper class has a
+   reference field a collection could trace through the unwritten payload
+   in between -- the ty_alloc_nz contract in tyrt.h, which is why the
+   zeroing store the fast path would otherwise make is skipped. The
+   padding a narrower payload leaves is never read: unboxing and the
+   reflection path read exactly the payload width. */
 #define DEFBOX(NAME, IDX, CT, JT, CONV)                                     \
   typedef struct NAME##Box { tyobj obj; JT v; } NAME##Box;             \
   void *ty_box_##NAME(JT v) {                                          \
-    NAME##Box *b = (NAME##Box *)ty_alloc(sizeof(NAME##Box));           \
+    NAME##Box *b = (NAME##Box *)ty_alloc_nz(sizeof(NAME##Box));        \
     b->obj.cls = TY_BOX[IDX];                                          \
     b->v = v;                                                          \
     return b;                                                          \
@@ -4993,7 +5003,7 @@ DEFBOX(char, 4, tychar, uint16_t, )
 DEFBOX(bool, 1, tybool, int32_t, )
 
 void *ty_box_double(double v) {
-  tydoublebox *b = (tydoublebox *)ty_alloc(sizeof(tydoublebox));
+  tydoublebox *b = (tydoublebox *)ty_alloc_nz(sizeof(tydoublebox));
   b->obj.cls = TY_BOX[8];
   b->v = v;
   return b;
@@ -5003,7 +5013,7 @@ double ty_unbox_double(void *o) {
   return ((tydoublebox *)o)->v;
 }
 void *ty_box_float(float v) {
-  tyfloatbox *b = (tyfloatbox *)ty_alloc(sizeof(tyfloatbox));
+  tyfloatbox *b = (tyfloatbox *)ty_alloc_nz(sizeof(tyfloatbox));
   b->obj.cls = TY_BOX[7];
   b->v = v;
   return b;
