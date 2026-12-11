@@ -48,7 +48,7 @@ jobs:
   # job and reports first.
   gate:
     name: the suite, both C compilers, and the JDK differential
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
@@ -82,7 +82,7 @@ jobs:
         # itself, which is why the loop is here and not in a flag.
         run: |
           for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y clang gcc; then
+            if sudo apt-get update && sudo apt-get install -y clang gcc libngtcp2-crypto-ossl0; then
               exit 0
             fi
             echo "apt failed (attempt $attempt of 3); retrying in $((attempt * 15))s"
@@ -116,7 +116,7 @@ jobs:
   # the expectations are already the JDK's output.
   java-compat:
     name: the unmodified-Java corpus
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
@@ -149,7 +149,7 @@ jobs:
   # script's default, so adding a cell here is the only place it is named.
   matrix:
     name: back-end matrix, ${{ matrix.cell }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     # Deliberately not `needs: gate`: the whole reason these are separate jobs
     # is that they run at the same time. A red gate still stops `publish`.
     timeout-minutes: 120
@@ -177,7 +177,7 @@ jobs:
           cache: false
 
       - name: the C compilers the cells build with
-        run: sudo apt-get update && sudo apt-get install -y clang gcc
+        run: sudo apt-get update && sudo apt-get install -y clang gcc libngtcp2-crypto-ossl0
 
       - name: this cell
         env:
@@ -206,7 +206,7 @@ jobs:
   # into "no divergence".
   matrix-report:
     name: the back-end matrix, merged
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: matrix
     timeout-minutes: 30
     env:
@@ -249,7 +249,7 @@ jobs:
   # targets it can emit for -- README.md has that table.
   publish:
     name: build and attach the binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     needs: [gate, java-compat, matrix-report]
     timeout-minutes: 30
     env:
