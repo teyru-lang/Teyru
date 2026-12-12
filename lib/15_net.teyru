@@ -738,7 +738,7 @@ class Socket extends Object implements AutoCloseable {
     if (b == null) {
       throw new NullPointerException("buffer")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
   }
@@ -821,12 +821,7 @@ class SocketInputStream extends InputStream {
   // array, so a server that reads request bodies by the kilobyte does not pay
   // for the line buffer it is not using.
   public int read(byte[] b, int off, int len) {
-    if (b == null) {
-      throw new NullPointerException("buffer")
-    }
-    if (off < 0 || len < 0 || off + len > b.length) {
-      throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
-    }
+    Socket.checkBytes(b, off, len)
     if (len == 0) {
       return 0
     }

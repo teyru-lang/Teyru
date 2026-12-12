@@ -2931,11 +2931,26 @@ func (ctx *methodCtx) pickOverload(recv *ast.ClassType, cands []*ast.Method, arg
 		if ctx.deferredInFlight(a) {
 			continue
 		}
-		var want ast.Type
+		var target ast.Type
 		if only != nil && i < len(only.Params) && !only.Varargs {
-			want = ctx.c.subst(only.Params[i], ctx.c.recvBind(recv, only))
+			bind := ctx.c.recvBind(recv, only)
+			// A nested call must see the type fixed by earlier arguments, not
+			// an unrelated open variable from the enclosing method.
+			if _, nested := a.(*ast.Call); nested && len(only.TypeParams) != 0 {
+				for j, tv := range only.TypeParams {
+					bind[tv] = nil
+					if len(ctx.pendingTypeArgs) == len(only.TypeParams) {
+						bind[tv] = ctx.pendingTypeArgs[j]
+					}
+				}
+				ctx.c.inferTypeArg(only.Result, want, bind)
+				for j, prev := range args[:i] {
+					ctx.c.inferTypeArg(only.Params[j], prev.GetType(), bind)
+				}
+			}
+			target = ctx.c.subst(only.Params[i], bind)
 		}
-		ctx.checkDeferred(a, want)
+		ctx.checkDeferred(a, target)
 	}
 	best := ovScore{total: 1 << 30}
 	for phase := phaseStrict; phase <= phaseVarargs; phase++ {
@@ -4584,6 +4599,8 @@ func (ctx *methodCtx) checkLambda(lam *ast.Lambda, want ast.Type) {
 	cl.File = ctx.cl.File
 	cl.Resolved = true
 	cl.Laidout = false
+	// Synthetic classes bypass header resolution but still inherit Object's slots.
+	cl.Super = c.objType
 	cl.Ifaces = []*ast.ClassType{ct}
 	cl.LocalOwner = ctx.m
 	cl.Lambda = lam

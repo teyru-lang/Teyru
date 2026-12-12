@@ -421,7 +421,7 @@ class FJRunnableTask extends ForkJoinTask<Void> {
    travels in a ThreadLocal, so fork() finds the calling worker's own
    deque and join-helping finds it too, without asking the thread for a
    name. Fields carry the fj prefix so no subclass field can hide them. */
-class FJWorkerState {
+class FJWorkerState implements Runnable {
   ForkJoinPool fjPool
   int fjIndex
   ArrayDeque<ForkJoinTask<?>> fjDeque = new ArrayDeque<ForkJoinTask<?>>()
@@ -429,6 +429,10 @@ class FJWorkerState {
   FJWorkerState(ForkJoinPool fjPool, int fjIndex) {
     this.fjPool = fjPool
     this.fjIndex = fjIndex
+  }
+
+  public void run() {
+    fjPool.runWorker(this)
   }
 }
 
@@ -521,27 +525,23 @@ class ForkJoinPool implements Executor {
      fork() it makes lands back on its own deque. */
   private void startWorker(int fjIndex) {
     this.workers = this.workers + 1
-    final ForkJoinPool self = this
-    final FJWorkerState fjState = this.fjWorkers[fjIndex]
-    Runnable body = new Runnable() {
-      public void run() {
-        ForkJoinPool.fjCurrentWorker.set(fjState)
-        while (true) {
-          ForkJoinTask<?> task = self.claim(fjState)
-          if (task == null) {
-            return
-          }
-          /* execTask keeps the task's throwable for its joiners, so a
-             worker never dies of a task it ran. */
-          task.execTask()
-        }
-      }
-    }
-    Thread t = new Thread(body, "ForkJoinPool-" + this.workers)
+    Thread t = new Thread(this.fjWorkers[fjIndex], "ForkJoinPool-" + this.workers)
     if (this.daemonWorkers) {
       t.setDaemon(true)
     }
     t.start()
+  }
+
+  void runWorker(FJWorkerState fjState) {
+    ForkJoinPool.fjCurrentWorker.set(fjState)
+    while (true) {
+      ForkJoinTask<?> task = claim(fjState)
+      if (task == null) {
+        return
+      }
+      // execTask records exceptions for the joiner without killing the worker.
+      task.execTask()
+    }
   }
 
   /* Take the next task for a worker: its own tail first, then steal from

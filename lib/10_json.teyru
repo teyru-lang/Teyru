@@ -62,8 +62,7 @@ package teyru
    that catches IllegalArgumentException (NumberFormatException's parent) keeps
    working, one that names NumberFormatException does not compile. */
 class JsonParseException extends RuntimeException {
-  public JsonParseException() {
-  }
+  public JsonParseException() {}
 
   public JsonParseException(String message) {
     super(message)
@@ -75,8 +74,7 @@ class JsonParseException extends RuntimeException {
 }
 
 class JsonSyntaxException extends JsonParseException {
-  public JsonSyntaxException() {
-  }
+  public JsonSyntaxException() {}
 
   public JsonSyntaxException(String message) {
     super(message)
@@ -625,7 +623,9 @@ class JsonArray extends JsonElement implements Iterable<JsonElement> {
   }
 
   public void addAll(JsonArray array) {
-    for (int i = 0 : i < array.size() : i++) {
+    // Self-add must stop at the original size.
+    int n = array.size()
+    for (int i = 0 : i < n : i++) {
       elements.add(array.get(i))
     }
   }
@@ -872,7 +872,7 @@ class JsonPrimitive extends JsonElement {
     if (o == this) {
       return true
     }
-    if (o == null || !(o instanceof JsonPrimitive)) {
+    if (o == null ||!(o instanceof JsonPrimitive)) {
       return false
     }
     JsonPrimitive other = (JsonPrimitive) o
@@ -1001,8 +1001,7 @@ class JsonNull extends JsonElement {
     return value != null ? value : JsonNull.INSTANCE
   }
 
-  public JsonNull() {
-  }
+  public JsonNull() {}
 
   public JsonElement deepCopy() {
     return INSTANCE
@@ -1047,7 +1046,7 @@ class JsonNumbers {
     if (i >= n) {
       return false
     }
-    for ( : i < n : i++) {
+    for (: i < n : i++) {
       if (!isDigit((int) s.charAt(i))) {
         return false
       }
@@ -1690,7 +1689,7 @@ class JsonReader {
   // value at the document level. It is what a loop over a container asks.
   public boolean hasNext() {
     String t = peek()
-    return !t.equals(END_ARRAY) && !t.equals(END_OBJECT) && !t.equals(END_DOCUMENT)
+    return !t.equals(END_ARRAY) &&!t.equals(END_OBJECT) &&!t.equals(END_DOCUMENT)
   }
 
   public void beginObject() {
@@ -1729,7 +1728,7 @@ class JsonReader {
   // carries without a second spelling of the call.
   public String nextString() {
     String t = peek()
-    if (!t.equals(STRING) && !t.equals(NUMBER)) {
+    if (!t.equals(STRING) &&!t.equals(NUMBER)) {
       throw new IllegalStateException("expected a string but was " + t)
     }
     peeked = null
@@ -1819,7 +1818,7 @@ class JsonReader {
     if (!t.equals(NUMBER)) {
       throw new IllegalStateException("expected a " + want + " but was " + t)
     }
-    if (whole && !JsonNumbers.isIntegerText(tokenText)) {
+    if (whole &&!JsonNumbers.isIntegerText(tokenText)) {
       throw new IllegalStateException("expected a whole number but was " + tokenText)
     }
     peeked = null
@@ -2263,7 +2262,7 @@ class JsonReader {
     }
     if (pos < src.length() && src.charAt(pos) == '.') {
       pos++
-      if (pos >= src.length() || !JsonNumbers.isDigit((int) src.charAt(pos))) {
+      if (pos >= src.length() ||!JsonNumbers.isDigit((int) src.charAt(pos))) {
         throw error("expected a digit after '.'")
       }
       while (pos < src.length() && JsonNumbers.isDigit((int) src.charAt(pos))) {
@@ -2275,7 +2274,7 @@ class JsonReader {
       if (pos < src.length() && (src.charAt(pos) == '+' || src.charAt(pos) == '-')) {
         pos++
       }
-      if (pos >= src.length() || !JsonNumbers.isDigit((int) src.charAt(pos))) {
+      if (pos >= src.length() ||!JsonNumbers.isDigit((int) src.charAt(pos))) {
         throw error("expected a digit in the exponent")
       }
       while (pos < src.length() && JsonNumbers.isDigit((int) src.charAt(pos))) {
@@ -2446,7 +2445,7 @@ class JsonReader {
   }
 
   private void expect(String literal) {
-    if (pos + literal.length() > src.length() || !src.substring(pos, pos + literal.length()).equals(literal)) {
+    if (pos + literal.length() > src.length() ||!src.substring(pos, pos + literal.length()).equals(literal)) {
       throw error("expected '" + literal + "'")
     }
     pos += literal.length()
@@ -2478,7 +2477,7 @@ class JsonReader {
         }
         if (second == '*') {
           pos += 2
-          while (pos + 1 < src.length() && !(src.charAt(pos) == '*' && src.charAt(pos + 1) == '/')) {
+          while (pos + 1 < src.length() &&!(src.charAt(pos) == '*' && src.charAt(pos + 1) == '/')) {
             pos++
           }
           if (pos + 1 >= src.length()) {
@@ -2525,12 +2524,12 @@ class JsonParser {
    are not letters ("_name" becomes "_Name", not "Name"). */
 enum FieldNamingPolicy {
   IDENTITY,
-  UPPER_CAMEL_CASE,
-  UPPER_CAMEL_CASE_WITH_SPACES,
-  LOWER_CASE_WITH_UNDERSCORES,
-  LOWER_CASE_WITH_DASHES:
+    UPPER_CAMEL_CASE,
+    UPPER_CAMEL_CASE_WITH_SPACES,
+    LOWER_CASE_WITH_UNDERSCORES,
+    LOWER_CASE_WITH_DASHES:
 
-  public String translateName(String name) {
+    public String translateName(String name) {
     if (this == UPPER_CAMEL_CASE) {
       return upperCaseFirstLetter(name)
     }
@@ -2804,7 +2803,6 @@ class Gson {
   }
 
   // ---- writing ----------------------------------------------------------
-
   public String toJson(JsonElement jsonElement) {
     StringBuilder sb = new StringBuilder()
     toJson(jsonElement, sb)
@@ -2876,23 +2874,23 @@ class Gson {
      The type parameter is Gson's own spelling -- `Person p = gson.fromJson(s,
      Person.class)` -- and the cast it saves the caller is the one the compiler
      writes here. */
-  public <T> T fromJson(String json, Class type) {
+  public < T > T fromJson(String json, Class type) {
     if (json == null || json.length() == 0) {
       return null
     }
     // the witness is written out: this language infers less than javac does, and
     // a value returned as the method's own type parameter is not enough to
     // resolve readFrom's
-    return JsonBinding.<T>readFrom(json, type, this)
+    return JsonBinding.<T> readFrom(json, type, this)
   }
 
   /* Gson's fromJson(JsonElement, Class), for a document that has already been
      read -- from a tree an adapter was handed, or one built by hand. */
-  public <T> T fromJson(JsonElement json, Class type) {
+  public < T > T fromJson(JsonElement json, Class type) {
     if (json == null || json.isJsonNull()) {
       return null
     }
-    return JsonBinding.<T>read(json, type, this)
+    return JsonBinding.<T> read(json, type, this)
   }
 
   // ---- builder ---------------------------------------------------------
@@ -2955,7 +2953,7 @@ class GsonBuilder {
      that is static or transient is then only excluded when the call names it,
      so `excludeFieldsWithModifiers()` with no arguments binds everything that
      is not synthetic. */
-  public GsonBuilder excludeFieldsWithModifiers(int... modifiers) {
+  public GsonBuilder excludeFieldsWithModifiers(int...modifiers) {
     int mask = 0
     for (int i = 0 : i < modifiers.length : i++) {
       mask = mask | modifiers[i]
@@ -3006,7 +3004,7 @@ class GsonBuilder {
     if (adapter == null) {
       throw new NullPointerException("adapter must not be null")
     }
-    if (!(adapter instanceof JsonSerializer) && !(adapter instanceof JsonDeserializer)) {
+    if (!(adapter instanceof JsonSerializer) &&!(adapter instanceof JsonDeserializer)) {
       throw new IllegalArgumentException(adapter.getClass().getName() +
         " is not a JsonSerializer or a JsonDeserializer")
     }

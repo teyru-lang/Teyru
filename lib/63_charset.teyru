@@ -272,7 +272,7 @@ class StandardCharsets {
     if (cs == null) {
       throw new NullPointerException()
     }
-    if (offset < 0 || length < 0 || offset + length > bytes.length) {
+    if (offset < 0 || length < 0 || offset > bytes.length - length) {
       throw new IndexOutOfBoundsException()
     }
     int kind = kindOf(cs)

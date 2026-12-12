@@ -19,8 +19,7 @@ interface BiConsumer<T, U> {
 }
 
 class Objects {
-  private Objects() {
-  }
+  private Objects() {}
 
   public static boolean equals(Object a, Object b) {
     return a == b || (a != null && a.equals(b))
@@ -30,7 +29,7 @@ class Objects {
     return o != null ? o.hashCode() : 0
   }
 
-  public static int hash(Object... values) {
+  public static int hash(Object...values) {
     return Arrays.hashCode(values)
   }
 
@@ -42,18 +41,18 @@ class Objects {
     return o != null ? o.toString() : nullDefault
   }
 
-  public static <T> int compare(T a, T b, Comparator<T> c) {
+  public static < T > int compare(T a, T b, Comparator<T> c) {
     return a == b ? 0 : c.compare(a, b)
   }
 
-  public static <T> T requireNonNull(T obj) {
+  public static < T > T requireNonNull(T obj) {
     if (obj == null) {
       throw new NullPointerException()
     }
     return obj
   }
 
-  public static <T> T requireNonNull(T obj, String message) {
+  public static < T > T requireNonNull(T obj, String message) {
     if (obj == null) {
       throw new NullPointerException(message)
     }
@@ -68,7 +67,7 @@ class Objects {
     return obj != null
   }
 
-  public static <T> T requireNonNullElse(T obj, T defaultObj) {
+  public static < T > T requireNonNullElse(T obj, T defaultObj) {
     if (obj != null) {
       return obj
     }
@@ -78,7 +77,7 @@ class Objects {
     return defaultObj
   }
 
-  public static <T> T requireNonNullElseGet(T obj, Supplier<T> supplier) {
+  public static < T > T requireNonNullElseGet(T obj, Supplier<T> supplier) {
     if (obj != null) {
       return obj
     }
@@ -161,19 +160,19 @@ class Optional<T> {
     this.value = value
   }
 
-  public static <T> Optional<T> empty() {
+  public static < T > Optional<T> empty() {
     return (Optional<T>) EMPTY
   }
 
-  public static <T> Optional<T> of(T value) {
+  public static < T > Optional<T> of(T value) {
     return new Optional<T>(requireNonNull(value))
   }
 
-  public static <T> Optional<T> ofNullable(T value) {
-    return value == null ? Optional.<T>empty() : new Optional<T>(value)
+  public static < T > Optional<T> ofNullable(T value) {
+    return value == null ? Optional.<T> empty() : new Optional<T>(value)
   }
 
-  private static <T> T requireNonNull(T v) {
+  private static < T > T requireNonNull(T v) {
     if (v == null) {
       throw new NullPointerException()
     }
@@ -213,19 +212,19 @@ class Optional<T> {
     if (value == null) {
       return this
     }
-    return predicate.test(value) ? this : Optional.<T>empty()
+    return predicate.test(value) ? this : Optional.<T> empty()
   }
 
-  public <U> Optional<U> map(Function<T, U> mapper) {
+  public < U > Optional<U> map(Function<T, U> mapper) {
     if (value == null) {
-      return Optional.<U>empty()
+      return Optional.<U> empty()
     }
-    return Optional.<U>ofNullable(mapper.apply(value))
+    return Optional.<U> ofNullable(mapper.apply(value))
   }
 
-  public <U> Optional<U> flatMap(Function<T, Optional<U>> mapper) {
+  public < U > Optional<U> flatMap(Function<T, Optional<U>> mapper) {
     if (value == null) {
-      return Optional.<U>empty()
+      return Optional.<U> empty()
     }
     return (Optional<U>) requireNonNull(mapper.apply(value))
   }
@@ -252,7 +251,7 @@ class Optional<T> {
     return value
   }
 
-  public <X extends Throwable> T orElseThrow(Supplier<X> supplier) {
+  public < X extends Throwable > T orElseThrow(Supplier<X> supplier) {
     if (value != null) {
       return value
     }
@@ -326,10 +325,10 @@ class StringJoiner {
 
   public StringJoiner merge(StringJoiner other) {
     if (other.started) {
+      // Capture before prepare appends a delimiter to a self-merge.
+      String contents = other.sb.toString()
       prepare()
-      // the other joiner's own prefix and suffix are dropped: only its
-      // elements join this one, which is Java's documented behaviour
-      sb.append(other.sb.toString())
+      sb.append(contents)
     }
     return this
   }

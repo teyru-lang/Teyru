@@ -283,9 +283,21 @@ class MapValues<K, V> implements List<V>, Collection<V> {
   }
 
   public boolean retainAll(Collection<?> c) {
+    return filterValues(c, true)
+  }
+
+  public boolean removeAll(Collection<?> c) {
+    return filterValues(c, false)
+  }
+
+  // Match every key before mutating: values may repeat and c can alias this map.
+  private boolean filterValues(Collection<?> c, boolean retain) {
+    if (c == null) {
+      throw new NullPointerException()
+    }
     List<K> victims = new ArrayList<K>()
     for (Map.Entry<K, V> e : entries) {
-      if (!c.contains(e.getValue())) {
+      if (c.contains(e.getValue()) != retain) {
         victims.add(e.getKey())
       }
     }
@@ -294,22 +306,6 @@ class MapValues<K, V> implements List<V>, Collection<V> {
     }
     for (K k : victims) {
       map.remove(k)
-    }
-    return true
-  }
-
-  public boolean removeAll(Collection<?> c) {
-    boolean changed = false
-    for (V v : this) {
-      if (c.contains(v)) {
-        changed = true
-      }
-    }
-    if (!changed) {
-      return false
-    }
-    for (Object o : c) {
-      remove(o)
     }
     return true
   }
@@ -477,7 +473,7 @@ class HashMapEntrySet<K, V> implements Set<Map.Entry<K, V>>, Collection<Map.Entr
     }
     Map.Entry<K, V> e = (Map.Entry<K, V>) o
     HashEntry<K, V> found = map.findEntry(e.getKey())
-    if (found == null || !Objects.equals(found.value, e.getValue())) {
+    if (found == null ||!Objects.equals(found.value, e.getValue())) {
       return false
     }
     map.removeEntry(found)
@@ -785,7 +781,6 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
   }
 
   // ---------------------------------------------------------------- the tree
-
   int compare(K a, K b) {
     if (comparator != null) {
       return comparator.compare(a, b)
@@ -986,26 +981,25 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
   }
 
   // ------------------------------------------------------------- balancing
-
-  private static <K, V> boolean redOf(TreeMapEntry<K, V> p) {
+  private static < K, V > boolean redOf(TreeMapEntry<K, V> p) {
     return p != null && p.red
   }
 
-  private static <K, V> void setRed(TreeMapEntry<K, V> p, boolean v) {
+  private static < K, V > void setRed(TreeMapEntry<K, V> p, boolean v) {
     if (p != null) {
       p.red = v
     }
   }
 
-  private static <K, V> TreeMapEntry<K, V> parentOf(TreeMapEntry<K, V> p) {
+  private static < K, V > TreeMapEntry<K, V> parentOf(TreeMapEntry<K, V> p) {
     return p == null ? null : p.parent
   }
 
-  private static <K, V> TreeMapEntry<K, V> leftOf(TreeMapEntry<K, V> p) {
+  private static < K, V > TreeMapEntry<K, V> leftOf(TreeMapEntry<K, V> p) {
     return p == null ? null : p.left
   }
 
-  private static <K, V> TreeMapEntry<K, V> rightOf(TreeMapEntry<K, V> p) {
+  private static < K, V > TreeMapEntry<K, V> rightOf(TreeMapEntry<K, V> p) {
     return p == null ? null : p.right
   }
 
@@ -1092,7 +1086,7 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
   }
 
   private void fixAfterDeletion(TreeMapEntry<K, V> x) {
-    while (x != root && !redOf(x)) {
+    while (x != root &&!redOf(x)) {
       if (x == leftOf(parentOf(x))) {
         TreeMapEntry<K, V> sib = rightOf(parentOf(x))
         if (redOf(sib)) {
@@ -1101,7 +1095,7 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
           rotateLeft(parentOf(x))
           sib = rightOf(parentOf(x))
         }
-        if (!redOf(leftOf(sib)) && !redOf(rightOf(sib))) {
+        if (!redOf(leftOf(sib)) &&!redOf(rightOf(sib))) {
           setRed(sib, true)
           x = parentOf(x)
         } else {
@@ -1125,7 +1119,7 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
           rotateRight(parentOf(x))
           sib = leftOf(parentOf(x))
         }
-        if (!redOf(rightOf(sib)) && !redOf(leftOf(sib))) {
+        if (!redOf(rightOf(sib)) &&!redOf(leftOf(sib))) {
           setRed(sib, true)
           x = parentOf(x)
         } else {
@@ -1192,7 +1186,6 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
   }
 
   // ------------------------------------------------------------ the Map API
-
   public int size() {
     return count
   }
@@ -1357,7 +1350,6 @@ class TreeMap<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V> {
   }
 
   // ------------------------------------------------------------------ views
-
   public Set<K> keySet() {
     return new TreeKeySet<K, V>(this)
   }
@@ -1456,7 +1448,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
       return false
     }
     int c = map.compare(key, fromKey)
-    return c < 0 || (c == 0 && !fromInclusive)
+    return c < 0 || (c == 0 &&!fromInclusive)
   }
 
   boolean tooHigh(K key) {
@@ -1464,11 +1456,11 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
       return false
     }
     int c = map.compare(key, toKey)
-    return c > 0 || (c == 0 && !toInclusive)
+    return c > 0 || (c == 0 &&!toInclusive)
   }
 
   boolean inRange(K key) {
-    return !tooLow(key) && !tooHigh(key)
+    return !tooLow(key) &&!tooHigh(key)
   }
 
   TreeMapEntry<K, V> lowestNode() {
@@ -1503,7 +1495,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public boolean isEmpty() {
     TreeMapEntry<K, V> e = lowestNode()
-    return e == null || !inRange(e.key)
+    return e == null ||!inRange(e.key)
   }
 
   public boolean containsKey(Object key) {
@@ -1561,7 +1553,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public K firstKey() {
     TreeMapEntry<K, V> p = lowestNode()
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       throw new NoSuchElementException("map is empty")
     }
     return p.key
@@ -1569,7 +1561,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public K lastKey() {
     TreeMapEntry<K, V> p = highestNode()
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       throw new NoSuchElementException("map is empty")
     }
     return p.key
@@ -1577,19 +1569,19 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public Map.Entry<K, V> firstEntry() {
     TreeMapEntry<K, V> p = lowestNode()
-    return (p == null || !inRange(p.key)) ? null : p
+    return (p == null ||!inRange(p.key)) ? null : p
   }
 
   public Map.Entry<K, V> lastEntry() {
     TreeMapEntry<K, V> p = highestNode()
-    return (p == null || !inRange(p.key)) ? null : p
+    return (p == null ||!inRange(p.key)) ? null : p
   }
 
   // the views clamp to the range: asking a sub-map for the ceiling of a key
   // below it gives the sub-map's first key, not the map's
   public Map.Entry<K, V> lowerEntry(K key) {
     TreeMapEntry<K, V> p = tooHigh(key) ? highestNode() : map.lowerNode(key)
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       return null
     }
     return p
@@ -1602,7 +1594,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public Map.Entry<K, V> floorEntry(K key) {
     TreeMapEntry<K, V> p = tooHigh(key) ? highestNode() : map.floorNode(key)
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       return null
     }
     return p
@@ -1615,7 +1607,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public Map.Entry<K, V> ceilingEntry(K key) {
     TreeMapEntry<K, V> p = tooLow(key) ? lowestNode() : map.ceilingNode(key)
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       return null
     }
     return p
@@ -1628,7 +1620,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public Map.Entry<K, V> higherEntry(K key) {
     TreeMapEntry<K, V> p = tooLow(key) ? lowestNode() : map.higherNode(key)
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       return null
     }
     return p
@@ -1641,7 +1633,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public Map.Entry<K, V> pollFirstEntry() {
     TreeMapEntry<K, V> p = lowestNode()
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       return null
     }
     // a detached copy: the node itself goes back into the tree, and removing
@@ -1653,7 +1645,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
 
   public Map.Entry<K, V> pollLastEntry() {
     TreeMapEntry<K, V> p = highestNode()
-    if (p == null || !inRange(p.key)) {
+    if (p == null ||!inRange(p.key)) {
       return null
     }
     SnapshotEntry<K, V> out = new SnapshotEntry<K, V>(p.key, p.value)
@@ -1662,7 +1654,7 @@ class TreeMapView<K, V> implements NavigableMap<K, V>, SortedMap<K, V>, Map<K, V
   }
 
   public NavigableMap<K, V> descendingMap() {
-    return new TreeMapView<K, V>(map, fromValid, fromKey, fromInclusive, toValid, toKey, toInclusive, !descending)
+    return new TreeMapView<K, V>(map, fromValid, fromKey, fromInclusive, toValid, toKey, toInclusive,!descending)
   }
 
   public NavigableSet<K> navigableKeySet() {
@@ -1813,7 +1805,7 @@ class TreeEntryIterator<K, V> implements Iterator<Map.Entry<K, V>> {
     }
     TreeMapEntry<K, V> e = next
     TreeMapEntry<K, V> n = descending ? map.predecessorNode(e) : map.successorNode(e)
-    if (n != null && view != null && !view.inRange(n.key)) {
+    if (n != null && view != null &&!view.inRange(n.key)) {
       n = null
     }
     next = n

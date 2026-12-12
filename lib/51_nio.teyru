@@ -217,14 +217,14 @@ class ByteBuffer {
   }
 
   public static ByteBuffer wrap(byte[] array, int offset, int length) {
-    if (offset < 0 || length < 0 || offset + length > array.length) {
-      throw new IndexOutOfBoundsException("offset=" + offset + " length=" + length + " array=" + array.length)
+    checkRange(array.length, offset, length)
+    return new ByteBuffer(array, offset, offset + length)
+  }
+
+  private static void checkRange(int size, int offset, int length) {
+    if (offset < 0 || length < 0 || offset > size - length) {
+      throw new IndexOutOfBoundsException("offset=" + offset + " length=" + length + " array=" + size)
     }
-    byte[] slice = new byte[length]
-    for (int i = 0 : i < length : i++) {
-      slice[i] = array[offset + i]
-    }
-    return new ByteBuffer(slice, 0, length)
   }
 
   public int capacity() {
@@ -277,40 +277,28 @@ class ByteBuffer {
     return 0
   }
 
-  private void need(int n) {
-    if (limit - position < n) {
-      throw new BufferUnderflowException("need " + n + " bytes, " + remaining() + " remaining")
+  private void requireRead(int n) {
+    if (remaining() < n) {
+      throw new BufferUnderflowException()
     }
   }
 
-  private byte[] take(int n) {
-    need(n)
-    byte[] out = new byte[n]
-    for (int i = 0 : i < n : i++) {
-      out[i] = buf[position + i]
+  private void requireWrite(int n) {
+    if (remaining() < n) {
+      throw new BufferOverflowException()
     }
-    position += n
-    return out
-  }
-
-  private byte[] putBytes(byte[] src, int off, int len) {
-    need(len)
-    for (int i = 0 : i < len : i++) {
-      buf[position + i] = src[off + i]
-    }
-    position += len
-    return null
   }
 
   public ByteBuffer put(byte b) {
-    need(1)
+    requireWrite(1)
     buf[position] = b
     position++
     return this
   }
 
   public byte get() {
-    return take(1)[0]
+    requireRead(1)
+    return buf[position++]
   }
 
   public ByteBuffer put(byte[] src) {
@@ -319,10 +307,9 @@ class ByteBuffer {
   }
 
   public ByteBuffer put(byte[] src, int off, int len) {
-    need(len)
-    for (int i = 0 : i < len : i++) {
-      buf[position + i] = src[off + i]
-    }
+    checkRange(src.length, off, len)
+    requireWrite(len)
+    System.arraycopy(src, off, buf, position, len)
     position += len
     return this
   }
@@ -332,10 +319,9 @@ class ByteBuffer {
   }
 
   public ByteBuffer get(byte[] dst, int off, int len) {
-    need(len)
-    for (int i = 0 : i < len : i++) {
-      dst[off + i] = buf[position + i]
-    }
+    checkRange(dst.length, off, len)
+    requireRead(len)
+    System.arraycopy(buf, position, dst, off, len)
     position += len
     return this
   }
@@ -346,71 +332,64 @@ class ByteBuffer {
      about it. */
   public int fillFrom(byte[] src, int off, int len) {
     int n = Math.min(len, remaining())
-    for (int i = 0 : i < n : i++) {
-      buf[position + i] = src[off + i]
-    }
-    position += n
+    put(src, off, n)
     return n
   }
 
-  public ByteBuffer putInt(int v) {
-    put((byte) (v >>> 24))
-    put((byte) (v >>> 16))
-    put((byte) (v >>> 8))
-    put((byte) v)
+  private ByteBuffer putBits(long value, int width) {
+    requireWrite(width)
+    for (int i = width - 1 : i >= 0 : i--) {
+      buf[position + i] = (byte) value
+      value >>>= 8
+    }
+    position += width
     return this
+  }
+
+  private long getBits(int width) {
+    requireRead(width)
+    long value = 0L
+    for (int i = 0 : i < width : i++) {
+      value = (value << 8) | (long) (buf[position + i] & 255)
+    }
+    position += width
+    return value
+  }
+
+  public ByteBuffer putInt(int v) {
+    return putBits(v, 4)
   }
 
   public int getInt() {
-    byte[] b = take(4)
-    return ((b[0] & 255) << 24) | ((b[1] & 255) << 16) | ((b[2] & 255) << 8) | (b[3] & 255)
+    return (int) getBits(4)
   }
 
   public ByteBuffer putLong(long v) {
-    put((byte) (v >>> 56))
-    put((byte) (v >>> 48))
-    put((byte) (v >>> 40))
-    put((byte) (v >>> 32))
-    put((byte) (v >>> 24))
-    put((byte) (v >>> 16))
-    put((byte) (v >>> 8))
-    put((byte) v)
-    return this
+    return putBits(v, 8)
   }
 
   public long getLong() {
-    byte[] b = take(8)
-    long v = 0L
-    for (int i = 0 : i < 8 : i++) {
-      v = (v << 8) | (long) (b[i] & 255)
-    }
-    return v
+    return getBits(8)
   }
 
   public ByteBuffer putShort(short v) {
-    put((byte) (v >>> 8))
-    put((byte) v)
-    return this
+    return putBits(v, 2)
   }
 
   public short getShort() {
-    byte[] b = take(2)
-    return (short) (((b[0] & 255) << 8) | (b[1] & 255))
+    return (short) getBits(2)
   }
 
   public ByteBuffer putChar(char v) {
-    put((byte) (v >>> 8))
-    put((byte) v)
-    return this
+    return putBits(v, 2)
   }
 
   public char getChar() {
-    byte[] b = take(2)
-    return (char) (((b[0] & 255) << 8) | (b[1] & 255))
+    return (char) getBits(2)
   }
 
   public ByteBuffer putDouble(double v) {
-    return putLong(Double.doubleToLongBits(v))
+    return putLong(Double.doubleToRawLongBits(v))
   }
 
   public double getDouble() {
@@ -418,18 +397,11 @@ class ByteBuffer {
   }
 
   public ByteBuffer putFloat(float v) {
-    int bits = Float.floatToIntBits(v)
-    put((byte) (bits >>> 24))
-    put((byte) (bits >>> 16))
-    put((byte) (bits >>> 8))
-    put((byte) bits)
-    return this
+    return putInt(Float.floatToRawIntBits(v))
   }
 
   public float getFloat() {
-    byte[] b = take(4)
-    int bits = ((b[0] & 255) << 24) | ((b[1] & 255) << 16) | ((b[2] & 255) << 8) | (b[3] & 255)
-    return Float.intBitsToFloat(bits)
+    return Float.intBitsToFloat(getInt())
   }
 
   /* The three that make a buffer loopable, exactly as Java defines them. */

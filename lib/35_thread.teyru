@@ -13,10 +13,8 @@ package teyru
 //   - Thread(Runnable), Thread(Runnable, String), Thread() and Thread(String);
 //   - start(), which creates the thread and runs run() on it. Calling run()
 //     directly runs it on the calling thread, as it does in Java; calling
-//     start() twice throws IllegalStateException (Java throws
-//     IllegalThreadStateException, and so does this after start());
-//   - join(), join(long) is not here -- join() waits for as long as the thread
-//     takes, and there is no form that gives up after a while;
+//     start() twice throws IllegalThreadStateException;
+//   - join() and join(long), with a timeout in milliseconds;
 //   - isAlive(), getId(), getName(), setName(String);
 //   - interrupt(), isInterrupted(), Thread.interrupted(). A thread asleep in
 //     Thread.sleep, Thread.join or Object.wait wakes with
@@ -44,10 +42,7 @@ package teyru
 //     UnsupportedOperationException rather than quietly running the work on a
 //     platform thread.
 //
-// Not implemented, and deliberately not declared: the thread priorities,
-// ThreadGroup, the uncaught exception handler (the runtime prints the same line
-// Java's default handler prints, and the thread ends), Thread.State, and the
-// constructors that take a ThreadGroup or a stack size.
+// ThreadGroup and constructors taking a ThreadGroup or stack size are absent.
 //
 // The one place this differs from Java in behaviour rather than in surface:
 // getId() is assigned when the Thread object is built and never changes, and the
@@ -214,31 +209,35 @@ class Thread implements Runnable {
 
   /* Run it. The thread that comes back is a real one: it allocates, it can take
      monitors, and the collector scans its stack like any other thread's. */
-  public void start() {
+  public synchronized void start() {
     if (this.started) {
-      throw new IllegalStateException("thread already started")
+      throw new IllegalThreadStateException()
     }
     this.started = true
-    final Thread self = this
-    Runnable body = new Runnable() {
-      public void run() {
-        try {
-          self.run()
-        } catch (Throwable thrown) {
-          /* The handler runs here; when there is none, the throw goes on and
-             the runtime prints Java's line, which is what Java's default
-             handler does. */
-          if (!Thread.dispatchUncaught(self, thrown)) {
-            throw thrown
-          }
-        }
-      }
-    }
+    Runnable body = new StartBody(this)
     if (this.virtual) {
       Thread.startVirtualBody0(this, body, this.tid, this.name)
       return
     }
     Thread.startBody0(this, body, this.tid, this.name, this.daemon)
+  }
+
+  private static class StartBody implements Runnable {
+    private final Thread owner
+
+    StartBody(Thread owner) {
+      this.owner = owner
+    }
+
+    public void run() {
+      try {
+        owner.run()
+      } catch (Throwable thrown) {
+        if (!Thread.dispatchUncaught(owner, thrown)) {
+          throw thrown
+        }
+      }
+    }
   }
 
   public void setUncaughtExceptionHandler(UncaughtExceptionHandler handler) {
@@ -292,11 +291,6 @@ class Thread implements Runnable {
     }
   }
 
-  /* Java's join(long): wait at most this many milliseconds. A duration of zero
-     or less means "wait until it finishes", which is Java's rule and is why the
-     zero case goes to join() rather than returning at once. An interrupt still
-     ends the wait with InterruptedException; a timeout simply returns, and
-     isAlive() is how the caller asks whether it finished. */
   /* Java's Thread.State, in Java's order and with Java's names. */
   public enum State {
     NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, TERMINATED
@@ -332,13 +326,21 @@ class Thread implements Runnable {
   }
 
   public void join(long millis) {
-    if (millis <= 0) {
+    if (millis < 0) {
+      throw new IllegalArgumentException("timeout value is negative")
+    }
+    if (millis == 0) {
       join()
       return
     }
-    if (Thread.joinTimeout0(this.tid, millis * 1000000L)) {
-      throw new InterruptedException()
-    }
+    // Bound each native deadline as well as the conversion to nanoseconds.
+    do {
+      long slice = Math.min(millis, (long) Integer.MAX_VALUE)
+      if (Thread.joinTimeout0(this.tid, slice * 1000000L)) {
+        throw new InterruptedException()
+      }
+      millis -= slice
+    } while (millis > 0 && isAlive())
   }
 
   public boolean isAlive() {

@@ -38,7 +38,6 @@ abstract class Number extends Object {
  * the JDK writes them, a native predicate followed by a native conversion, so
  * that the NumberFormatException they raise is the prelude's own class and not
  * one the runtime cannot name. */
-
 final class Byte extends Number implements Comparable<Byte> {
   /* Java's Byte.TYPE: the class byte.class denotes, so a program that writes one
      and a program that writes the other are holding the same object. */
@@ -637,14 +636,9 @@ final class Float extends Number implements Comparable<Float> {
   public String toString() {
     return String.valueOf(value)
   }
-  /* The integral narrowings go through long, which is the chain the runtime has
-     always used for a floating payload -- the six Number conversions were one
-     helper per target type, `(int64_t)` first for a float or a double. Java's
-     floating-to-integral narrowing saturates where C's is undefined, and that
-     pre-existing difference is not this file's to change: written this way, a
-     program that narrowed an out-of-range value prints what it printed before. */
+  /* JLS 5.1.3 saturates at int before narrowing to byte or short. */
   public int intValue() {
-    return (int) (long) value
+    return (int) value
   }
   public long longValue() {
     return (long) value
@@ -653,10 +647,10 @@ final class Float extends Number implements Comparable<Float> {
     return value
   }
   public byte byteValue() {
-    return (byte) (long) value
+    return (byte) intValue()
   }
   public short shortValue() {
-    return (short) (long) value
+    return (short) intValue()
   }
 }
 
@@ -746,10 +740,8 @@ final class Double extends Number implements Comparable<Double> {
   public String toString() {
     return String.valueOf(value)
   }
-  /* See Float: the integral narrowings go through long, the chain the runtime
-     has always used for a floating payload. */
   public int intValue() {
-    return (int) (long) value
+    return (int) value
   }
   public long longValue() {
     return (long) value
@@ -758,10 +750,10 @@ final class Double extends Number implements Comparable<Double> {
     return (float) value
   }
   public byte byteValue() {
-    return (byte) (long) value
+    return (byte) intValue()
   }
   public short shortValue() {
-    return (short) (long) value
+    return (short) intValue()
   }
 }
 
@@ -966,9 +958,9 @@ final class Character extends Object implements Comparable<Character> {
      and neither was declared. */
   public static char[] toChars(int codePoint) {
     if (isBmpCodePoint(codePoint)) {
-      return new char[] {(char) codePoint}
+      return new char[] {(char) codePoint }
     }
-    return new char[] {highSurrogate(codePoint), lowSurrogate(codePoint)}
+    return new char[] { highSurrogate(codePoint), lowSurrogate(codePoint) }
   }
   public static int toChars(int codePoint, char[] dst, int dstIndex) {
     if (isBmpCodePoint(codePoint)) {

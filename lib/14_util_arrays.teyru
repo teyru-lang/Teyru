@@ -24,13 +24,10 @@ package teyru
  * Java does not have -- see the note on deepEquals, it is a memory-safety
  * matter rather than an API preference.
  */
-
 class Arrays {
-  private Arrays() {
-  }
+  private Arrays() {}
 
   // ----------------------------------------------------------------- sorts
-
   public static void sort(int[] a) {
     int n = a.length
     int[] buf = new int[n]
@@ -231,7 +228,7 @@ class Arrays {
       } else if (j >= hi) {
         a[k] = buf[i]
         i++
-      } else if (buf[j] < buf[i]) {
+      } else if (Float.compare(buf[j], buf[i]) < 0) {
         a[k] = buf[j]
         j++
       } else {
@@ -266,7 +263,7 @@ class Arrays {
       } else if (j >= hi) {
         a[k] = buf[i]
         i++
-      } else if (buf[j] < buf[i]) {
+      } else if (Double.compare(buf[j], buf[i]) < 0) {
         a[k] = buf[j]
         j++
       } else {
@@ -288,7 +285,7 @@ class Arrays {
     mergeNatural(a, buf, 0, a.length)
   }
 
-  public static <T> void sort(T[] a, Comparator<? super T> c) {
+  public static < T > void sort(T[] a, Comparator<? super T> c) {
     if (a.length < 2) {
       return
     }
@@ -337,7 +334,7 @@ class Arrays {
     return x.compareTo(b)
   }
 
-  private static <T> void mergeObjects(Object[] a, Object[] buf, int lo, int hi, Comparator<T> c) {
+  private static < T > void mergeObjects(Object[] a, Object[] buf, int lo, int hi, Comparator<T> c) {
     if (hi - lo < 2) {
       return
     }
@@ -374,7 +371,7 @@ class Arrays {
   /* A null comparator means the natural ordering, as it does in Java. The
      dispatch is here rather than at the call site so that the comparator's
      type argument still comes from a variable, not from a null literal. */
-  private static <T> int compareObjects(Object a, Object b, Comparator<T> c) {
+  private static < T > int compareObjects(Object a, Object b, Comparator<T> c) {
     if (c == null) {
       return compareNatural(a, b)
     }
@@ -382,7 +379,6 @@ class Arrays {
   }
 
   // -------------------------------------------------------------- searches
-
   public static int binarySearch(int[] a, int key) {
     int lo = 0
     int hi = a.length - 1
@@ -473,10 +469,10 @@ class Arrays {
     int hi = a.length - 1
     while (lo <= hi) {
       int mid = (lo + hi) >>> 1
-      float v = a[mid]
-      if (v < key) {
+      int order = Float.compare(a[mid], key)
+      if (order < 0) {
         lo = mid + 1
-      } else if (v > key) {
+      } else if (order > 0) {
         hi = mid - 1
       } else {
         return mid
@@ -490,10 +486,10 @@ class Arrays {
     int hi = a.length - 1
     while (lo <= hi) {
       int mid = (lo + hi) >>> 1
-      double v = a[mid]
-      if (v < key) {
+      int order = Double.compare(a[mid], key)
+      if (order < 0) {
         lo = mid + 1
-      } else if (v > key) {
+      } else if (order > 0) {
         hi = mid - 1
       } else {
         return mid
@@ -519,7 +515,7 @@ class Arrays {
     return -(lo + 1)
   }
 
-  public static <T> int binarySearch(T[] a, T key, Comparator<T> c) {
+  public static < T > int binarySearch(T[] a, T key, Comparator<T> c) {
     int lo = 0
     int hi = a.length - 1
     while (lo <= hi) {
@@ -537,7 +533,6 @@ class Arrays {
   }
 
   // -------------------------------------------------------------- equality
-
   public static boolean equals(int[] a, int[] b) {
     if (a == b) {
       return true
@@ -640,7 +635,7 @@ class Arrays {
       return false
     }
     for (int i = 0 : i < a.length : i++) {
-      if (Float.valueOf(a[i]).hashCode() != Float.valueOf(b[i]).hashCode()) {
+      if (Float.floatToIntBits(a[i]) != Float.floatToIntBits(b[i])) {
         return false
       }
     }
@@ -655,7 +650,7 @@ class Arrays {
       return false
     }
     for (int i = 0 : i < a.length : i++) {
-      if (Double.valueOf(a[i]).hashCode() != Double.valueOf(b[i]).hashCode()) {
+      if (Double.doubleToLongBits(a[i]) != Double.doubleToLongBits(b[i])) {
         return false
       }
     }
@@ -839,7 +834,6 @@ class Arrays {
   }
 
   // ------------------------------------------------------------ hash codes
-
   public static int hashCode(int[] a) {
     if (a == null) {
       return 0
@@ -912,7 +906,7 @@ class Arrays {
     }
     int h = 1
     for (int i = 0 : i < a.length : i++) {
-      h = 31 * h + Float.valueOf(a[i]).hashCode()
+      h = 31 * h + Float.hashCode(a[i])
     }
     return h
   }
@@ -923,8 +917,7 @@ class Arrays {
     }
     int h = 1
     for (int i = 0 : i < a.length : i++) {
-      // Double.hashCode() is the int form of doubleToLongBits, already folded
-      h = 31 * h + Double.valueOf(a[i]).hashCode()
+      h = 31 * h + Double.hashCode(a[i])
     }
     return h
   }
@@ -941,7 +934,6 @@ class Arrays {
   }
 
   // ------------------------------------------------------------------ fill
-
   public static void fill(int[] a, int val) {
     for (int i = 0 : i < a.length : i++) {
       a[i] = val
@@ -997,7 +989,6 @@ class Arrays {
   }
 
   // --------------------------------------------------------------- copies
-
   public static int[] copyOf(int[] original, int newLength) {
     int[] out = new int[newLength]
     int n = original.length < newLength ? original.length : newLength
@@ -1075,7 +1066,7 @@ class Arrays {
      an Object[] at run time and no element check is made on store -- exactly
      the hole Java's own generic arrays have, and why an int[] can never be
      passed to this method. */
-  public static <T> T[] copyOf(T[] original, int newLength) {
+  public static < T > T[] copyOf(T[] original, int newLength) {
     Object[] out = new Object[newLength]
     int n = original.length < newLength ? original.length : newLength
     for (int i = 0 : i < n : i++) {
@@ -1156,7 +1147,7 @@ class Arrays {
     return out
   }
 
-  public static <T> T[] copyOfRange(T[] original, int from, int to) {
+  public static < T > T[] copyOfRange(T[] original, int from, int to) {
     checkRange(original.length, from, to)
     Object[] out = new Object[to - from]
     for (int i = from : i < to : i++) {
@@ -1176,7 +1167,6 @@ class Arrays {
   }
 
   // --------------------------------------------------------------- printing
-
   public static String toString(int[] a) {
     if (a == null) {
       return "null"
@@ -1463,7 +1453,7 @@ class Arrays {
   /* Java's asList: a fixed-size list backed by the array it was given, so
      `asList(a).set(0, x)` writes into a. Java's List.of is the copying one,
      and is not here. */
-  public static <T> List<T> asList(T... a) {
+  public static < T > List<T> asList(T...a) {
     return new ArrayAsList<T>(a)
   }
 }

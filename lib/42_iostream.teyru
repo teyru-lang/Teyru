@@ -50,8 +50,7 @@ package teyru
    for bytes that are not modified UTF-8. It extends IOException because it is
    raised by the same calls as an I/O failure and is handled the same way. */
 class UTFDataFormatException extends IOException {
-  public UTFDataFormatException() {
-  }
+  public UTFDataFormatException() {}
   public UTFDataFormatException(String message) {
     super(message)
   }
@@ -223,12 +222,6 @@ class ByteArrayInputStream extends InputStream implements Reader {
 
   // Java's contract: the next byte as 0..255, or -1 at the end.
   public int read() {
-    if (scanner != null) {
-      int held = scanner.take()
-      if (held != LineScanner.NONE) {
-        return held
-      }
-    }
     if (pos >= count) {
       return -1
     }
@@ -241,25 +234,15 @@ class ByteArrayInputStream extends InputStream implements Reader {
     if (b == null) {
       throw new NullPointerException("b")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
-    if (len == 0) {
-      return 0
-    }
-    int first = read()
-    if (first < 0) {
+    if (pos >= count) {
       return -1
     }
-    b[off] = (byte) first
-    int have = 1
-    /* Everything that is left, up to len. A byte array is not a socket: there is
-       no such thing as a short read here that is not the end of the stream. */
-    while (have < len && pos < count) {
-      b[off + have] = buf[pos]
-      pos++
-      have++
-    }
+    int have = Math.min(len, count - pos)
+    System.arraycopy(buf, pos, b, off, have)
+    pos += have
     return have
   }
 
@@ -273,7 +256,12 @@ class ByteArrayInputStream extends InputStream implements Reader {
     if (scanner == null) {
       scanner = new LineScanner(this)
     }
-    return scanner.readLine()
+    String line = scanner.readLine()
+    // Return CR lookahead to the array so mark, skip and available agree.
+    if (scanner.take() != LineScanner.NONE) {
+      pos--
+    }
+    return line
   }
 
   public long skip(long n) {
@@ -304,8 +292,7 @@ class ByteArrayInputStream extends InputStream implements Reader {
 
   /* Nothing to release, as in Java: closing an array stream does not stop it
      from being read, and readln() after a close is still a line. */
-  public void close() {
-  }
+  public void close() {}
 }
 
 /* java.io.ByteArrayOutputStream: the writer half, a byte[] that grows.
@@ -367,7 +354,7 @@ class ByteArrayOutputStream extends Object implements OutputStream, Writer {
     if (b == null) {
       throw new NullPointerException("b")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
     ensure(len)
@@ -416,11 +403,9 @@ class ByteArrayOutputStream extends Object implements OutputStream, Writer {
 
   // There is no buffer between this and the bytes it holds, so there is nothing
   // for either of these to push out or release.
-  public void flush() {
-  }
+  public void flush() {}
 
-  public void close() {
-  }
+  public void close() {}
 }
 
 // ---------------------------------------------------------------- modified UTF-8
@@ -503,7 +488,7 @@ final class ModifiedUtf8 {
   private static String tooLong(String s, int bytes) {
     int length = s.length()
     return "encoded string (" + s.substring(0, 8) + "..." + s.substring(length - 8, length) +
-      ") too long: " + bytes + " bytes"
+    ") too long: " + bytes + " bytes"
   }
 
   /* len bytes of modified UTF-8 from b[off], as a Teyru string. Java's
@@ -567,7 +552,6 @@ final class ModifiedUtf8 {
     }
     return b[off + index] & 255
   }
-
 }
 
 // ---------------------------------------------------------------- the data streams
@@ -613,7 +597,7 @@ class DataOutputStream extends Object implements OutputStream {
     if (b == null) {
       throw new NullPointerException("b")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
     out.write(b, off, len)
@@ -748,8 +732,7 @@ class DataInputStream extends InputStream implements Reader {
      rather than an exception, which is exactly what Java's close() is when the
      stream underneath is a ByteArrayInputStream; a caller that wants the socket
      closed closes the socket. */
-  public void close() {
-  }
+  public void close() {}
 
   /* Exactly len bytes, or an exception naming how many arrived before the end.
      This is the shape a length-prefixed frame needs: a short read here is a
@@ -758,7 +741,7 @@ class DataInputStream extends InputStream implements Reader {
     if (b == null) {
       throw new NullPointerException("b")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
     int have = 0
@@ -1138,11 +1121,11 @@ class PrintWriter extends Object implements AutoCloseable {
      PrintStream.printf's, so the two streams cannot disagree about what %d
      means. args is passed through as the array it already is: a varargs method
      that forwards its array is the one place this language does not copy it. */
-  public PrintWriter printf(String fmt, Object... args) {
+  public PrintWriter printf(String fmt, Object...args) {
     return format(fmt, args)
   }
 
-  public PrintWriter format(String fmt, Object... args) {
+  public PrintWriter format(String fmt, Object...args) {
     emit(String.format(fmt, args))
     autoFlushIfSet()
     return this

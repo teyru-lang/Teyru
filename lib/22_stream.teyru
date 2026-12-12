@@ -123,8 +123,6 @@ package teyru
  *   - trySplit() returns null everywhere, with or without SIZED: parallel
  *     terminal operations split the materialized list by index instead of
  *     splitting a spliterator.
- *   - DoubleStream.sum() is a plain sum. Java's is Kahan-compensated, so a
- *     pipeline whose additions lose bits can differ in the last place.
  */
 
 // ------------------------------------------ java.util.function, the rest of it
@@ -364,8 +362,10 @@ interface Stream<T> extends AutoCloseable {
     StreamState shared = new StreamState()
     /* Both sides are consumed by the concatenation, which is what Java does:
        the result's close() closes both. */
-    a.state().markUsed()
-    b.state().markUsed()
+    a.state().consume()
+    b.state().consume()
+    shared.addCloser(() -> a.close())
+    shared.addCloser(() -> b.close())
     return new StreamImpl<T>(() -> new StreamConcatIterator<T>(first.get(), second.get()), shared, a.isParallel() || b.isParallel(), a.boundedStage() && b.boundedStage())
   }
 
@@ -805,13 +805,13 @@ class StreamState {
     used = true
   }
 
-  /* For concat, which consumes both of its inputs up front the way the JDK's
-     does, without the exception a second terminal operation would raise. */
-  public void markUsed() {
-    used = true
-  }
-
   public void addCloser(Runnable action) {
+    if (used) {
+      throw new IllegalStateException("stream has already been operated upon or closed")
+    }
+    if (action == null) {
+      throw new NullPointerException()
+    }
     closers.add(action)
   }
 
@@ -820,8 +820,24 @@ class StreamState {
      that was already consumed -- only the terminal operations do. */
   public void close() {
     used = true
-    for (int i = 0 : i < closers.size() : i++) {
-      closers.get(i).run()
+    // Detach before callbacks: a handler can close this same stream again.
+    List<Runnable> actions = closers
+    closers = null
+    if (actions == null) {
+      return
+    }
+    Throwable first = null
+    for (int i = 0 : i < actions.size() : i++) {
+      try {
+        actions.get(i).run()
+      } catch (Throwable failure) {
+        if (first == null) {
+          first = failure
+        }
+      }
+    }
+    if (first != null) {
+      throw first
     }
   }
 }
@@ -1642,12 +1658,9 @@ class LongSummaryStatistics {
   }
 }
 
-/* The sum the JDK keeps for doubles is compensated (Kahan) so that
-   `summaryStatistics` on a long pipeline does not drift; this one is a plain
-   sum. The count, min and max are Java's, and so is the text. */
 class DoubleSummaryStatistics {
   private long count
-  private double sum
+  private final DoubleAccumulator total = new DoubleAccumulator()
   private double min = Double.POSITIVE_INFINITY
   private double max = Double.NEGATIVE_INFINITY
 
@@ -1655,24 +1668,16 @@ class DoubleSummaryStatistics {
 
   public void accept(double value) {
     count++
-    sum += value
-    if (value < min) {
-      min = value
-    }
-    if (value > max) {
-      max = value
-    }
+    total.add(value)
+    min = Math.min(min, value)
+    max = Math.max(max, value)
   }
 
   public void combine(DoubleSummaryStatistics other) {
     count += other.getCount()
-    sum += other.getSum()
-    if (other.getMin() < min) {
-      min = other.getMin()
-    }
-    if (other.getMax() > max) {
-      max = other.getMax()
-    }
+    total.combine(other.total)
+    min = Math.min(min, other.getMin())
+    max = Math.max(max, other.getMax())
   }
 
   public long getCount() {
@@ -1680,7 +1685,7 @@ class DoubleSummaryStatistics {
   }
 
   public double getSum() {
-    return sum
+    return total.result()
   }
 
   public double getMin() {
@@ -1692,12 +1697,12 @@ class DoubleSummaryStatistics {
   }
 
   public double getAverage() {
-    return count == 0 ? 0.0 : sum / (double) count
+    return count == 0 ? 0.0 : getSum() / (double) count
   }
 
   public String toString() {
     return String.format("DoubleSummaryStatistics{count=%d, sum=%f, min=%f, average=%f, max=%f}",
-      Long.valueOf(count), Double.valueOf(sum), Double.valueOf(min), Double.valueOf(getAverage()), Double.valueOf(max))
+      Long.valueOf(count), Double.valueOf(getSum()), Double.valueOf(min), Double.valueOf(getAverage()), Double.valueOf(max))
   }
 }
 
@@ -2007,14 +2012,24 @@ final class LongStream {
     if (startInclusive >= endExclusive) {
       return empty()
     }
-    return iterate(startInclusive, n -> n + 1L).limit(endExclusive - startInclusive)
+    long distance = endExclusive - startInclusive
+    if (distance < 0) {
+      // Split the unsigned distance until each lazy limit fits a signed long.
+      long mid = startInclusive + (distance >>> 1)
+      return concat(range(startInclusive, mid), range(mid, endExclusive))
+    }
+    return iterate(startInclusive, n -> n + 1L).limit(distance)
   }
 
   public static LongStream rangeClosed(long startInclusive, long endInclusive) {
     if (startInclusive > endInclusive) {
       return empty()
     }
-    return iterate(startInclusive, n -> n + 1L).limit(endInclusive - startInclusive + 1L)
+    long count = endInclusive - startInclusive + 1L
+    if (count <= 0) {
+      return concat(range(startInclusive, endInclusive), of(endInclusive))
+    }
+    return iterate(startInclusive, n -> n + 1L).limit(count)
   }
 
   public static LongStream concat(LongStream a, LongStream b) {
@@ -2158,7 +2173,8 @@ final class LongStream {
   }
 
   public OptionalDouble average() {
-    return elements.mapToDouble(v -> Double.valueOf((double) v.longValue())).average()
+    LongSummaryStatistics stats = summaryStatistics()
+    return stats.getCount() == 0 ? OptionalDouble.empty() : OptionalDouble.of(stats.getAverage())
   }
 
   public LongSummaryStatistics summaryStatistics() {
@@ -2329,10 +2345,13 @@ final class DoubleStream {
     return elements.collect(supplier, (c, v) -> accumulator.accept(c, v.doubleValue()), combiner)
   }
 
-  /* A plain sum. Java's DoubleStream.sum is Kahan-compensated, so a pipeline
-     where the additions lose bits can differ in the last place. */
   public double sum() {
-    return reduce(0.0, (a, b) -> a + b)
+    DoubleAccumulator total = new DoubleAccumulator()
+    Iterator<Double> it = elements.iterator()
+    while (it.hasNext()) {
+      total.add(it.next().doubleValue())
+    }
+    return total.result()
   }
 
   public OptionalDouble min() {
@@ -2342,10 +2361,7 @@ final class DoubleStream {
     }
     double best = it.next().doubleValue()
     while (it.hasNext()) {
-      double v = it.next().doubleValue()
-      if (v < best) {
-        best = v
-      }
+      best = Math.min(best, it.next().doubleValue())
     }
     return OptionalDouble.of(best)
   }
@@ -2357,10 +2373,7 @@ final class DoubleStream {
     }
     double best = it.next().doubleValue()
     while (it.hasNext()) {
-      double v = it.next().doubleValue()
-      if (v > best) {
-        best = v
-      }
+      best = Math.max(best, it.next().doubleValue())
     }
     return OptionalDouble.of(best)
   }
@@ -2370,17 +2383,8 @@ final class DoubleStream {
   }
 
   public OptionalDouble average() {
-    double total = 0.0
-    long n = 0
-    Iterator<Double> it = elements.iterator()
-    while (it.hasNext()) {
-      total += it.next().doubleValue()
-      n++
-    }
-    if (n == 0) {
-      return OptionalDouble.empty()
-    }
-    return OptionalDouble.of(total / (double) n)
+    DoubleSummaryStatistics stats = summaryStatistics()
+    return stats.getCount() == 0 ? OptionalDouble.empty() : OptionalDouble.of(stats.getAverage())
   }
 
   public DoubleSummaryStatistics summaryStatistics() {
@@ -2927,6 +2931,33 @@ class LongAccumulator {
 
 class DoubleAccumulator {
   double value
+  private double correction
+  private double simple
+
+  private void compensate(double term) {
+    double adjusted = term - correction
+    double next = value + adjusted
+    correction = (next - value) - adjusted
+    value = next
+  }
+
+  void add(double term) {
+    simple += term
+    compensate(term)
+  }
+
+  void combine(DoubleAccumulator other) {
+    double error = other.correction
+    simple += other.simple
+    compensate(other.value)
+    compensate(-error)
+  }
+
+  double result() {
+    // Infinity minus infinity can invalidate the correction, not the total.
+    double corrected = value - correction
+    return Double.isNaN(corrected) && Double.isInfinite(simple) ? simple : corrected
+  }
 }
 
 /* averagingInt and averagingLong sum in a long and count, exactly as Java
@@ -2937,9 +2968,8 @@ class AverageAccumulator {
   long sum
 }
 
-class DoubleAverageAccumulator {
+class DoubleAverageAccumulator extends DoubleAccumulator {
   long count
-  double sum
 }
 
 // ------------------------------------------------------ java.util.stream.Collector
@@ -3250,13 +3280,13 @@ final class Collectors {
     ToDoubleFunction<T> m = (ToDoubleFunction<T>) mapper
     return new CollectorImpl<T, DoubleAccumulator, Double>(() -> new DoubleAccumulator(),
       (acc, t) -> {
-      acc.value = acc.value + m.applyAsDouble(t)
+      acc.add(m.applyAsDouble(t))
     },
       (a, b) -> {
-      a.value = a.value + b.value
+      a.combine(b)
         return a
     },
-      box -> Double.valueOf(box.value),
+      box -> Double.valueOf(box.result()),
       CollectorChars.none())
   }
 
@@ -3301,14 +3331,14 @@ final class Collectors {
     return new CollectorImpl<T, DoubleAverageAccumulator, Double>(() -> new DoubleAverageAccumulator(),
       (acc, t) -> {
       acc.count = acc.count + 1L
-        acc.sum = acc.sum + m.applyAsDouble(t)
+        acc.add(m.applyAsDouble(t))
     },
       (a, b) -> {
       a.count = a.count + b.count
-        a.sum = a.sum + b.sum
+        a.combine(b)
         return a
     },
-      box -> Double.valueOf(box.count == 0 ? 0.0 : box.sum / (double) box.count),
+      box -> Double.valueOf(box.count == 0 ? 0.0 : box.result() / (double) box.count),
       CollectorChars.none())
   }
 

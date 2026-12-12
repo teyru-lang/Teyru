@@ -126,7 +126,7 @@ class ProcInputStream extends InputStream implements Reader {
     if (b == null) {
       throw new NullPointerException("buffer")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
     if (closed) {
@@ -182,7 +182,7 @@ class ProcOutputStream extends Object implements OutputStream, Writer {
     if (b == null) {
       throw new NullPointerException("buffer")
     }
-    if (off < 0 || len < 0 || off + len > b.length) {
+    if (off < 0 || len < 0 || off > b.length - len) {
       throw new IndexOutOfBoundsException("off=" + off + " len=" + len + " length=" + b.length)
     }
     if (closed) {

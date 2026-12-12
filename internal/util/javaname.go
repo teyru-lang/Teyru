@@ -157,7 +157,7 @@ func init() {
 	}
 	for _, n := range []string{
 		"ByteBuffer", "CharBuffer", "ShortBuffer", "IntBuffer", "LongBuffer",
-		"FloatBuffer", "DoubleBuffer", "ByteOrder",
+		"FloatBuffer", "DoubleBuffer", "ByteOrder", "BufferOverflowException", "BufferUnderflowException",
 	} {
 		javaClasses[n] = "java.nio." + n
 	}
