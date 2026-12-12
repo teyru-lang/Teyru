@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -990,9 +991,26 @@ func writeLLVMIR(cc, opt, cfile, rtDir, out string) error {
 // the compiler, as the first compilation units of every program.
 func parsePrelude(diags *source.Diagnostics) []*ast.File {
 	files := lib.Files()
-	out := make([]*ast.File, 0, len(files))
-	for _, f := range files {
-		out = append(out, parseSource("<lib>/"+f.Name, f.Source, diags))
+	out := make([]*ast.File, len(files))
+	// Each parser owns its diagnostics. Merge in source order, not finish order.
+	local := make([]source.Diagnostics, len(files))
+	jobs := make(chan int, len(files))
+	for i := range files {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), len(files)) {
+		wg.Go(func() {
+			for i := range jobs {
+				f := files[i]
+				out[i] = parseSource("<lib>/"+f.Name, f.Source, &local[i])
+			}
+		})
+	}
+	wg.Wait()
+	for i := range local {
+		diags.List = append(diags.List, local[i].List...)
 	}
 	return out
 }

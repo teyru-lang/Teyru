@@ -7,7 +7,8 @@ package lib
 import (
 	"embed"
 	"io/fs"
-	"sort"
+	"slices"
+	"sync"
 )
 
 //go:embed *.teyru
@@ -23,17 +24,18 @@ type File struct {
 // each file name fixes that order, because a class may refer to one declared
 // later in another file only after every header has been read.
 func Files() []File {
+	return slices.Clone(embeddedFiles())
+}
+
+// Share the immutable source strings, not the caller's slice or checked AST.
+var embeddedFiles = sync.OnceValue(func() []File {
 	entries, err := fs.ReadDir(sources, ".")
 	if err != nil {
 		panic("lib: cannot read the embedded standard library: " + err.Error())
 	}
-	names := make([]string, 0, len(entries))
+	out := make([]File, 0, len(entries))
 	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	out := make([]File, 0, len(names))
-	for _, n := range names {
+		n := e.Name()
 		data, err := sources.ReadFile(n)
 		if err != nil {
 			panic("lib: cannot read " + n + ": " + err.Error())
@@ -41,4 +43,4 @@ func Files() []File {
 		out = append(out, File{Name: n, Source: string(data)})
 	}
 	return out
-}
+})

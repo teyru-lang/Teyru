@@ -53,18 +53,27 @@ var keywords = map[string]bool{
 	"volatile": true, "while": true, "true": true, "false": true, "null": true,
 }
 
-// operators sorted longest first.
-var operators = []string{
-	">>>=", "<<=", ">>=", "...", "->", "::", "++", "--", "&&", "||", "==", "!=", "<=", ">=",
-	"+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<",
-	"(", ")", "{", "}", "[", "]", ",", ".", "@", "=", ">", "<", "!", "~", "?", ":",
-	"+", "-", "*", "/", "&", "|", "^", "%", ";",
-}
+// Keep longest-match order within each initial byte.
+var operators = func() [256][]string {
+	var byByte [256][]string
+	for _, op := range []string{
+		">>>=", "<<=", ">>=", "...", "->", "::", "++", "--", "&&", "||", "==", "!=", "<=", ">=",
+		"+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<",
+		"(", ")", "{", "}", "[", "]", ",", ".", "@", "=", ">", "<", "!", "~", "?", ":",
+		"+", "-", "*", "/", "&", "|", "^", "%", ";",
+	} {
+		byByte[op[0]] = append(byByte[op[0]], op)
+	}
+	return byByte
+}()
 
 // Lex tokenizes a file. `>>` and `>>>` are produced as separate `>` tokens with
 // adjacency preserved so generic closers work; the parser re-joins them.
 func Lex(f *source.File, diags *source.Diagnostics) []Token {
 	l := &lexer{f: f, src: f.Text, diags: diags}
+	// Cap the estimate for large inputs consisting mostly of comments or text.
+	const bytesPerToken, maxInitialTokens = 4, 1 << 15
+	l.toks = make([]Token, 0, min(len(f.Text)/bytesPerToken+1, maxInitialTokens))
 	l.run()
 	return l.toks
 }
@@ -134,7 +143,7 @@ func (l *lexer) run() {
 			l.emit(Token{Kind: k, Text: text, Off: start, End: l.pos})
 		default:
 			matched := false
-			for _, op := range operators {
+			for _, op := range operators[c] {
 				if strings.HasPrefix(l.src[l.pos:], op) {
 					l.pos += len(op)
 					l.emit(Token{Kind: Op, Text: op, Off: start, End: l.pos})

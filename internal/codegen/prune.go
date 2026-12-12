@@ -127,13 +127,13 @@ const registerPrefix = "ty_gc_register_static((void*)&"
 // shape, and a dependency is the failure that does not stop anybody from
 // getting their program.
 func pruneVtables(src string) (string, bool) {
-	p := parseC(src, true)
+	p := parseC(strings.Split(src, "\n"), true)
 	if p == nil {
 		return src, true
 	}
 	p.live, p.need = p.reach(false)
-	out := p.rewrite()
-	return out, p.reachesTLS()
+	tls := p.reachesTLS()
+	return p.rewrite(0), tls
 }
 
 // pruneVtablesWith is pruneVtables for a build of two translation units, the
@@ -143,23 +143,27 @@ func pruneVtables(src string) (string, bool) {
 // rewritten: the library's unit carries no vtables, exactly so that it does not
 // depend on the program.
 func pruneVtablesWith(library, program string) (string, bool) {
-	whole := library + program
-	p := parseC(whole, false)
+	// Split at line boundaries without copying the library's source bytes.
+	libLines := strings.Count(library, "\n")
+	lines := make([]string, 0, libLines+strings.Count(program, "\n")+1)
+	for line := range strings.SplitSeq(library, "\n") {
+		lines = append(lines, line)
+	}
+	first, rest, more := strings.Cut(program, "\n")
+	lines[libLines] += first
+	if more {
+		for line := range strings.SplitSeq(rest, "\n") {
+			lines = append(lines, line)
+		}
+	}
+	p := parseC(lines, false)
 	if p == nil {
 		return program, true
 	}
 	p.live, p.need = p.reach(false)
-	pruned := p.rewrite()
-	// The library's lines come back untouched -- it carries no vtables -- so
-	// the program's part is what follows them. The two are split by line, not
-	// by byte: pruning makes the program's lines shorter, and a byte offset
-	// would cut them in the wrong place.
-	libLines := strings.Count(library, "\n")
-	out := strings.Split(pruned, "\n")
-	if libLines >= len(out) {
-		return program, true
-	}
-	return strings.Join(out[libLines:], "\n"), p.reachesTLS()
+	// Only join the program suffix; the library is a read-only input.
+	tls := p.reachesTLS()
+	return p.rewrite(libLines), tls
 }
 
 // reachesTLS reports whether the program can reach a call to one of the runtime's
@@ -214,7 +218,8 @@ type cdef struct {
 	start int // first line of the definition
 	end   int // last line, inclusive
 	// refs are the definitions this one names, by index into the parse's defs.
-	refs map[int]bool
+	refs    map[int]bool
+	scanned bool
 	// refl is the subset of refs written on a line the emitter marked
 	// reflectOnly: the metadata attachments and the class table Class.forName
 	// searches. They are references to the vtable rewrite and not to the TLS
@@ -273,13 +278,8 @@ type cparse struct {
 // table Class.forName searches, is deliberately not a definition of its own: it
 // sits in the body of the function that searches it, and the fixpoint has to see
 // its references as that function's, which is exactly why it is written there.
-func parseC(src string, staticOnly bool) *cparse {
-	lines := strings.Split(src, "\n")
+func parseC(lines []string, staticOnly bool) *cparse {
 	p := &cparse{lines: lines, index: map[string]int{}, staticOnly: staticOnly}
-	owned := make([]int, len(lines))
-	for i := range owned {
-		owned[i] = -1
-	}
 	mainAt := -1
 	// The index is advanced past each definition it finds (`i = d.end`), so
 	// this is a loop whose variable is assigned in its body: it cannot be a
@@ -317,16 +317,6 @@ func parseC(src string, staticOnly bool) *cparse {
 		// it looking for a closing brace and swallow the definitions that
 		// follow, whose dispatches are then never reached and whose vtable slots
 		// are dropped.
-		//
-		// A `_Static_assert` is the same shape and has to be skipped the same
-		// way: the emitter writes one under every string literal it lays out to
-		// tie the literal's struct offsets to the macros the runtime reads, and
-		// its `==` inside the call is what a "no initializer" test would take
-		// for an initializer. Read as a function -- the name is followed by a
-		// parenthesis and the line ends in a semicolon -- defEnd would run past
-		// it looking for a closing brace and swallow the definitions that
-		// follow, whose dispatches are then never reached and whose vtable slots
-		// are dropped.
 		if trimmed := strings.TrimRight(l, " \t"); strings.HasSuffix(trimmed, ";") &&
 			(sep == '(' || !strings.Contains(l, "=")) {
 			continue
@@ -354,27 +344,14 @@ func parseC(src string, staticOnly bool) *cparse {
 		idx := len(p.defs)
 		p.defs = append(p.defs, d)
 		p.index[name] = idx
-		for k := d.start; k <= d.end; k++ {
-			owned[k] = idx
-		}
 		i = d.end
 	}
 	if mainAt < 0 || len(p.defs) == 0 {
 		return nil
 	}
 	p.buildBases()
-	for i, d := range p.defs {
-		for k := d.start; k <= d.end; k++ {
-			if owned[k] == i {
-				p.scanLine(lines[k], d)
-			}
-		}
-	}
-	p.roots = &cdef{name: "int main"}
 	p.rootStart, p.rootEnd = mainAt, len(lines)-1
-	for k := mainAt; k < len(lines); k++ {
-		p.scanLine(lines[k], p.roots)
-	}
+	p.roots = &cdef{name: "int main", start: mainAt, end: p.rootEnd}
 	return p
 }
 
@@ -487,9 +464,11 @@ func (p *cparse) lookup(name string) (*cdef, bool) {
 func defEnd(lines []string, start int, fn bool) (int, bool) {
 	depth := 0
 	inBlock := false // inside a /* */ comment, which may span lines
-	seenBody := false
 	for i := start; i < len(lines); i++ {
 		l := lines[i]
+		if fn && !inBlock && !strings.ContainsAny(l, `{}"'/`) {
+			continue
+		}
 		for j := 0; j < len(l); j++ {
 			c := l[j]
 			switch {
@@ -518,7 +497,6 @@ func defEnd(lines []string, start int, fn bool) (int, bool) {
 				}
 			case c == '{':
 				depth++
-				seenBody = true
 			case c == '}':
 				depth--
 				if fn && depth == 0 {
@@ -531,7 +509,6 @@ func defEnd(lines []string, start int, fn bool) (int, bool) {
 			}
 		}
 	}
-	_ = seenBody
 	return 0, false
 }
 
@@ -703,6 +680,14 @@ func (p *cparse) reach(skipReflection bool) ([]bool, map[slotKey]bool) {
 	// follow records what one reached definition does: the dispatches it makes,
 	// and the definitions it names.
 	follow := func(d *cdef) {
+		// The index is complete before either walk. Scan a body's outgoing
+		// edges only on first reach, sharing them with the TLS walk.
+		if !d.scanned {
+			for _, line := range p.lines[d.start : d.end+1] {
+				p.scanLine(line, d)
+			}
+			d.scanned = true
+		}
 		for k := range d.slots {
 			need[k] = true
 		}
@@ -813,12 +798,12 @@ func (p *cparse) isSub(x, owner string) bool {
 // NULL. A slot at an object-protocol index is kept for every class, live or not:
 // what the runtime reads on an object is not a property of the program's call
 // sites.
-func (p *cparse) rewrite() string {
+func (p *cparse) rewrite(first int) string {
 	// Every line keeps its position: a debug build's #line directives name the
 	// generated file's line numbers, and one dropped or added line here would
 	// point the rest of the file at the wrong one.
-	out := make([]string, len(p.lines))
-	copy(out, p.lines)
+	// Both reachability walks are finished. No reader needs the old lines.
+	out := p.lines
 	byIdx := needIndex(p.need)
 	for _, d := range p.defs {
 		if d.fn || !strings.HasPrefix(d.name, "vt_") {
@@ -848,7 +833,7 @@ func (p *cparse) rewrite() string {
 			"] = {" + strings.Join(kept, ", ") + "};"
 	}
 	p.pruneStaticRoots(out)
-	return strings.Join(out, "\n")
+	return strings.Join(out[first:], "\n")
 }
 
 // pruneStaticRoots blanks the startup registrations of statics no live code can
