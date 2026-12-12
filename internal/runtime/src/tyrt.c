@@ -14,6 +14,7 @@
 #include <math.h>
 #include <float.h>
 #include <stdarg.h>
+#include <stddef.h>
 
 #ifdef _WIN32
 /* _aligned_malloc and _aligned_free, which slab_alloc and slab_free use where
@@ -310,26 +311,24 @@ static int gc_noexcl = 0;
    thread's private slab (tyrt_thread.c). It is rebuilt at the start of each
    collection, because a thread's slab is only walkable while that thread is
    stopped and its watermark exact, and because the set changes as threads come
-   and go. Both the block-start pass and the sweep iterate it, and so does
-   valid_obj -- an object in a thread's private slab is as much an object as one
-   in a shared slab, and a scan that only knew about the shared list would treat
-   a pointer to it as garbage and free what it points at. */
+   and go. The sweep uses list order; marking indexes both kinds of slab. */
 static tychunk **gc_slabs = NULL;
 static size_t gc_nslabs = 0, gc_capslabs = 0;
 /* How many of the slabs above are shared (the first gc_nshared of them) and how
    many are a thread's private slab. Only a shared slab may be released
    wholesale. */
 static size_t gc_nshared = 0;
-/* The address range those slabs lie in: the lowest byte of the lowest slab and
-   the number of bytes up to the highest byte of the highest one, rebuilt by
-   collect_slabs together with the list. valid_obj tests a candidate word against
-   it before it walks the list, because most of the words a conservative scan
-   reads name something that is not in the heap at all -- a class descriptor, an
-   address on a C stack, a small integer -- and without the test each one of them
-   costs a walk of every slab. It is a filter and not a decision: a word inside
-   the range is still tested against every slab one at a time, so every answer is
-   the one the walk would have given. */
-static char *gc_heap_lo = NULL;
+/* Slab capacities are multiples of TY_CHUNK. Each such piece starts in a
+   distinct address bucket, even though the allocator only aligns to TY_ALIGN. */
+typedef struct {
+  uintptr_t bucket;
+  tychunk *slab;
+} gc_slab_slot;
+static gc_slab_slot *gc_slab_table;
+static size_t gc_slab_table_cap, gc_slab_mask;
+/* Small heaps do not pay to build the indexes. */
+#define TY_GC_SLAB_INDEX_MIN 16
+static uintptr_t gc_heap_lo = 0;
 static size_t gc_heap_span = 0;
 /* How many bytes of slab the collection is about to walk, summed in
    collect_slabs. The trace reports it as the heap's size before the sweep, and
@@ -433,64 +432,70 @@ void ty_heap_detach(void) {
    are. */
 static _Thread_local tychunk *valid_obj_last = NULL;
 
-/* valid_obj_forget drops the last-chunk cache: the sweep frees whole chunks,
-   and a stale pointer would be a use after free. */
-static void valid_obj_forget(void) { valid_obj_last = NULL; }
-
 /* The start map's demand builder, defined beside the map itself below. */
 static void chunk_starts_for_collection(tychunk *c);
 
 /* obj_in_chunk answers for one chunk: 1 valid object, 0 not an object, -1 the
    address is not in this chunk at all. */
-static int obj_in_chunk(tychunk *c, char *p) {
-  if (p < c->mem || p + TY_HDR > c->mem + c->used) return -1;
+static int obj_in_chunk(tychunk *c, uintptr_t addr) {
+  size_t offset = addr - (uintptr_t)c->mem;
+  if (offset < TY_HDR || offset >= c->used) return -1;
   /* This chunk holds a candidate, so its map is needed: build it here rather
      than for every chunk at the start of the collection. */
   chunk_starts_for_collection(c);
-  /* The map is indexed by block header, and `p` is a payload, so step back a
-     header first. A p that lies below the chunk's first payload wraps the
-     index and is rejected by the bound below. */
-  size_t i = (size_t)(p - TY_HDR - c->mem) / TY_ALIGN;
-  if (i >= c->cap / TY_ALIGN) return -1;
+  size_t header = offset - TY_HDR;
+  size_t i = header / TY_ALIGN;
   if (!(c->starts[i >> 3] & (uint8_t)(1u << (i & 7)))) return 0; /* interior word */
-  uint64_t sz = *(uint64_t *)(p - TY_HDR);
+  uint64_t sz = *(uint64_t *)(c->mem + header);
   if (sz & TY_FREE_BIT) return 0; /* freed: the payload is a free list link */
   return sz >= TY_HDR;
+}
+
+static gc_slab_slot *slab_slot(uintptr_t bucket) {
+  /* Mix the high bits too: mappings can be spaced a whole table apart. */
+  uint64_t hash = bucket * UINT64_C(0x9e3779b97f4a7c15);
+  size_t i = (hash ^ (hash >> 32)) & gc_slab_mask;
+  while (gc_slab_table[i].slab && gc_slab_table[i].bucket != bucket) {
+    i = (i + 1) & gc_slab_mask;
+  }
+  return &gc_slab_table[i];
 }
 
 /* `slab`, when not NULL, receives the slab the answer came from: the collector
    charges the object to it. It is written only when the answer is 1, so a caller
    that reads it has a real object in hand. */
 static int valid_obj(char *p, tychunk **slab) {
-  if (((uintptr_t)p) & (TY_ALIGN - 1)) return 0;
-  /* Outside the range the slabs cover: no slab can hold this word, so the walk
-     below would answer 0 for it anyway. Most of what a conservative scan reads
-     lands here -- a class pointer, an address on a C stack, a small integer --
-     and one word lands here once per traced object: an object whose class was
-     emitted with a reference offset of 0, whose word at offset 0 is its own
-     class pointer. */
-  if ((uintptr_t)p - (uintptr_t)gc_heap_lo >= gc_heap_span) return 0;
-  /* A collection tests thousands of candidate words, and they are almost always
-     in the slab the previous one was in, so the last slab that answered is tried
-     first: walking every slab every time makes a collection quadratic in the
-     number of slabs. ty_gc clears the cache, because the sweep can free the slab
-     it points at. */
+  uintptr_t addr = (uintptr_t)p;
+  if (addr & (TY_ALIGN - 1)) return 0;
+  if (addr - gc_heap_lo >= gc_heap_span) return 0;
   if (valid_obj_last) {
-    int r = obj_in_chunk(valid_obj_last, p);
-    if (r > 0 && slab) *slab = valid_obj_last;
-    if (r >= 0) return r;
-  }
-  for (size_t i = 0; i < gc_nslabs; i++) {
-    tychunk *c = gc_slabs[i];
-    if (c == valid_obj_last) continue;
-    int r = obj_in_chunk(c, p);
+    int r = obj_in_chunk(valid_obj_last, addr);
     if (r >= 0) {
-      valid_obj_last = c;
-      if (r > 0 && slab) *slab = c;
+      if (r && slab) *slab = valid_obj_last;
       return r;
     }
   }
-  return 0;
+  tychunk *c = NULL;
+  int r = -1;
+  if (gc_nslabs < TY_GC_SLAB_INDEX_MIN) {
+    for (size_t i = 0; i < gc_nslabs; i++) {
+      c = gc_slabs[i];
+      if ((r = obj_in_chunk(c, addr)) >= 0) break;
+    }
+  } else {
+    /* An unaligned piece can straddle two buckets, never three. */
+    uintptr_t bucket = addr / TY_CHUNK;
+    c = slab_slot(bucket)->slab;
+    if (c) r = obj_in_chunk(c, addr);
+    if (r < 0 && bucket > 0) {
+      c = slab_slot(bucket - 1)->slab;
+      if (c) r = obj_in_chunk(c, addr);
+    }
+  }
+  if (r < 0) return 0;
+  valid_obj_last = c;
+  if (r && slab) *slab = c;
+  return r;
 }
 
 #define TY_START_BYTES(cap) (((cap) / TY_ALIGN + 7) / 8)
@@ -842,6 +847,26 @@ static void trace_object(void *obj, gc_mark_ctx *ctx) {
   }
 }
 
+static void index_slabs(size_t pieces) {
+  /* At most half full. Only clear the active prefix after the heap shrinks. */
+  size_t cap = TY_GC_SLAB_INDEX_MIN;
+  while (cap / 2 < pieces) cap *= 2;
+  if (cap > gc_slab_table_cap) {
+    gc_slab_table = realloc(gc_slab_table, cap * sizeof(*gc_slab_table));
+    if (!gc_slab_table) abort();
+    gc_slab_table_cap = cap;
+  }
+  gc_slab_mask = cap - 1;
+  memset(gc_slab_table, 0, cap * sizeof(*gc_slab_table));
+  for (size_t i = 0; i < gc_nslabs; i++) {
+    tychunk *c = gc_slabs[i];
+    uintptr_t bucket = (uintptr_t)c->mem / TY_CHUNK;
+    for (size_t off = 0; off < c->used; off += TY_CHUNK, bucket++) {
+      *slab_slot(bucket) = (gc_slab_slot){bucket, c};
+    }
+  }
+}
+
 /* Builds the list of slabs this collection walks: the shared ones, then the
    private slab of every registered thread. Called once the world is stopped, so
    no thread can take a slab, hand one back, or allocate into one while this
@@ -873,10 +898,8 @@ static void collect_slabs(void) {
     }
     gc_slabs[gc_nslabs++] = (tychunk *)t->chunk;
   }
-  /* The range the filter in valid_obj tests against, over the same slabs. A
-     collection with no slab at all leaves it empty, and then nothing is an
-     object, which is also what the walk would say. */
-  char *lo = NULL, *hi = NULL;
+  uintptr_t lo = UINTPTR_MAX, hi = 0;
+  size_t pieces = 0;
   gc_slab_used = 0;
   for (size_t i = 0; i < gc_nslabs; i++) {
     tychunk *c = gc_slabs[i];
@@ -885,11 +908,14 @@ static void collect_slabs(void) {
        runs. */
     c->live_any = 0;
     gc_slab_used += c->used;
-    if (!lo || c->mem < lo) lo = c->mem;
-    if (!hi || c->mem + c->cap > hi) hi = c->mem + c->cap;
+    pieces += c->cap / TY_CHUNK;
+    uintptr_t base = (uintptr_t)c->mem;
+    if (base < lo) lo = base;
+    if (base + c->used > hi) hi = base + c->used;
   }
   gc_heap_lo = lo;
-  gc_heap_span = hi ? (size_t)(hi - lo) : 0;
+  gc_heap_span = gc_nslabs ? hi - lo : 0;
+  if (gc_nslabs >= TY_GC_SLAB_INDEX_MIN) index_slabs(pieces);
 }
 
 /* Scans one thread's stack conservatively, from where that thread stopped (or
@@ -1155,6 +1181,8 @@ static void gc_mark_roots(gc_mark_ctx *ctx) {
    neither. The last worker to leave sets `done`; every other worker is then
    parked with an empty batch, so no work can appear after that statement. */
 static void gc_mark_worker(gc_mark_ctx *ctx) {
+  /* A prior collection may have freed this worker's last slab. */
+  valid_obj_last = NULL;
   ctx->n = 0;
   if (ctx->serial) {
     gc_mark_roots(ctx);
@@ -1404,22 +1432,19 @@ static void gc_collect(const char *trigger) {
      has filled it. */
   for (int i = 0; i < TY_NCLASS; i++) freelist[i] = NULL;
   bigfree = NULL;
+  tychunk **shared_next = &chunks;
   for (size_t si = 0; si < gc_nslabs; si++) {
     tychunk *c = gc_slabs[si];
     /* the first gc_nshared entries are the shared list (collect_slabs) */
     int32_t shared = si < gc_nshared;
     if (shared && !c->live_any && c->used > 0) {
-      for (tychunk **pp = &chunks; *pp; pp = &(*pp)->next) {
-        if (*pp == c) {
-          *pp = c->next;
-          break;
-        }
-      }
+      *shared_next = c->next;
       slab_free(c->mem);
       free(c->starts);
       free(c);
       continue;
     }
+    if (shared) shared_next = &c->next;
     for (char *p = c->mem; p < c->mem + c->used;) {
       uint64_t raw = *(uint64_t *)p;
       int64_t sz = (int64_t)(raw & TY_SIZE_MASK);
@@ -1441,7 +1466,6 @@ static void gc_collect(const char *trigger) {
       p += sz;
     }
   }
-  valid_obj_forget();
   /* Every thread's budget starts again: nothing allocated before this point is
      due to be collected again until the new threshold is reached. The threads
      are stopped, so their counters are this thread's to reset. */
@@ -1568,13 +1592,26 @@ static void *take_batch(int k) {
 }
 
 /* A fresh slab of at least `total` usable bytes, owned by the calling thread. */
-static tychunk *chunk_new(size_t total) {
-    size_t cap = total > TY_CHUNK ? ((total + TY_CHUNK - 1) & ~(size_t)(TY_CHUNK - 1)) : TY_CHUNK;
+static tychunk *chunk_new(size_t total, int *zero) {
+  size_t cap = total > TY_CHUNK ? ((total + TY_CHUNK - 1) & ~(size_t)(TY_CHUNK - 1)) : TY_CHUNK;
   tychunk *c = (tychunk *)malloc(sizeof(tychunk));
+  if (!c) abort();
+#ifdef _WIN32
+  (void)zero;
+  c->mem = (char *)slab_alloc(cap);
+#else
+  /* A large first block can use the allocator's demand-zero pages. Never
+     assume a recycled block is clean, or pair calloc with _aligned_free. */
+  if (*zero && total >= TY_CHUNK / 2 && TY_ALIGN <= _Alignof(max_align_t)) {
+    c->mem = (char *)calloc(1, cap);
+    *zero = 0;
+  } else {
     c->mem = (char *)slab_alloc(cap);
-    c->starts = (uint8_t *)calloc(TY_START_BYTES(cap), 1);
-    c->cap = cap;
-    c->used = 0;
+  }
+#endif
+  c->starts = (uint8_t *)calloc(TY_START_BYTES(cap), 1);
+  c->cap = cap;
+  c->used = 0;
   c->next = NULL;
   c->live_any = 0;
   /* No collection has built this chunk's map yet, and it is malloc'd memory, so
@@ -1740,7 +1777,7 @@ static void *ty_alloc_slow_impl(size_t total, int zero) {
       old->next = chunks;
       chunks = old;
     }
-    tychunk *c = chunk_new(total);
+    tychunk *c = chunk_new(total, &zero);
     me->chunk = c;
     me->bump = c->mem + total;
     me->bump_end = c->mem + c->cap;
@@ -3486,6 +3523,11 @@ int32_t ty_class_is_sub(tyclass *k, tyclass *c) {
   return 0;
 }
 
+/* Keep interface traversal out of the exact-component array store path. */
+__attribute__((noinline)) void ty_array_check_value(tyclass *component, void *v) {
+  if (component && v && !ty_instanceof(v, component)) ty_arraystore(v);
+}
+
 int32_t ty_instanceof(void *p, tyclass *c) {
   tyobj *o = (tyobj *)p;
   if (!o) return 0;
@@ -3700,12 +3742,14 @@ static void str_finish(tystr *s) {
   while (i < n) {
     int len = seq_len_in(d, n, i);
     if (len == 4) {
+      ascii = 0;
       u += 2;
     } else if (len == 3) {
       int32_t cp = seq_cp(d + i, 3);
       if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= n && (unsigned char)d[i + 3] == 0xED) {
         int32_t lo = seq_cp(d + i + 3, 3);
         if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          ascii = 0;
           seq_put(d + w, 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00));
           w += 4;
           u += 2;
@@ -3744,34 +3788,47 @@ static void str_finish(tystr *s) {
    shared, and so is any string two threads reached -- and they compute the
    same numbers, so the race is on publication and not on the answer: entries
    go in with relaxed stores and the flag that says the table is ready goes in
-   last with a release, which is what a reader's acquire load pairs with. An
-   entry is written only when the walk reaches the unit it indexes, so a string
-   whose ulen over-claims -- which no path in this file leaves behind, and
-   str_finish is the one that could -- would leave zeroes there and answer a
-   wrong index rather than read past its own block. */
-static void str_build_bc(tystr *s) {
+   last with a release, which is what a reader's acquire load pairs with. */
+static int str_build_bc(tystr *s) {
   const char *d = TY_STR_DATA(s);
   int32_t *bc = TY_STR_BC(s);
   int64_t at = 0;
-  int32_t u = 0;
-  /* Entries the walk never reaches -- a boundary a four-byte sequence jumps
-     over -- stay zero and are read back as "start at the beginning".
-     The space is not zeroed by the allocation any more (ty_alloc_nz), so
-     it is cleared here, once, on first use. */
-  {
-    int32_t k, n = (int32_t)TY_STR_NBC(s);
-    for (k = 0; k < n; k++) __atomic_store_n(&bc[k], 0, __ATOMIC_RELAXED);
-  }
+  int64_t u = 0;
+  /* Every builder writes the same entries. Never clear a published table
+     while another thread may be using it. */
   __atomic_store_n(&bc[0], 0, __ATOMIC_RELAXED);
   while (at < s->blen) {
     int n = seq_len_in(d, s->blen, at);
+    if (n == 4 && (u + 1) % TY_BC_UNITS == 0 && u + 1 <= s->ulen)
+      __atomic_store_n(&bc[(u + 1) / TY_BC_UNITS], ~(int32_t)at, __ATOMIC_RELAXED);
     at += n;
     u += n == 4 ? 2 : 1;
-    if ((u & (TY_BC_UNITS - 1)) == 0 && (u >> 6) < TY_STR_NBC(s))
-      __atomic_store_n(&bc[u >> 6], (int32_t)at, __ATOMIC_RELAXED);
+    if (u % TY_BC_UNITS == 0 && u <= s->ulen)
+      __atomic_store_n(&bc[u / TY_BC_UNITS], (int32_t)at, __ATOMIC_RELAXED);
   }
-  __atomic_store_n(&s->flags, __atomic_load_n(&s->flags, __ATOMIC_RELAXED) | TY_SF_BC,
-                   __ATOMIC_RELEASE);
+  if (u != s->ulen) return 0;
+  __atomic_store_n(&s->flags, TY_SF_BC, __ATOMIC_RELEASE);
+  return 1;
+}
+
+/* Adjacent searches and charAt walks need not decode the same 64 units over
+   and over. Only an integer address is retained, never a GC root. Heap
+   addresses cannot be recycled until a stop-the-world collection advances
+   gc_gen; literals have static storage. Cache only sequence boundaries. */
+typedef struct {
+  uintptr_t address;
+  uint64_t generation;
+  int64_t unit, byte;
+} tystr_pos;
+static _Thread_local tystr_pos last_pos;
+
+static void remember_pos(tystr *s, int64_t unit, int64_t byte) {
+  last_pos = (tystr_pos){(uintptr_t)s, gc_gen, unit, byte};
+}
+
+static int64_t prev_sequence(const char *d, int64_t at) {
+  do { at--; } while (at > 0 && ((unsigned char)d[at] & 0xC0) == 0x80);
+  return at;
 }
 
 /* The byte offset of the sequence that holds code unit i1, and how many units
@@ -3781,15 +3838,31 @@ static void str_build_bc(tystr *s) {
 static int64_t str_byte_of(tystr *s, int64_t i1, int *into) {
   const char *d = TY_STR_DATA(s);
   int64_t at;
-  int32_t u;
+  int64_t u;
   *into = 0;
   if (i1 <= 0) return 0;
   if (TY_STR_ASCII(s)) return i1;
-  if (!(__atomic_load_n(&s->flags, __ATOMIC_ACQUIRE) & TY_SF_BC)) str_build_bc(s);
-  {
-    int64_t block = i1 >> 6;
-    at = __atomic_load_n(&TY_STR_BC(s)[block], __ATOMIC_RELAXED);
-    u = (int32_t)(block << 6);
+  if (last_pos.address == (uintptr_t)s && last_pos.generation == gc_gen) {
+    if (i1 == last_pos.unit) return last_pos.byte;
+    if (i1 == last_pos.unit - 1 && last_pos.byte > 0) {
+      at = prev_sequence(d, last_pos.byte);
+      *into = last_pos.byte - at == 4;
+      return at;
+    }
+    if (i1 == last_pos.unit + 1 && last_pos.byte < s->blen) {
+      int n = seq_len_in(d, s->blen, last_pos.byte);
+      *into = n == 4;
+      return *into ? last_pos.byte : last_pos.byte + n;
+    }
+  }
+  at = 0;
+  u = 0;
+  if (i1 >= TY_BC_UNITS && s->blen <= INT32_MAX &&
+      ((__atomic_load_n(&s->flags, __ATOMIC_ACQUIRE) & TY_SF_BC) || str_build_bc(s))) {
+    int64_t block = i1 / TY_BC_UNITS;
+    int32_t entry = __atomic_load_n(&TY_STR_BC(s)[block], __ATOMIC_RELAXED);
+    at = entry < 0 ? ~entry : entry;
+    u = block * TY_BC_UNITS - (entry < 0);
   }
   for (;;) {
     int n = seq_len_in(d, s->blen, at);
@@ -3809,10 +3882,13 @@ static int64_t str_byte_of(tystr *s, int64_t i1, int *into) {
 
 /* The code unit at index i1. Callers have checked i1 against ulen. */
 static uint16_t str_unit_at(tystr *s, int64_t i1) {
+  if (TY_STR_ASCII(s)) return (unsigned char)TY_STR_DATA(s)[i1];
   int into;
   int64_t at = str_byte_of(s, i1, &into);
   const char *d = TY_STR_DATA(s);
   int n = seq_len_in(d, s->blen, at);
+  if (into) remember_pos(s, i1 + 1, at + n);
+  else remember_pos(s, i1, at);
   if (n == 4) {
     int32_t pair = seq_cp(d + at, 4) - 0x10000;
     return (uint16_t)(into ? 0xDC00 + (pair & 0x3FF) : 0xD800 + (pair >> 10));
@@ -3905,22 +3981,15 @@ static int64_t str_byte_at(tystr *s, int64_t i1) {
   return str_byte_of(s, i1, &into);
 }
 
-/* The code unit index a byte offset falls on. Every caller has an offset a
-   canonical needle can only have matched at -- a needle never begins with a
-   continuation byte, and a continuation byte is what lies inside a sequence --
-   so counting the sequence heads before the offset is the whole answer. */
-static int64_t unit_of_byte(tystr *s, int64_t at) {
+/* Both offsets are sequence boundaries. Count only the span just searched:
+   rescanning from zero for every hit makes delimiter iteration quadratic. */
+static int64_t units_between(tystr *s, int64_t i, int64_t end) {
   const char *d = TY_STR_DATA(s);
-  int64_t i = 0, u = 0;
-  if (TY_STR_ASCII(s)) return at;
-  while (i < at && i < s->blen) {
+  int64_t u = 0;
+  if (TY_STR_ASCII(s)) return end - i;
+  while (i < end) {
     int n = seq_len_in(d, s->blen, i);
-    if (n == 4) {
-      if (i + 4 > at) return u + 1; /* inside a pair: the low half's index */
-      u += 2;
-    } else {
-      u++;
-    }
+    u += n == 4 ? 2 : 1;
     i += n;
   }
   return u;
@@ -3968,27 +4037,38 @@ static tystr *str_slice(tystr *s, int64_t from, int64_t to) {
    site. */
 tystr *ty_str_of_units(const uint16_t *u, int64_t n) {
   int64_t blen = 0, i;
-  int ascii = 1;
   tystr *s;
   char *p;
-  for (i = 0; i < n; i++) {
+  /* Four ASCII units per test, with no alignment requirement on the array. */
+  for (i = 0; i + 4 <= n; i += 4) {
+    uint64_t word;
+    memcpy(&word, u + i, sizeof word);
+    if (word & UINT64_C(0xff80ff80ff80ff80)) break;
+  }
+  while (i < n && u[i] < 0x80) i++;
+  if (i == n) {
+    s = str_alloc(n, n, 1);
+    p = TY_STR_DATA(s);
+    for (i = 0; i < n; i++) p[i] = (char)u[i];
+    p[n] = 0;
+    return s;
+  }
+  blen = i;
+  for (; i < n; i++) {
     uint16_t c = u[i];
     if (c < 0x80) {
       blen += 1;
     } else if (c < 0x800) {
       blen += 2;
-      ascii = 0;
     } else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n && u[i + 1] >= 0xDC00 &&
                u[i + 1] <= 0xDFFF) {
       blen += 4;
-      ascii = 0;
       i++;
     } else {
       blen += 3;
-      ascii = 0;
     }
   }
-  s = str_alloc(blen, n, ascii);
+  s = str_alloc(blen, n, 0);
   p = TY_STR_DATA(s);
   for (i = 0; i < n; i++) {
     uint16_t c = u[i];
@@ -4167,46 +4247,51 @@ tystr *ty_str_concatN(int64_t n, tystr **parts) {
   return r;
 }
 
-/* Digit count by threshold comparison, not division: the measuring
-   pass of ty_str_concatV must not pay for the divisions the copy pass
-   pays once. One entry per digit past the first; a long's magnitude is
-   under 10^19, so eighteen entries cover every value. */
-static inline __attribute__((always_inline)) int64_t long_dec_len(int64_t v) {
-  static const uint64_t pow10[] = {
-      10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+static const uint64_t decimal_powers[] = {
+      1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
       100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL,
       1000000000000ULL, 10000000000000ULL, 100000000000000ULL,
       1000000000000000ULL, 10000000000000000ULL, 100000000000000000ULL,
-      1000000000000000000ULL};
-  uint64_t u = (uint64_t)v;
-  int64_t n = 1;
-  int64_t i;
-  if (v < 0) { u = 0 - u; n = 2; }
-  for (i = 0; i < 18 && u >= pow10[i]; i++) n++;
-  return n;
+      1000000000000000000ULL, 10000000000000000000ULL};
+
+/* floor(bits * log10(2)) is exact with 1233/4096 for bits 1..64.
+   The top bit narrows the digit count to two possibilities. */
+int64_t ty_long_dec_len(int64_t v) {
+  uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+  unsigned bits = 64 - __builtin_clzll(u | 1);
+  unsigned exponent = bits * 1233 / 4096;
+  return exponent + (u >= decimal_powers[exponent] || !u) + (v < 0);
 }
 
-/* The decimal text of v at out, which must hold long_dec_len(v) bytes.
-   Digits are built backwards in a scratch array, as ty_str_of_long
-   builds them, then copied forwards: one division per digit, once. */
+/* End the strip before the next width change, including the minus sign.
+   For example, -100 keeps four characters only until -99. */
+int64_t ty_int_strip_digits(int32_t start, int64_t *end) {
+  int64_t width = ty_long_dec_len(start);
+  int64_t next = start < 0 ? 1 - (int64_t)decimal_powers[width - 2]
+                           : (int64_t)decimal_powers[width];
+  if (*end > next) *end = next;
+  return width;
+}
+
+/* Write backwards into the final slice, two digits per division. */
 static char *long_put(char *out, int64_t v) {
-  char tmp[24];
-  char *p = tmp + sizeof tmp;
-  uint64_t u = (uint64_t)v;
-  int neg = v < 0;
-  int64_t n;
-  if (neg) u = 0 - u;
-  do {
-    *--p = (char)('0' + (int)(u % 10));
-    u /= 10;
-  } while (u);
-  if (neg) *--p = '-';
-  n = (int64_t)(tmp + sizeof tmp - p);
-  /* str_copy, not memcpy: at bench_string's digit counts the copy is one
-     or two word copies, where a variable-size memcpy is a PLT call into
-     glibc's memmove -- measurably a third of the loop. */
-  str_copy(out, p, n);
-  return out + n;
+  static const char pairs[] =
+      "0001020304050607080910111213141516171819"
+      "2021222324252627282930313233343536373839"
+      "4041424344454647484950515253545556575859"
+      "6061626364656667686970717273747576777879"
+      "8081828384858687888990919293949596979899";
+  uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+  char *end = out + ty_long_dec_len(v), *p = end;
+  while (u >= 100) {
+    p -= 2;
+    memcpy(p, pairs + 2 * (u % 100), 2);
+    u /= 100;
+  }
+  if (u < 10) p[-1] = (char)('0' + u);
+  else memcpy(p - 2, pairs + 2 * u, 2);
+  if (v < 0) *out = '-';
+  return end;
 }
 
 /* Whether the next part at or after idx (skipping empty string parts, which
@@ -4254,7 +4339,7 @@ static tystr *ty_str_concatV_slow(int64_t n, tystr **parts, const int64_t *prims
     int kind = kinds ? kinds[i] : 0;
     int64_t prim = prims ? prims[i] : 0;
     if (kind == TY_CONCAT_LONG) {
-      int64_t dlen = long_dec_len(prim);
+      int64_t dlen = ty_long_dec_len(prim);
       blen += dlen;
       ulen += dlen;
       prev_ends_high = 0;
@@ -4362,20 +4447,12 @@ static tystr *ty_str_concatV_slow(int64_t n, tystr **parts, const int64_t *prims
   return r;
 }
 
-/* The common chain: every part a string part with only ASCII in it, a long,
-   or a bool. No part can end or start with a surrogate half -- an ASCII
-   string holds none, a long's digits and a bool's literal are ASCII, and a
-   char part, the one kind that could hold a half on its own, is excluded --
-   so no join can occur, the byte total is the plain sum, and neither pass
-   carries join state. That leanness is the point: when the optimiser cannot
-   flatten the general passes' per-part join tests into the caller's loop,
-   they cost more than the temporary allocation this call exists to save,
-   which is exactly the bench_string shape (two literals and an int).
-   Anything outside the shape goes to the general implementation above,
-   which remeasures from the parts; landing here cost one kind test. */
+/* A join needs a trailing high surrogate before the final part. All other
+   strings can be copied verbatim, including multibyte and supplementary text. */
 tystr *ty_str_concatV(int64_t n, tystr **parts, const int64_t *prims,
                       const int32_t *kinds) {
   int64_t i, blen = 0, ulen = 0;
+  int ascii = 1;
   tystr *r;
   char *out;
   if (n <= 0) return ty_str_intern("");
@@ -4383,7 +4460,7 @@ tystr *ty_str_concatV(int64_t n, tystr **parts, const int64_t *prims,
     int kind = kinds ? kinds[i] : 0;
     int64_t prim = prims ? prims[i] : 0;
     if (kind == TY_CONCAT_LONG) {
-      int64_t dlen = long_dec_len(prim);
+      int64_t dlen = ty_long_dec_len(prim);
       blen += dlen;
       ulen += dlen;
     } else if (kind == TY_CONCAT_BOOL) {
@@ -4399,15 +4476,17 @@ tystr *ty_str_concatV(int64_t n, tystr **parts, const int64_t *prims,
         ulen += 4;
       } else if (s->blen == 0) {
         continue;
-      } else if (!TY_STR_ASCII(s)) {
-        return ty_str_concatV_slow(n, parts, prims, kinds);
       } else {
+        if (!TY_STR_ASCII(s)) {
+          if (i + 1 < n && str_ends_high(s)) return ty_str_concatV_slow(n, parts, prims, kinds);
+          ascii = 0;
+        }
         blen += s->blen;
         ulen += s->ulen;
       }
     }
   }
-  r = str_alloc(blen, ulen, 1);
+  r = str_alloc(blen, ulen, ascii);
   out = TY_STR_DATA(r);
   for (i = 0; i < n; i++) {
     int kind = kinds ? kinds[i] : 0;
@@ -4514,29 +4593,9 @@ int32_t ty_obj_hash(void *o) {
 int32_t ty_obj_eq(void *a, void *b) { return a == b; }
 
 tystr *ty_str_of_long(int64_t v) {
-  /* Decimal, the way %lld spells it, without going through printf. bench_string
-     spent two thirds of its time here: every `+` that touches an int formats
-     one, and snprintf's format parsing and locale checks cost more than the
-     digits themselves. The magnitude is taken unsigned, which is also what
-     makes INT64_MIN print without overflowing a signed negation. */
-  char buf[24];
-  char *p = buf + sizeof buf;
-  uint64_t u = (uint64_t)v;
-  int neg = v < 0;
-  tystr *s;
-  int64_t len;
-  if (neg) u = 0 - u;
-  do {
-    *--p = (char)('0' + (int)(u % 10));
-    u /= 10;
-  } while (u);
-  if (neg) *--p = '-';
-  /* Digits and a minus are ASCII, so both lengths are the byte count and
-     there is nothing to measure. */
-  len = (int64_t)(buf + sizeof buf - p);
-  s = str_alloc(len, len, 1);
-  str_copy(TY_STR_DATA(s), p, len);
-  TY_STR_DATA(s)[len] = 0;
+  int64_t len = ty_long_dec_len(v);
+  tystr *s = str_alloc(len, len, 1);
+  *long_put(TY_STR_DATA(s), v) = 0;
   return s;
 }
 tystr *ty_str_of_int(int64_t v) { return ty_str_of_long(v); }
@@ -4717,29 +4776,26 @@ static int str_unit_range_eq(tystr *s, int64_t k, tystr *p) {
    haystack spells the pair as one four-byte sequence. Every other needle's
    bytes are the haystack's bytes wherever its units match. */
 static int str_cuts_pair(tystr *sub) {
-  if (sub->ulen == 0) return 0;
-  return unit_is_low(str_unit_at(sub, 0)) || unit_is_high(str_unit_at(sub, sub->ulen - 1));
+  return sub->blen >= 3 && (str_starts_low(sub) || str_ends_high(sub));
 }
 
 /* The smallest unit index k >= from where `sub` occurs, or -1.
 
    Where the needle's bytes are the haystack's bytes wherever its units match --
-   which is every needle but the surrogate-cutting one, and every `from` but one
-   inside a pair -- the scan is over bytes: a canonical needle can only match at
+   which is every needle but the surrogate-cutting one -- the scan is over
+   bytes: a canonical needle can only match at
    a sequence start, so a byte match is a unit match, the scan gets to be
    memcmp, and the answer is that offset translated back into a unit index.
    Otherwise the walk is over units, which is slower and is the only thing that
    can see a match that sits inside a four-byte sequence. */
 static int64_t str_find(tystr *s, tystr *sub, int64_t from) {
   const char *d, *p;
-  int64_t at, limit;
-  if (sub->ulen == 0) return from <= s->ulen ? from : (int64_t)s->ulen;
+  int64_t at, limit, start;
+  int into;
   if (from < 0) from = 0;
+  if (sub->ulen == 0) return from <= s->ulen ? from : (int64_t)s->ulen;
   if (from > s->ulen - sub->ulen) return -1;
-  /* A needle that can sit inside a pair, or a range that starts inside one,
-     needs the unit walk: the byte scan cannot see those matches at all, and it
-     would answer -1 where Java answers an index. */
-  if (str_cuts_pair(sub) || !str_on_boundary(s, from)) {
+  if (str_cuts_pair(sub)) {
     tyucur c;
     int64_t k;
     uint16_t first = str_unit_at(sub, 0);
@@ -4751,14 +4807,23 @@ static int64_t str_find(tystr *s, tystr *sub, int64_t from) {
   }
   d = TY_STR_DATA(s);
   p = TY_STR_DATA(sub);
-  at = from == 0 ? 0 : str_byte_at(s, from);
+  start = str_byte_of(s, from, &into);
+  if (into) {
+    start += 4;
+    from++;
+  }
   limit = s->blen - sub->blen;
-  for (; at <= limit; at++) {
-    int64_t k;
-    if (d[at] != p[0]) continue;
-    if (memcmp(d + at, p, (size_t)sub->blen) != 0) continue;
-    k = unit_of_byte(s, at);
-    if (k >= from) return k;
+  for (at = start; at <= limit; at++) {
+    const char *hit = memchr(d + at, (unsigned char)p[0], (size_t)(limit - at + 1));
+    if (!hit) return -1;
+    at = hit - d;
+    if (sub->blen == 1 || (hit[sub->blen - 1] == p[sub->blen - 1] &&
+                           memcmp(hit, p, (size_t)sub->blen) == 0)) {
+      if (TY_STR_ASCII(s)) return at;
+      int64_t unit = from + units_between(s, start, at);
+      remember_pos(s, unit + sub->ulen, at + sub->blen);
+      return unit;
+    }
   }
   return -1;
 }
@@ -6192,18 +6257,27 @@ static int64_t find_cp(tystr *s, int32_t ch, int64_t from) {
   if (from >= s->ulen) return -1;
   if (ch <= 0xFFFF) {
     uint16_t want = (uint16_t)ch;
-    if (TY_STR_ASCII(s)) {
+    if (want < 0x80) {
       const char *d = TY_STR_DATA(s);
-      if (want >= 0x80) return -1;
-      for (i = from; i < s->blen; i++)
-        if ((unsigned char)d[i] == want) return i;
-      return -1;
+      int into;
+      int64_t start = str_byte_of(s, from, &into);
+      const char *hit = memchr(d + start, want, (size_t)(s->blen - start));
+      if (!hit) return -1;
+      if (TY_STR_ASCII(s)) return hit - d;
+      int64_t unit = from - into + units_between(s, start, hit - d);
+      remember_pos(s, unit + 1, hit - d + 1);
+      return unit;
     }
+    if (TY_STR_ASCII(s)) return -1;
     {
       tyucur c;
       ucur_at(&c, s, from);
-      for (i = from; i < s->ulen; i++)
-        if (ucur_next(&c) == want) return i;
+      for (i = from; i < s->ulen; i++) {
+        if (ucur_next(&c) == want) {
+          if (!c.half) remember_pos(s, i + 1, c.at);
+          return i;
+        }
+      }
       return -1;
     }
   }
@@ -6218,7 +6292,10 @@ static int64_t find_cp(tystr *s, int32_t ch, int64_t from) {
     for (i = from; i + 1 < s->ulen; i++) {
       a = b;
       b = ucur_next(&c);
-      if (a == hi && b == lo) return i;
+      if (a == hi && b == lo) {
+        remember_pos(s, i + 2, c.at);
+        return i;
+      }
     }
     return -1;
   }
@@ -6241,20 +6318,19 @@ int32_t ty_str_lastindexof(tystr *s, tystr *sub) {
 }
 /* Java's lastIndexOf answers the largest k <= from at which the needle starts;
    for a needle that is empty that is min(from, length). `from` is clamped the
-   way Java clamps it, by the unit counts. The needle that can sit inside a pair
-   -- or a `from` that does -- takes the unit walk, because the byte scan cannot
-   see those matches; where it can, the scan runs backwards by bytes and the
-   answer is the first offset it finds, capped at the sequence holding `from`. */
+   way Java clamps it, by the unit counts. A needle that can cut a pair needs
+   a unit walk; other matches start no later than the sequence holding from. */
 int32_t ty_str_lastindexof_from(tystr *s, tystr *sub, int32_t from) {
   const char *d, *p;
-  int64_t at, max;
+  int64_t at, max, start;
+  int into;
   if (!s || !sub) ty_npe();
   if (from < 0) return -1;
   max = s->ulen - sub->ulen;
   if (from > max) from = (int32_t)max;
   if (sub->ulen == 0) return from < 0 ? -1 : from;
   if (from < 0) return -1;
-  if (str_cuts_pair(sub) || !str_on_boundary(s, from)) {
+  if (str_cuts_pair(sub)) {
     int64_t k;
     for (k = from; k >= 0; k--)
       if (str_unit_range_eq(s, k, sub)) return (int32_t)k;
@@ -6262,41 +6338,56 @@ int32_t ty_str_lastindexof_from(tystr *s, tystr *sub, int32_t from) {
   }
   d = TY_STR_DATA(s);
   p = TY_STR_DATA(sub);
-  at = str_byte_at(s, from);
+  if (from == max) {
+    start = s->blen;
+    from = s->ulen;
+    into = 0;
+  } else {
+    start = str_byte_of(s, from, &into);
+  }
+  at = start;
   if (at > s->blen - sub->blen) at = s->blen - sub->blen;
   for (; at >= 0; at--) {
     if (d[at] != p[0]) continue;
-    if (memcmp(d + at, p, (size_t)sub->blen) == 0) return (int32_t)unit_of_byte(s, at);
+    if (sub->blen == 1 || memcmp(d + at, p, (size_t)sub->blen) == 0) {
+      if (TY_STR_ASCII(s)) return (int32_t)at;
+      int64_t unit = from - into - units_between(s, at, start);
+      remember_pos(s, unit, at);
+      return (int32_t)unit;
+    }
   }
   return -1;
 }
 static int64_t rfind_cp(tystr *s, int32_t ch, int64_t from) {
-  int64_t i;
-  if (ch < 0 || ch > 0x10FFFF) return -1;
-  if (from < 0) return -1;
-  if (ch > 0xFFFF) {
-    int32_t hi = 0xD800 + ((ch - 0x10000) >> 10);
-    int32_t lo = 0xDC00 + ((ch - 0x10000) & 0x3FF);
-    if (from > s->ulen - 2) from = s->ulen - 2;
-    for (i = from; i >= 0; i--)
-      if (str_unit_at(s, i) == (uint16_t)hi && str_unit_at(s, i + 1) == (uint16_t)lo)
-        return i;
+  const char *d = TY_STR_DATA(s);
+  if (ch < 0 || ch > 0x10FFFF || from < 0 || !s->ulen) return -1;
+  if (from >= s->ulen) from = s->ulen - 1;
+  if (TY_STR_ASCII(s)) {
+    if (ch >= 0x80) return -1;
+    for (int64_t i = from; i >= 0; i--)
+      if ((unsigned char)d[i] == ch) return i;
     return -1;
   }
-  {
-    uint16_t want = (uint16_t)ch;
-    if (TY_STR_ASCII(s)) {
-      const char *d = TY_STR_DATA(s);
-      if (from > s->blen - 1) from = s->blen - 1;
-      if (want >= 0x80) return -1;
-      for (i = from; i >= 0; i--)
-        if ((unsigned char)d[i] == want) return i;
-      return -1;
+  /* Locate one sequence, then walk its predecessors without restarting a
+     breadcrumb lookup at each unit. from bounds the start, not the end. */
+  int into;
+  int64_t at = str_byte_of(s, from, &into);
+  int64_t unit = from - into;
+  for (;;) {
+    int n = seq_len_in(d, s->blen, at);
+    int32_t cp = seq_cp(d + at, n);
+    if (cp == ch) {
+      remember_pos(s, unit, at);
+      return unit;
     }
-    if (from > s->ulen - 1) from = s->ulen - 1;
-    for (i = from; i >= 0; i--)
-      if (str_unit_at(s, i) == want) return i;
-    return -1;
+    if (n == 4) {
+      int32_t pair = cp - 0x10000;
+      if (unit + 1 <= from && ch == 0xDC00 + (pair & 0x3FF)) return unit + 1;
+      if (ch == 0xD800 + (pair >> 10)) return unit;
+    }
+    if (at == 0) return -1;
+    at = prev_sequence(d, at);
+    unit -= seq_len(d + at) == 4 ? 2 : 1;
   }
 }
 int32_t ty_str_lastindexof_ch(tystr *s, int32_t c) {
@@ -6354,7 +6445,6 @@ tystr *ty_str_strip_trailing(tystr *s) {
    zero is the empty string, and the result is the receiver repeated. */
 tystr *ty_str_repeat(tystr *s, int32_t n) {
   tystr *r;
-  int64_t i;
   int join;
   if (!s) ty_npe();
   if (n < 0) ty_throw((tyobj *)ty_illarg("count is negative"));
@@ -6366,7 +6456,18 @@ tystr *ty_str_repeat(tystr *s, int32_t n) {
      form. An ASCII receiver cannot have a seam: it holds no surrogate. */
   join = n > 1 && str_ends_high(s) && str_starts_low(s);
   r = str_alloc((int64_t)n * s->blen, (int64_t)n * s->ulen, TY_STR_ASCII(s));
-  for (i = 0; i < n; i++) memcpy(TY_STR_DATA(r) + i * s->blen, TY_STR_DATA(s), (size_t)s->blen);
+  char *out = TY_STR_DATA(r);
+  if (s->blen == 1) {
+    memset(out, (unsigned char)TY_STR_DATA(s)[0], (size_t)n);
+  } else {
+    memcpy(out, TY_STR_DATA(s), (size_t)s->blen);
+    for (int64_t used = s->blen; used < r->blen;) {
+      int64_t left = r->blen - used;
+      int64_t count = used < left ? used : left;
+      memcpy(out + used, out, (size_t)count);
+      used += count;
+    }
+  }
   /* The terminator is written either way: str_finish writes it at the folded
      length, and without a fold it is the byte just past the copies -- which
      the unzeroed allocation left holding whatever the block held before. */
@@ -6887,11 +6988,44 @@ void *ty_sb_insert_str(void *p, int32_t at, tystr *s) {
 void *ty_sb_insert_obj(void *p, int32_t at, void *o) {
   return ty_sb_insert_str(p, at, ty_str_of_obj(o));
 }
+
+/* Primitive text is ASCII. Widen directly into the final buffer, growing
+   once for the whole value so capacity() is unchanged. */
+static void *sb_insert_ascii(tySB *sb, int64_t at, const char *text, int64_t n) {
+  ty_sb_reserve(sb, n);
+  if (at != sb->len)
+    memmove(sb->buf + at + n, sb->buf + at, (size_t)(sb->len - at) * sizeof(uint16_t));
+  for (int64_t i = 0; i < n; i++) sb->buf[at + i] = (uint16_t)text[i];
+  sb->len += n;
+  return sb;
+}
+
+static void *sb_insert_number(tySB *sb, int64_t at, int64_t v) {
+  char digits[sizeof "-9223372036854775808" - 1];
+  char *end = long_put(digits, v);
+  return sb_insert_ascii(sb, at, digits, end - digits);
+}
+
+static void *sb_insert_boolean(tySB *sb, int64_t at, int32_t v) {
+  return v ? sb_insert_ascii(sb, at, "true", 4) : sb_insert_ascii(sb, at, "false", 5);
+}
+
+void *ty_sb_append_long(void *p, int64_t v) {
+  tySB *sb = (tySB *)p;
+  if (!sb) ty_npe();
+  return sb_insert_number(sb, sb->len, v);
+}
+void *ty_sb_append_int(void *p, int64_t v) { return ty_sb_append_long(p, v); }
+void *ty_sb_append_bool(void *p, int32_t v) {
+  tySB *sb = (tySB *)p;
+  if (!sb) ty_npe();
+  return sb_insert_boolean(sb, sb->len, v);
+}
 void *ty_sb_insert_int(void *p, int32_t at, int64_t v) {
-  return ty_sb_insert_str(p, at, ty_str_of_int(v));
+  return sb_insert_number(sb_checked(p, at), at, v);
 }
 void *ty_sb_insert_long(void *p, int32_t at, int64_t v) {
-  return ty_sb_insert_str(p, at, ty_str_of_int(v));
+  return ty_sb_insert_int(p, at, v);
 }
 void *ty_sb_insert_float(void *p, int32_t at, float v) {
   return ty_sb_insert_str(p, at, ty_str_of_float(v));
@@ -6900,7 +7034,7 @@ void *ty_sb_insert_double(void *p, int32_t at, double v) {
   return ty_sb_insert_str(p, at, ty_str_of_double(v));
 }
 void *ty_sb_insert_bool(void *p, int32_t at, int32_t v) {
-  return ty_sb_insert_str(p, at, ty_str_of_bool(v));
+  return sb_insert_boolean(sb_checked(p, at), at, v);
 }
 void *ty_sb_insert_char(void *p, int32_t at, uint16_t c) {
   tySB *sb = sb_checked(p, at);

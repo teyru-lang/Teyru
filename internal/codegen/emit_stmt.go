@@ -54,6 +54,8 @@ func (e *Emitter) emitBlockInner(b *ast.Block) {
 	   this one, which is the case a kill written inside a branch would get
 	   wrong. */
 	decls := e.declInBlock(b)
+	prevInit := e.initialized
+	defer func() { e.initialized = prevInit }()
 	texts := make([]string, len(b.Stmts))
 	uses := make([]map[*ast.Var]bool, len(b.Stmts))
 	for i, s := range b.Stmts {
@@ -61,6 +63,18 @@ func (e *Emitter) emitBlockInner(b *ast.Block) {
 		outer := e.useNow
 		e.useNow = map[*ast.Var]bool{}
 		texts[i] = e.capture(func() { e.stmt(s) })
+		// A completed, unconditional static read dominates subsequent statements
+		// in this block, including loops. Never propagate across a catch or a
+		// finally that the emitter may also generate on an earlier exit path.
+		if !e.fnTry && !e.libraryCode() {
+			if decl, ok := s.(*ast.LocalVar); ok {
+				for _, d := range decl.Vars {
+					if cl := e.initializedByRead(d.Init); cl != nil {
+						e.initialized = cl
+					}
+				}
+			}
+		}
 		uses[i] = e.useNow
 		e.useNow = outer
 		/* A use inside a nested statement is a use of this statement too: the
@@ -89,7 +103,7 @@ func (e *Emitter) emitBlockInner(b *ast.Block) {
 		vs := kills[i]
 		sort.Slice(vs, func(a, b int) bool { return e.localName(vs[a]) < e.localName(vs[b]) })
 		for _, v := range vs {
-			if killsOff {
+			if killsOff || e.lengthOnly[v] {
 				continue
 			}
 			e.line("%s = NULL;\n", e.localName(v))
@@ -242,19 +256,44 @@ func (e *Emitter) stmtBody(s ast.Stmt) {
 		// the update lives at the end of the body, so both an unlabelled
 		// continue and a labelled one must jump over the rest of the body
 		cont := e.tmpName()
-		e.pushSpLoop(e.spElideFor(v))
+		elided := e.spElideFor(v)
+		e.pushSpLoop(elided)
 		e.line("while (%s) {\n", cond)
 		e.indent++
 		e.safepoint()
+		var strip *loopStrip
+		if !elided && !e.fnTry && !e.libraryCode() {
+			if i, limit := stripMineVars(v); i != nil {
+				strip = &loopStrip{counter: i, bound: limit}
+			}
+		}
 		e.pushLoop(cont)
-		e.stmtAsBlock(v.Body)
+		if strip != nil {
+			e.emitStrip(strip, v.Body, labels, cont)
+		} else {
+			var sum, prior, rounds string
+			if !e.split && !e.dbg.On && !e.fnTry && !e.libraryCode() {
+				if acc, limit := e.repeatedReduction(v); acc != nil {
+					sum, prior, rounds = e.localName(acc), e.tmpName(), e.localName(limit)
+					e.line("uint64_t %s = (uint64_t)%s;\n", prior, sum)
+				}
+			}
+			e.stmtAsBlock(v.Body)
+			if sum != "" {
+				// Another registered thread may change the data between passes.
+				e.line("if (ty_thread_list() == ty_self && !ty_self->next) {\n")
+				e.line("  %s = (int64_t)(%s + ((uint64_t)%s - %s) * (uint64_t)%s);\n", sum, prior, sum, prior, rounds)
+				e.line("  break;\n")
+				e.line("}\n")
+			}
+			e.contLabels(labels)
+			e.line("%s: ;\n", cont)
+			if len(up) > 0 {
+				e.line("%s;\n", strings.Join(up, ", "))
+			}
+		}
 		e.popLoop()
 		e.popSpLoop()
-		e.contLabels(labels)
-		e.line("%s: ;\n", cont)
-		if len(up) > 0 {
-			e.line("%s;\n", strings.Join(up, ", "))
-		}
 		e.indent--
 		e.line("}\n")
 		e.indent--
@@ -543,6 +582,17 @@ func (e *Emitter) localVar(v *ast.LocalVar) {
 		}
 		ct := e.ctype(vd.Sym.Type)
 		name := e.localName(vd.Sym)
+		if e.lengthOnly[vd.Sym] {
+			e.line("int32_t %s = (int32_t)(%s);\n", name, e.concatUnits(vd.Init))
+			continue
+		}
+		if lit, ok := vd.Init.(*ast.Literal); ok && lit.Kind == ast.LitString &&
+			vd.Sym.Assigns == 0 && !vd.Sym.Captured && !e.libraryCode() {
+			if e.literalUnits == nil {
+				e.literalUnits = make(map[*ast.Var]int)
+			}
+			e.literalUnits[vd.Sym] = literalLayoutOf(lit.Str).units
+		}
 		if e.fnTry {
 			// See the comment where fnTry is set: a value that has to survive a
 			// longjmp is indeterminate unless it is volatile, and a stack
@@ -565,13 +615,42 @@ func (e *Emitter) localVar(v *ast.LocalVar) {
 			e.stackNew(vd, nw, ct, name)
 			continue
 		}
+		if a, ok := vd.Init.(*ast.NewArray); ok && a.Init == nil && len(a.Dims) > 0 &&
+			vd.Sym.Assigns == 0 && !vd.Sym.Captured {
+			if n, ok := spIntLiteral(a.Dims[0]); ok && n >= 0 && n <= 1<<31-1 {
+				if e.arrays == nil {
+					e.arrays = make(map[*ast.Var]arrayFacts)
+				}
+				facts := arrayFacts{length: n}
+				if t, ok := a.GetType().(*ast.ArrayType); ok {
+					facts.component = e.refElemClass(t.Elem)
+				}
+				e.arrays[vd.Sym] = facts
+			}
+		}
 		// An `instanceof` pattern binds a variable whose scope is the rest of
 		// the expression, so `boolean b = o instanceof String s && s.length() > 0`
 		// is legal Java. Declare it here, before the statement that reads it:
 		// without this the emitted C named a variable that was never declared,
 		// and the compiler reported it as a C error in generated code.
 		e.hoistPatterns(vd.Init)
-		e.line("%s %s = %s;\n", ct, name, e.coerce(e.expr(vd.Init), vd.Init.GetType(), vd.Sym.Type))
+		// A call result going straight into a mapped local has no intervening
+		// safepoint. Its arguments still get their normal in-flight slots.
+		var init string
+		if _, call := vd.Init.(*ast.Call); call && ast.IsRef(vd.Init.GetType()) && ast.IsRef(vd.Sym.Type) {
+			init = e.exprRaw(vd.Init)
+		} else {
+			init = e.expr(vd.Init)
+		}
+		value := e.coerce(init, vd.Init.GetType(), vd.Sym.Type)
+		if e.strip != nil && e.frameMap && !e.dbg.On && ast.IsRef(vd.Sym.Type) && !vd.Sym.Captured {
+			// Register one stable address per strip. The initializer, last-use
+			// kill and any in-flight argument roots stay in the original body.
+			e.strip.roots = append(e.strip.roots, vd.Sym)
+			e.line("%s = %s;\n", name, value)
+		} else {
+			e.line("%s %s = %s;\n", ct, name, value)
+		}
 		e.clearPatterns()
 	}
 }
@@ -746,7 +825,14 @@ func (e *Emitter) argsFor(recv seqOperand, list []ast.Expr, m *ast.Method, call 
 				want = m.Params[i]
 			}
 		}
-		parts = append(parts, seqOperand{x: a, text: e.coerce(e.expr(a), a.GetType(), want)})
+		if s := e.strip; s != nil && spIdentVar(a) == s.counter && ast.IsPrim(want, ast.Long) {
+			if s.wide == "" {
+				s.wide = e.tmpName()
+			}
+			parts = append(parts, seqOperand{x: a, text: s.wide})
+		} else {
+			parts = append(parts, seqOperand{x: a, text: e.coerce(e.expr(a), a.GetType(), want)})
+		}
 	}
 	// varargs packing, unless overload resolution chose to pass the array itself
 	if m != nil && m.Varargs {
@@ -948,7 +1034,7 @@ func (e *Emitter) syncBlock(lock string, nullTest bool, body func()) {
 // body allocates nothing, so it needs no poll -- is wrong even where the
 // premise is true.
 //
-// The one case with a bound is nested inside a poll: a countable loop
+// One case with a bound is nested inside a poll: a countable loop
 // (spElideFor) whose trip count is a literal bound of at most
 // safepointElideMaxTrips, directly inside a loop that polls every
 // iteration. The enclosing poll then bounds the delay: a collection waits
@@ -1031,7 +1117,76 @@ func (e *Emitter) spElideFor(v *ast.For) bool {
 	if !ok || up.Op != "++" || spIdentVar(up.X) != sym {
 		return false
 	}
-	return !spAssignsVar(v.Body, sym)
+	return stableLoopBody(v.Body, sym, nil)
+}
+
+type loopStrip struct {
+	counter, bound *ast.Var
+	wide, digits   string
+	roots          []*ast.Var
+}
+
+// Emit the body once to discover whether it needs a widened counter or a
+// constant decimal width. In the latter case split at powers of ten too.
+func (e *Emitter) emitStrip(s *loopStrip, body ast.Stmt, labels []string, cont string) {
+	i, bound, end := e.localName(s.counter), e.localName(s.bound), e.tmpName()
+	prev := e.strip
+	e.strip = s
+	e.indent++
+	text := e.capture(func() { e.stmtAsBlock(body) })
+	e.indent--
+	e.strip = prev
+	for _, root := range s.roots {
+		e.line("%s %s = NULL;\n", e.ctype(root.Type), e.localName(root))
+	}
+	e.line("int64_t %s = (int64_t)%s + %d;\n", end, i, safepointElideMaxTrips)
+	e.line("if (%s > %s) %s = %s;\n", end, bound, end, bound)
+	if s.digits != "" {
+		e.line("int64_t %s = ty_int_strip_digits(%s, &%s);\n", s.digits, i, end)
+	}
+	if s.wide != "" {
+		e.line("for (int64_t %s = %s; %s < %s; ++%s) {\n", s.wide, i, s.wide, end, s.wide)
+		e.line("  %s = (int32_t)%s;\n", i, s.wide)
+	} else {
+		e.line("do {\n")
+	}
+	e.indent++
+	e.code.WriteString(text)
+	e.contLabels(labels)
+	e.line("%s: ;\n", cont)
+	for _, root := range s.roots {
+		e.line("%s = NULL;\n", e.localName(root))
+	}
+	e.indent--
+	if s.wide != "" {
+		e.line("}\n")
+		e.line("%s = (int32_t)%s;\n", i, end)
+	} else {
+		e.line("} while (++%s < %s);\n", i, end)
+	}
+}
+
+// Strip mining polls once per bounded run of a dynamic int loop. A strict
+// upper bound ensures that the final increment cannot wrap.
+func stripMineVars(v *ast.For) (*ast.Var, *ast.Var) {
+	cond, ok := v.Cond.(*ast.Binary)
+	if !ok || cond.Op != "<" || len(v.Update) != 1 {
+		return nil, nil
+	}
+	i, limit := spIdentVar(cond.X), spIdentVar(cond.Y)
+	for _, sym := range []*ast.Var{i, limit} {
+		if sym == nil || sym.Captured || sym.Field != nil {
+			return nil, nil
+		}
+		if p, ok := sym.Type.(*ast.PrimType); !ok || p.Kind != ast.Int {
+			return nil, nil
+		}
+	}
+	up, ok := v.Update[0].(*ast.Unary)
+	if !ok || up.Op != "++" || spIdentVar(up.X) != i || i == limit || !stableLoopBody(v.Body, i, limit) {
+		return nil, nil
+	}
+	return i, limit
 }
 
 // spTypeRange is the range of the C object a numeric local is emitted as
@@ -1107,7 +1262,7 @@ func spIntLiteral(e ast.Expr) (int64, bool) {
 
 // spIdentVar reads the local a plain identifier names, or nil.
 func spIdentVar(e ast.Expr) *ast.Var {
-	if id, ok := e.(*ast.Ident); ok {
+	if id, ok := e.(*ast.Ident); ok && id != nil {
 		if s, ok := id.Ref.(*ast.Var); ok {
 			return s
 		}
@@ -1115,32 +1270,30 @@ func spIdentVar(e ast.Expr) *ast.Var {
 	return nil
 }
 
-// spAssignsVar reports whether anything in body writes sym: an assignment
-// or increment to it, or a lambda capturing it (a closure could write its
-// captured copy where this loop would not see the trip count change). The
-// walk is reflectScan walk, the tree walk the reflection scan uses; it
-// visits every statement and expression in body.
-func spAssignsVar(body ast.Stmt, sym *ast.Var) bool {
+// Strips (limit != nil) must not redirect a break to the synthetic loop or
+// multiply the interval of a nested loop whose own poll might be elided.
+func stableLoopBody(body ast.Stmt, counter, limit *ast.Var) bool {
+	tracked := func(s *ast.Var) bool { return s != nil && (s == counter || s == limit) }
 	bad := false
 	(&reflectScan{}).walk(body, func(node any) {
 		switch t := node.(type) {
+		case *ast.For, *ast.ForEach, *ast.While, *ast.DoWhile, *ast.Break:
+			bad = bad || limit != nil
 		case *ast.Assign:
-			if spIdentVar(t.X) == sym {
-				bad = true
-			}
+			bad = bad || tracked(spIdentVar(t.X))
 		case *ast.Unary:
-			if (t.Op == "++" || t.Op == "--") && spIdentVar(t.X) == sym {
+			if (t.Op == "++" || t.Op == "--") && tracked(spIdentVar(t.X)) {
 				bad = true
 			}
 		case *ast.Lambda:
 			for _, c := range t.Captures {
-				if c == sym {
+				if tracked(c) {
 					bad = true
 				}
 			}
 		}
 	})
-	return bad
+	return !bad
 }
 
 func (e *Emitter) selectorOf(cl *ast.Class, name string) int {

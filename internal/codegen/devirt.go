@@ -46,7 +46,7 @@ type devirtPlan struct {
 // returns nil for anything that is not a virtual class method (interface
 // methods go through devirtInterface, statics and privates never dispatch).
 func (e *Emitter) classDevirt(m *ast.Method) *devirtPlan {
-	if m == nil || e.prog == nil || m.Selector >= 0 || m.VIndex < 0 ||
+	if m == nil || e.prog == nil || e.libraryCode() || m.Selector >= 0 || m.VIndex < 0 ||
 		m.IsStatic() || m.Owner == nil || m.Owner.IsInterface() {
 		return nil
 	}

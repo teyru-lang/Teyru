@@ -6,9 +6,11 @@
 #
 #   sh scripts/bench.sh            # both tables, 3 runs each, best time
 #   JAVA=0 sh scripts/bench.sh     # skip the JVM comparison
+#   RUST=1 sh scripts/bench.sh     # add rustc -O where a counterpart exists
 #   RUNS=1 sh scripts/bench.sh     # single run
 #   SHORT_ONLY=1 sh scripts/bench.sh
 #   LONG_ONLY=1 sh scripts/bench.sh
+#   BENCH=bench_gc_slabs sh scripts/bench.sh  # one program, no startup table
 #   LIMIT=120 sh scripts/bench.sh  # seconds a single run may take
 #
 # Two tables because one number per program cannot answer both questions. A few
@@ -63,7 +65,15 @@ fi
 [ -x "$BIN" ] || { echo "bench: $BIN is not an executable" >&2; exit 1; }
 RUNS=${RUNS:-3}
 JAVA=${JAVA:-1}
+RUST=${RUST:-0}
 LIMIT=${LIMIT:-3600}
+if [ -n "${BENCH:-}" ]; then
+  case "$BENCH" in
+    */*|*[!a-zA-Z0-9_]*) echo "bench: invalid name: $BENCH" >&2; exit 1 ;;
+    bench_*) [ -f "examples/$BENCH.teyru" ] || { echo "bench: unknown program: $BENCH" >&2; exit 1; } ;;
+    *) echo "bench: expected a bench_ program name" >&2; exit 1 ;;
+  esac
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"; [ -z "$BIN_TEMP" ] || rm -f "$BIN_TEMP"' EXIT
@@ -98,6 +108,10 @@ printf '# %s %s, %s cpus\n' "$host" "$arch" "$cpus"
 printf '# tree %s (%s)%s, compiler %s\n' "$tree" "$subject" "$dirty" "$binsrc"
 printf '# RUNS=%s JAVA=%s -O2, whole-program wall clock including process start\n' "$RUNS" "$JAVA"
 printf '# load average (1m 5m 15m) entering the tables: %s\n' "$(loadavg)"
+if [ "$RUST" = 1 ]; then
+  rustc --edition=2021 -O examples/bench.rs -o "$TMP/rust-bench"
+  printf '# %s -O; no Rust equivalent for reflection or explicit GC\n' "$(rustc --version)"
+fi
 
 # best: runs the command $RUNS times and prints the smallest wall time
 best() {
@@ -105,7 +119,10 @@ best() {
   out=""
   while [ "$i" -lt "$RUNS" ]; do
     start=$(date +%s.%N)
-    timeout "$LIMIT" "$@" >/dev/null 2>&1 || true
+    timeout "$LIMIT" "$@" >/dev/null || {
+      echo "bench: timed command failed: $*" >&2
+      return 1
+    }
     end=$(date +%s.%N)
     out="$out$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.4f\n", b-a}')
 "
@@ -136,7 +153,8 @@ fmt_ratio() {
 # a check that is right by luck is worse than no check, because the row it broke is
 # the one row that loses and whose factor the README quotes.
 answer_of() {
-  timeout "$LIMIT" "$@" 2>/dev/null | awk 'NF { last = $0 } END { print last }' || true
+  timeout "$LIMIT" "$@" >"$TMP/answer" || return 1
+  awk 'NF { last = $0 } END { if (last == "") exit 1; print last }' "$TMP/answer"
 }
 
 # worst_rss: runs the program $RUNS times and prints the largest peak RSS in kB
@@ -183,6 +201,8 @@ scale_of() {
     bench_oop)        if [ "$2" = long ]; then echo 500000;    else echo 2000;      fi ;;
     bench_alloc)      if [ "$2" = long ]; then echo 800000000; else echo 20000000;  fi ;;
     bench_escape)     if [ "$2" = long ]; then echo 40000000;  else echo 20000000;  fi ;;
+    bench_gc_slabs)   if [ "$2" = long ]; then echo 4096;      else echo 128;       fi ;;
+    bench_search)     if [ "$2" = long ]; then echo 12000;     else echo 1000;      fi ;;
     bench_string)     if [ "$2" = long ]; then echo 16000000;  else echo 200000;   fi ;;
     bench_string_cjk) if [ "$2" = long ]; then echo 4000000;   else echo 200000;    fi ;;
     bench_invoke)     if [ "$2" = long ]; then echo 200000000; else echo 20000000;  fi ;;
@@ -194,18 +214,22 @@ scale_of() {
 # the long runs are where an allocation difference becomes a memory difference.
 table() {
   which=$1
+  extra=""
+  if [ "$RUST" = 1 ]; then extra=$(printf ' %10s' rust); fi
   if [ "$which" = long ]; then
-    printf '\n%-20s %10s %10s %10s %12s\n' program teyru java teyru-java rss
+    printf '\n%-20s %10s %10s %10s %12s%s\n' program teyru java teyru-java rss "$extra"
   else
-    printf '%-20s %10s %10s %10s\n' program teyru java teyru-java
+    printf '%-20s %10s %10s %10s%s\n' program teyru java teyru-java "$extra"
   fi
   for f in examples/bench_*.teyru; do
     [ -f "$f" ] || continue
     name=$(basename "$f" .teyru)
+    if [ -n "${BENCH:-}" ] && [ "$name" != "$BENCH" ]; then continue; fi
     scale=$(scale_of "$name" "$which")
     exe="$TMP/$name.teyru.exe"
     if ! $BIN build -O2 -o "$exe" "$f" >"$TMP/$name.build.log" 2>&1; then
       printf '%-20s %10s\n' "$name" "!build"
+      if [ -n "${BENCH:-}" ]; then cat "$TMP/$name.build.log" >&2; exit 1; fi
       continue
     fi
     if [ -n "$scale" ]; then
@@ -235,6 +259,7 @@ table() {
       continue
     fi
     ratio="-"
+    to=""
     if [ -n "$j" ]; then
       if [ -n "$scale" ]; then
         to=$(answer_of "$exe" "$scale")
@@ -249,15 +274,29 @@ table() {
         ratio=$(awk -v a="$j" -v b="$t" 'BEGIN{ if (b>0) printf "%.2fx", a/b; else print "-" }')
       fi
     fi
+    if [ "$RUST" = 1 ]; then
+      case "$name" in
+        bench_alloc|bench_escape|bench_fib|bench_loop|bench_oop|bench_search|bench_string|bench_string_cjk)
+          if [ -z "$to" ]; then to=$(answer_of "$exe" "$scale"); fi
+          ro=$(answer_of "$TMP/rust-bench" "$name" "$scale")
+          if [ "$to" != "$ro" ]; then
+            extra=$(printf ' %10s' '!(out)')
+          else
+            rt=$(best "$TMP/rust-bench" "$name" "$scale")
+            extra=$(printf ' %9ss' "$rt")
+          fi ;;
+        *) extra=$(printf ' %10s' '-') ;;
+      esac
+    fi
     if [ "$which" = long ]; then
       if [ -n "$scale" ]; then
         r=$(worst_rss "$exe" "$scale")
       else
         r=$(worst_rss "$exe")
       fi
-      printf '%-20s %9ss %9ss %10s %10skB\n' "$name" "$t" "${j:--}" "$ratio" "${r:-?}"
+      printf '%-20s %9ss %9ss %10s %10skB%s\n' "$name" "$t" "${j:--}" "$ratio" "${r:-?}" "$extra"
     else
-      printf '%-20s %9ss %9ss %10s\n' "$name" "$t" "${j:--}" "$ratio"
+      printf '%-20s %9ss %9ss %10s%s\n' "$name" "$t" "${j:--}" "$ratio" "$extra"
     fi
   done
 }
@@ -267,6 +306,10 @@ if [ "${LONG_ONLY:-0}" != "1" ]; then
 fi
 if [ "${SHORT_ONLY:-0}" != "1" ]; then
   table long
+fi
+if [ -n "${BENCH:-}" ]; then
+  printf '# load average (1m 5m 15m) leaving the tables: %s\n' "$(loadavg)"
+  exit 0
 fi
 
 # The three non-program rows of the README table. The JVM side of the size row

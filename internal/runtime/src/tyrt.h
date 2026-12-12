@@ -40,10 +40,10 @@ struct tyobj {
    flags is TY_SF_ASCII when no byte has the high bit set -- then a code unit
    index and a byte offset are the same number, and the index conversions are
    the identity -- and TY_SF_BC once the breadcrumb table has been built. The
-   table is what keeps random access linear in the string's length rather than
-   in the whole of it: bc[k] is the byte offset of code unit 64*k, so reaching
-   unit i1 starts at bc[i1 >> 6] and decodes at most 63 units. It lives inside
-   the string's own block (so the collector has nothing new to trace) and is
+   table stores the byte offset of unit 64*k, complemented if it is the low
+   half of a pair. Indexing starts at that sequence rather than byte zero.
+   It lives inside the string's own block (so the collector has nothing new
+   to trace) and is
    built on first use, because a string that is never indexed should not pay
    for it. */
 typedef struct tystr {
@@ -70,8 +70,8 @@ typedef struct tystr {
 #define TY_STR_BC(s) ((int32_t *)((char *)(s) + TY_STR_BC_OFF((s)->blen)))
 /* Entries, one per 64 code units, plus the entry for unit zero. Only exists
    when the string is not ASCII; an ASCII string needs no index. */
-#define TY_STR_NBC(s) (((s)->flags & TY_SF_ASCII) ? 0 : ((s)->ulen >> 6) + 1)
-#define TY_STR_ASCII(s) (((s)->flags & TY_SF_ASCII) != 0)
+#define TY_STR_ASCII(s) ((__atomic_load_n(&(s)->flags, __ATOMIC_RELAXED) & TY_SF_ASCII) != 0)
+#define TY_STR_NBC(s) (TY_STR_ASCII(s) ? 0 : (s)->ulen / TY_BC_UNITS + 1)
 
 typedef struct tyarr {
   tyobj obj;
@@ -1092,6 +1092,8 @@ tystr *ty_str_of_bytes_all(tyarr *b);
    counts, and `ty_str_blen` is the byte count, which is what the byte-oriented
    boundary -- getBytes, a socket, a file -- means. They agree below 0x80. */
 int64_t ty_str_len(tystr *s);
+int64_t ty_long_dec_len(int64_t v);
+int64_t ty_int_strip_digits(int32_t start, int64_t *end);
 int64_t ty_str_blen(tystr *s);
 tystr *ty_str_concat(tystr *a, tystr *b);
 tystr *ty_str_concatN(int64_t n, tystr **parts);
@@ -1219,14 +1221,16 @@ tyarr *ty_array_clone(tyarr *a, int64_t elemsize);
 
    The generated code inlines this, so the fast path is a compare and a store;
    the compiler's generated store sites pass &cls_<element type> for selem. */
+void ty_array_check_value(tyclass *component, void *v);
 static inline void ty_array_store_ref(tyarr *a, tyclass *selem, int64_t i, void *v) {
   if (!a) ty_npe();
   if (i < 0 || i >= a->len) ty_aioobe(i, a->len);
-  if (a->elemcls != selem && a->elemcls && v &&
-      ((tyobj *)v)->cls != a->elemcls && !ty_instanceof(v, a->elemcls)) {
-    ty_arraystore(v);
-  }
+  if (__builtin_expect(a->elemcls != selem, 0)) ty_array_check_value(a->elemcls, v);
   ((void **)a->data)[i] = v;
+}
+static inline void *ty_array_set_ref(tyarr *a, tyclass *selem, int64_t i, void *v) {
+  ty_array_store_ref(a, selem, i, v);
+  return v;
 }
 void *ty_arr_ptr(tyarr *a, int64_t i);
 void *ty_arr_slot_ref(tyarr *a, int64_t i);

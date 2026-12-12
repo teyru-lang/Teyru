@@ -841,6 +841,269 @@ func readAllowedDiffs(t *testing.T) map[string]allowedDiff {
 	return out
 }
 
+func TestNativeLoopRootsAndInvocation(t *testing.T) {
+	const src = `import java.lang.reflect.*
+class Parent {
+  public int transform(int x) { return x + 1; }
+  public static int negate(int x) { return -x; }
+  public int fail(int x) { throw new RuntimeException("failed"); }
+}
+class Child extends Parent {
+  public int transform(int x) { return x + 2; }
+}
+class Main {
+  static int size = 8
+  static Object[] ring = new Object[size]
+  static int effects
+  static Object value() { effects++; return new Object(); }
+  static String make(int i) { return "item" + i; }
+  static long fill(int n) {
+    int mask = size - 1
+    long sum = 0
+    for (int i = 0 : i < n : i++) {
+      String text = make(i)
+      if (i % 127 == 0) { System.gc(); }
+      if (i % 3 == 0) { continue; }
+      ring[i & mask] = text
+      sum += ((String)ring[i & mask]).length()
+    }
+    return sum
+  }
+  static long run(Parent p, Method a, Method b, int count) throws Exception {
+    Object[] args = new Object[1]
+    long total = 0
+    for (int i = 0 : i < count : i++) {
+      args[0] = i
+      total += (Integer)a.invoke(p, args)
+      total += (Integer)b.invoke(null, args)
+    }
+    return total
+  }
+  public static void main(String[] args) throws Exception {
+    System.out.println(fill(8195))
+    Method a = Parent.class.getDeclaredMethod("transform", int.class)
+    Method b = Parent.class.getMethod("negate", int.class)
+    System.out.println(run(new Parent(), a, b, 4101))
+    System.out.println(run(new Child(), a, b, 4097))
+    try { a.invoke(new Object(), 7); } catch (IllegalArgumentException e) { System.out.println("receiver"); }
+    try { a.invoke(new Parent(), 7, 9); } catch (IllegalArgumentException e) { System.out.println("arity"); }
+    try { Parent.class.getMethod("fail", int.class).invoke(new Parent(), 0); }
+    catch (InvocationTargetException e) { System.out.println(e.getCause().getMessage()); }
+    Object[] narrow = new String[1]
+    try { narrow[0] = value(); } catch (ArrayStoreException e) { System.out.println(effects); }
+    Object[] empty = new Object[0]
+    try { empty[0] = value(); } catch (ArrayIndexOutOfBoundsException e) { System.out.println(effects); }
+  }
+}`
+	checkOptimizedProgram(t, src, "-O2")
+}
+
+func TestNativeReductions(t *testing.T) {
+	const src = `interface Value { long read(); }
+class Item implements Value {
+  long n
+  Item(long v) { n = v; }
+  public long read() { return n * n; }
+}
+class Pure {
+  static long series(long x) {
+    if (x < 3) { return x; }
+    return series(x - 1) - series(x - 3)
+  }
+  static int distance(int x) {
+    if (x < 2) { return x; }
+    return distance(x - 1) + distance(x - 2)
+  }
+}
+class Main {
+  static int calls
+  static long counted(long x) {
+    if (x < 2) { return ++calls; }
+    return counted(x - 1) + counted(x - 2)
+  }
+  static long sum(int rounds, int[] values, Value[] objects) {
+    long total = Long.MAX_VALUE
+    for (int r = 0 : r < rounds : r++) {
+      for (int j = 0 : j < 2 : j++) { total += values[j] % 7; }
+    }
+    for (int r = 0 : r < rounds : r++) {
+      for (int j = 0 : j < 2 : j++) { total += objects[j].read(); }
+    }
+    for (int r = 0 : r < rounds : r++) {
+      for (int j = 0 : j < 2 : j++) { total += values[j] + r; }
+    }
+    for (int r = 0 : r < rounds : r++) {
+      for (int j = 0 : j < 2 : j++) { total += total + j; }
+    }
+    return total
+  }
+  static long widen(long x) { return x; }
+  static long widths(int start, int end) {
+    int i = start
+    long total = 0
+    for ( : i < end : i++) {
+      if (i == -7) { continue; }
+      String text = "x" + i + ":" + i
+      total += text.length() + widen(i)
+    }
+    return total + i
+  }
+  static int[] fresh() { return new int[65536]; }
+  static void arrays() {
+    int[] a = fresh()
+    for (int i = 0 : i < a.length : i++) { a[i] = -1; }
+    a = null
+    System.gc()
+    int[] b = fresh()
+    long sum = 0
+    for (int i = 0 : i < b.length : i++) { sum += b[i]; }
+    System.out.println(sum)
+    Object[] objects = new String[1]
+    System.out.println(objects[0] = "x")
+    objects[0] = new Object()
+  }
+  public static void main(String[] args) {
+    int[] values = {5, -8}
+    Value[] objects = {new Item(2), new Item(9)}
+    System.out.println(sum(-2, null, null))
+    System.out.println(sum(0, null, null))
+    System.out.println(sum(5, values, objects))
+    System.out.println(Pure.series(19))
+    System.out.println(Pure.distance(22))
+    System.out.println(counted(10))
+    System.out.println(calls)
+    System.out.println(widths(-12000, 11000))
+    System.out.println(widths(Integer.MIN_VALUE, -2147479000))
+    System.out.println(widths(2147479000, Integer.MAX_VALUE))
+    try { sum(1, new int[1], objects); } catch (ArrayIndexOutOfBoundsException ex) { System.out.println("bounds"); }
+    try { arrays(); } catch (ArrayStoreException ex) { System.out.println("store"); }
+  }
+}`
+	checkOptimizedProgram(t, src, "-O2")
+}
+
+func TestLoopAndStringOptimizations(t *testing.T) {
+	const src = `class Main {
+  static void measure(String prefix, long n, char c, boolean b) {
+    String only = prefix + c + n + b + "\uD83D\uDE00"
+    String kept = prefix + n
+    System.out.println(only.length() + only.length())
+    System.out.println(kept + ":" + kept.length())
+    System.out.println(("x" + n).length())
+    StringBuilder sb = new StringBuilder(0)
+    sb.append(n).append(b).append(17).insert(1, n).insert(0, b).insert(2, -9)
+    System.out.println(sb.toString() + ":" + sb.capacity())
+    StringBuffer buf = new StringBuffer(0)
+    buf.append(n).append(b).append(17).insert(1, n).insert(0, b).insert(2, -9)
+    System.out.println(buf.toString() + ":" + buf.capacity())
+  }
+  static void search() {
+    String pair = "\uD83D\uDE00"
+    String text = "a".repeat(63) + pair + "中," + "b".repeat(60) + pair + "終,"
+    for (int i = 62 : i < text.length() : i++) {
+      System.out.println((int)text.charAt(i))
+      System.out.println(text.indexOf(",", i))
+      System.out.println(text.lastIndexOf(",", i))
+      System.out.println(text.indexOf(44, i))
+      System.out.println(text.lastIndexOf(44, i))
+      System.out.println(text.indexOf(128512, i))
+      System.out.println(text.indexOf("終,", i))
+      System.out.println(text.indexOf("bbb中", i))
+      System.out.println(text.lastIndexOf(pair, i))
+      System.out.println(text.indexOf("\uDE00", i))
+      System.out.println(text.lastIndexOf(128512, i))
+      System.out.println(text.lastIndexOf(0xDE00, i))
+    }
+    System.out.println(text.substring(64, 129).length())
+    for (int i = text.length() - 1 : i >= 0 : i--) {
+      System.out.println((int)text.charAt(i))
+    }
+    System.out.println(text.indexOf("", -1))
+    System.out.println("x".repeat(33).indexOf(120, 32))
+    String joined = "\uDE00\uD83D".repeat(7)
+    System.out.println(joined.length())
+    System.out.println((int)joined.charAt(3))
+    System.out.println(joined.lastIndexOf(128512))
+    System.out.println("abc".repeat(0) + "abc".repeat(7))
+    System.out.println("\uD83D\uDE00".replace("x", "y").lastIndexOf(128512))
+    long sum = 0
+    for (int i = 0 : i < 256 : i++) {
+      String row = (i % 2 == 0 ? "中" : "ab").repeat(80) + ",終"
+      int pos = row.indexOf(",")
+      if (i % 32 == 0) { System.gc(); }
+      sum += row.charAt(pos + 1)
+      sum += row.lastIndexOf(",", pos)
+    }
+    System.out.println(sum)
+  }
+  static long count(int start, int end) {
+    long sum = 0
+    for (int i = start : i < end : i++) {
+      if (i % 3 == 0) { continue; }
+      sum += i
+    }
+    return sum
+  }
+  public static void main(String[] args) {
+    search()
+    measure(null, Long.MIN_VALUE, 'x', false)
+    measure("中", Long.MAX_VALUE, 'y', true)
+    long p = 1
+    for (int k = 0 : k < 19 : k++) {
+      measure("a", p - 1, 'a', true)
+      measure("b", -p, 'b', false)
+      if (k < 18) { p *= 10; }
+    }
+    System.out.println(count(-4096, 4097))
+    System.out.println(count(0, 4096))
+    System.out.println(count(1, 1))
+    System.out.println(count(2147479550, Integer.MAX_VALUE))
+    int limit = 9000
+    int[] a = new int[8]
+    for (int i = 0 : i < limit : i++) {
+      if (i == 2) { limit = 5; }
+      a[i] = i
+    }
+    for (int i = 0 : i < limit : i++) {
+      if (i == 3) { break; }
+      System.out.println(a[i])
+    }
+    a = new int[1]
+    try {
+      System.out.println(a[1])
+    } catch (ArrayIndexOutOfBoundsException ex) {
+      System.out.println("bounds")
+    }
+  }
+}`
+	checkOptimizedProgram(t, src, "-O1")
+}
+
+func checkOptimizedProgram(t *testing.T, src, opt string) {
+	t.Helper()
+	home := os.Getenv("TEYRU_JDK")
+	if home == "" {
+		t.Skip("set TEYRU_JDK for the JDK differential")
+	}
+	haveCC(t)
+	dir := t.TempDir()
+	const file = "Main.teyru"
+	path := filepath.Join(dir, file)
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := driver.EmitJava([]string{path}, driver.Options{})
+	if err != nil {
+		t.Fatalf("cannot translate optimization cases: %v (%v)", err, res)
+	}
+	if res.Java == nil || len(res.Java.Refusals) != 0 {
+		t.Fatalf("cannot translate optimization cases: %v", res.Diags)
+	}
+	if err := diffJDK(t, jdkTool(t, home, "javac"), jdkTool(t, home, "java"), dir, "Main", file, res.Java, opt); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestJDKDiff compiles every translatable program in tests/programs with the
 // JDK and runs it, and compares its stdout and exit status with the same
 // program compiled by this compiler.
@@ -898,7 +1161,7 @@ func TestJDKDiff(t *testing.T) {
 			}
 			translated++
 			entry, listed := allowed[name]
-			err = diffJDK(t, javac, java, dir, name, e.Name(), out.Java)
+			err = diffJDK(t, javac, java, dir, name, e.Name(), out.Java, "-O1")
 			if err == nil {
 				agreed++
 				if listed {
@@ -932,7 +1195,7 @@ func TestJDKDiff(t *testing.T) {
 // and reports the first difference between them. The returned error is prefixed
 // with the kind of difference -- `java` or `out` -- so that the allow file's
 // entry can be checked against what actually happened.
-func diffJDK(t *testing.T, javac, javabin, dir, name, file string, printed *java.Result) error {
+func diffJDK(t *testing.T, javac, javabin, dir, name, file string, printed *java.Result, opt string) error {
 	t.Helper()
 	work := t.TempDir()
 	src := filepath.Join(work, printed.File+".java")
@@ -958,7 +1221,7 @@ func diffJDK(t *testing.T, javac, javabin, dir, name, file string, printed *java
 		t.Fatal(err)
 	}
 	res, err := driver.Compile([]string{filepath.Join(dir, file)},
-		driver.Options{Out: filepath.Join(work, "teyru"), Opt: "-O1"})
+		driver.Options{Out: filepath.Join(work, "teyru"), Opt: opt})
 	if err != nil {
 		return fmt.Errorf("out: this compiler refused a program it printed Java for: %v\n%s", err, res.Diags)
 	}

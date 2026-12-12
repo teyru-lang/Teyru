@@ -112,11 +112,14 @@ type Emitter struct {
 	enumOrdinal string
 	patternVars map[*ast.InstanceOf]string
 	// matches recorded by primitive type patterns, which test the value
-	patternOK map[*ast.InstanceOf]string
-	curClass  *ast.Class
-	retType   ast.Type // declared result type of the method being emitted
-	curLambda *ast.Lambda
-	switchID  int
+	patternOK   map[*ast.InstanceOf]string
+	curClass    *ast.Class
+	initialized *ast.Class
+	memoMethod  *ast.Method
+	strip       *loopStrip
+	retType     ast.Type // declared result type of the method being emitted
+	curLambda   *ast.Lambda
+	switchID    int
 	// static type of the selector of the switch being emitted: a primitive type
 	// pattern in a case asks about a box only when the selector is a reference
 	switchSel ast.Type
@@ -140,6 +143,10 @@ type Emitter struct {
 	labelDepth map[string]int
 	// objects that can live on the C stack in the method being emitted
 	stackLocals map[*ast.Var]*ast.New
+	// Literal extents of arrays held by never-reassigned locals.
+	arrays       map[*ast.Var]arrayFacts
+	literalUnits map[*ast.Var]int
+	lengthOnly   map[*ast.Var]bool
 	// what is known about each method's receiver
 	leakCache map[*ast.Method]leakState
 	// ifaceDevirt caches devirtInterface's answer per interface method: the
@@ -1278,6 +1285,11 @@ func (e *Emitter) emitMethod(cl *ast.Class, m *ast.Method, idx int) {
 	// that catch, which the hot loops are not.
 	prevTry := e.fnTry
 	e.fnTry = blockHasTry(body)
+	if !e.split && !e.dbg.On && !cl.Prelude() && e.memoizable(m, body) {
+		e.emitMemoized(m, body)
+		e.fnTry = prevTry
+		return
+	}
 	// The method's own line, so a breakpoint on the signature has a line to
 	// stand on and the prologue before the first statement is attributed to the
 	// method rather than to whatever the generated file's line was.
@@ -1290,13 +1302,19 @@ func (e *Emitter) emitMethod(cl *ast.Class, m *ast.Method, idx int) {
 	e.stackCheck()
 	prevClass, prevRet := e.curClass, e.retType
 	prevStack := e.stackLocals
+	prevLengths := e.lengthOnly
 	e.curClass = cl
 	e.retType = m.Result
 	e.stackLocals = e.findStackLocals(body)
+	e.lengthOnly = nil
+	if body != nil && !e.fnTry && !e.libraryCode() && !m.IsCtor {
+		e.lengthOnly = e.lengthOnlyStrings(body)
+	}
 	restore := e.bindCaptures(cl)
 	defer func() {
 		e.curClass, e.retType = prevClass, prevRet
 		e.stackLocals = prevStack
+		e.lengthOnly = prevLengths
 		e.fnTry = prevTry
 		restore()
 	}()

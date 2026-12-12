@@ -772,35 +772,34 @@ int64_t ty_method_param(int64_t cm, int32_t declared, int32_t i, int32_t p) {
    and the overwhelmingly common shape is one Method invoked in a loop (a
    benchmark, a framework's dispatch), which paid that walk per call. The
    tables are immutable statics, so the resolution is a pure function of
-   (cm, declared, i) and memoizing the last answer is sound; a miss costs
-   three compares and the walk as before. Thread-local because a shared
+   (cm, declared, i). Pack the two 32-bit selectors into one comparison;
+   the lookup on a miss is unchanged. Thread-local because a shared
    cache would need a lock on the path it exists to shorten, and a racing
    overwrite would still only ever write a pointer another thread's key
    might then match against a stale slot. */
 static _Thread_local const tymethod *invoke_last_m = NULL;
 static _Thread_local int64_t invoke_last_cm = 0;
-static _Thread_local int32_t invoke_last_decl = 0;
-static _Thread_local int32_t invoke_last_i = -1;
+static _Thread_local uint64_t invoke_last_key;
 
 void *ty_method_invoke(int64_t cm, int32_t declared, int32_t i, void *self, tyarr *args) {
   const tymethod *m;
-  if (cm == invoke_last_cm && declared == invoke_last_decl && i == invoke_last_i && invoke_last_m) {
+  uint64_t key = ((uint64_t)(uint32_t)declared << 32) | (uint32_t)i;
+  if (__builtin_expect(cm == invoke_last_cm && key == invoke_last_key && invoke_last_m, 1)) {
     m = invoke_last_m;
   } else {
     m = method_at((tyclass *)(intptr_t)cm, declared, i);
     invoke_last_cm = cm;
-    invoke_last_decl = declared;
-    invoke_last_i = i;
+    invoke_last_key = key;
     invoke_last_m = m;
   }
-  void **a = args && args->len ? (void **)args->data : NULL;
-  if (args && args->len != m->nparams) {
+  if (__builtin_expect(args && args->len != m->nparams, 0)) {
     char *msg = describe(ty_class_jname(m->owner), m->name);
     ty_throw(builtin_ex(TY_ILLARG, msg ? msg : "wrong number of arguments"));
   }
-  if (!(m->kind & TY_METH_STATIC)) {
+  void **a = args && m->nparams ? (void **)args->data : NULL;
+  if (__builtin_expect(!(m->kind & TY_METH_STATIC), 1)) {
     if (!self) ty_throw(builtin_ex(TY_NPE, "invoke on null"));
-    if (!ty_instanceof(self, m->owner)) {
+    if (__builtin_expect(((tyobj *)self)->cls != m->owner, 0) && !ty_instanceof(self, m->owner)) {
       char *msg = describe(ty_class_jname(m->owner), m->name);
       ty_throw(builtin_ex(TY_ILLARG, msg ? msg : "receiver is not an instance"));
     }

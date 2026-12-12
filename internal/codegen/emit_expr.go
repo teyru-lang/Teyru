@@ -272,15 +272,10 @@ func (e *Emitter) unboxCall(v string, src ast.Type, p *ast.PrimType, box ast.Exp
 				// is (double) anInt.intValue() and not a look at the int's
 				// bytes as a double.
 				//
-				// A null reference raises here, where Java raises it: the
-				// generated call cannot test the receiver the way a call site
-				// does (the accessor reads its own field, and `this` is null
-				// only for a call the generator bound without a test), so the
-				// test is written into the statement expression.
-				n := e.tmpName()
-				call := "({ " + cname(ct.Class) + "* " + n + " = (" + cname(ct.Class) + "*)" + v + "; " +
-					n + " ? " + e.cfunc(m) + "(" + n + ") : (" + e.ctype(&ast.PrimType{Kind: kind}) +
-					")(intptr_t)" + e.npeCall(e.npeInvokeSig(m), e.npeCauseOf(box)) + "; })"
+				// GNU ?: evaluates the box once. No sibling operand can collect
+				// between the null check and the accessor's receiver binding.
+				call := e.cfunc(m) + "((" + cname(ct.Class) + "*)((void*)(" + v + ") ?: " +
+					e.npeCall(e.npeInvokeSig(m), e.npeCauseOf(box)) + "))"
 				if kind == p.Kind {
 					return call
 				}
@@ -1059,6 +1054,29 @@ func (e *Emitter) nativeIsFinal(m *ast.Method) bool {
 	return m.Owner == nil || len(m.Owner.Subclasses) == 0
 }
 
+// Only follow the left operand: even in a short-circuit expression it must
+// have run. Constants, properties and lowered expressions need not read storage.
+func (e *Emitter) initializedByRead(x ast.Expr) *ast.Class {
+	for x != nil {
+		if _, lowered := e.prog.Lowered(x); lowered {
+			return nil
+		}
+		switch v := x.(type) {
+		case *ast.Binary:
+			x = v.X
+		case *ast.Ident:
+			f, ok := v.Ref.(*ast.Field)
+			if ok && f != nil && f.Mods.Has(ast.ModStatic) && f.ConstVal == nil && !f.IsProp {
+				return f.Owner
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 // clinitCall initializes a class before its static state is touched, matching
 // Java's lazy class initialization. The initialized flag is tested inline, so
 // the common case is a load and a branch instead of a call, and a class whose
@@ -1072,7 +1090,7 @@ func (e *Emitter) nativeIsFinal(m *ast.Method) bool {
 // acquire is the plain load it always was; on a weakly ordered target it is the
 // one instruction that makes the release mean something.
 func (e *Emitter) clinitCall(cl *ast.Class) string {
-	if cl == nil || cl == e.prog.Builtins.Object || !needsClinit(cl, map[*ast.Class]bool{}) {
+	if cl == nil || cl == e.initialized || cl == e.prog.Builtins.Object || !needsClinit(cl, map[*ast.Class]bool{}) {
 		return ""
 	}
 	n := mangle(cl.Full)
@@ -1203,6 +1221,22 @@ func (e *Emitter) selectExpr(v *ast.Select) string {
 	return "0"
 }
 
+type arrayFacts struct {
+	length    int64
+	component string
+}
+
+// A new array is non-null and has a fixed length even across safepoints.
+func (e *Emitter) indexCheck(arr ast.Expr, n, k, action string, elem ast.Type) string {
+	length, nullCheck := n+"->len", ""
+	if a, fresh := e.arrays[spIdentVar(arr)]; fresh {
+		length = strconv.FormatInt(a.length, 10)
+	} else {
+		nullCheck = " if (!" + n + ") " + e.npeCall(action+npeElemName(elem)+" array", e.npeCauseOf(arr)) + ";"
+	}
+	return nullCheck + " if (" + k + " < 0 || " + k + " >= " + length + ") ty_aioobe(" + k + ", " + length + ");"
+}
+
 // boundCheck wraps an array access with the two tests Java applies, in Java's
 // order: a null reference throws NullPointerException, and a non-null array has
 // its index tested against the length, throwing ArrayIndexOutOfBoundsException.
@@ -1220,8 +1254,7 @@ func (e *Emitter) boundCheck(a, i, slot string, arrX ast.Expr, elem ast.Type) st
 	n := e.tmpName()
 	k := e.tmpName()
 	return "({ tyarr* " + n + " = (tyarr*)" + a + "; int64_t " + k + " = (int64_t)(" + i + ");" +
-		" if (!" + n + ") " + e.npeCall("load from "+npeElemName(elem)+" array", e.npeCauseOf(arrX)) + ";" +
-		" if (" + k + " < 0 || " + k + " >= " + n + "->len) ty_aioobe(" + k + ", " + n + "->len);" +
+		e.indexCheck(arrX, n, k, "load from ", elem) +
 		" (" + slot + "*)" + n + "->data + " + k + "; })"
 }
 
@@ -2006,6 +2039,17 @@ func (e *Emitter) isStringType(t ast.Type) bool {
 
 // operand coerces an operand of a numeric/bitwise operation.
 func (e *Emitter) operand(x ast.Expr, op ast.Type) string {
+	// A cast immediately consumed by unboxing has no reference result to
+	// keep across sibling evaluations. Keep the type check and null message.
+	if c, ok := x.(*ast.Cast); ok && ast.IsRef(c.X.GetType()) {
+		target, class := c.GetType().(*ast.ClassType)
+		prim, numeric := op.(*ast.PrimType)
+		_, lowered := e.prog.Lowered(c)
+		if class && numeric && !lowered && e.prog.Builtins.Unbox[target.Class] != ast.Void {
+			value := "ty_checkcast((tyobj*)" + e.exprRaw(c.X) + ", &cls_" + mangle(target.Class.Full) + ")"
+			return e.unboxCall(value, target, prim, nil)
+		}
+	}
 	v := e.expr(x)
 	if op == nil {
 		return v
@@ -2533,6 +2577,19 @@ func (e *Emitter) assignInner(v *ast.Assign, lv, read string) string {
 // temporary first. The result of the assignment is the stored value, so it is
 // the last expression of the statement expression.
 func (e *Emitter) refElemStore(ix *ast.Index, selem, val string) string {
+	// With a stable non-null array and literal index, the RHS is the only
+	// operand that can have effects. A narrower runtime component or an
+	// out-of-range index still needs the checked store after RHS evaluation.
+	if a, fresh := e.arrays[spIdentVar(ix.X)]; fresh {
+		if k, literal := spIntLiteral(ix.Index); literal {
+			if k >= 0 && k < a.length && a.component == selem {
+				return "((" + e.ctype(ix.GetType()) + ")(((void**)" + e.expr(ix.X) + "->data)[" +
+					strconv.FormatInt(k, 10) + "] = (void*)(" + val + ")))"
+			}
+			return "((" + e.ctype(ix.GetType()) + ")ty_array_set_ref((tyarr*)" + e.expr(ix.X) + ", " +
+				selem + ", " + e.expr(ix.Index) + ", (void*)(" + val + ")))"
+		}
+	}
 	n := e.tmpName()
 	k := e.tmpName()
 	v := e.tmpName()
@@ -2565,8 +2622,7 @@ func (e *Emitter) elemStore(ix *ast.Index, val string) string {
 	slot := e.elemSlot(ix.GetType())
 	return "({ tyarr* " + n + " = (tyarr*)" + e.expr(ix.X) + "; int64_t " + k + " = (int64_t)(" +
 		e.expr(ix.Index) + "); " + slot + " " + v + " = (" + slot + ")(" + val + ");" +
-		" if (!" + n + ") " + e.npeCall("store to "+npeElemName(ix.GetType())+" array", e.npeCauseOf(ix.X)) + ";" +
-		" if (" + k + " < 0 || " + k + " >= " + n + "->len) ty_aioobe(" + k + ", " + n + "->len);" +
+		e.indexCheck(ix.X, n, k, "store to ", ix.GetType()) +
 		" ((" + slot + "*)" + n + "->data)[" + k + "] = " + v + "; " + v + "; })"
 }
 
@@ -2574,6 +2630,17 @@ func (e *Emitter) elemStore(ix *ast.Index, val string) string {
 
 func (e *Emitter) callExpr(v *ast.Call) string {
 	m := v.Method
+	if m != nil && m == e.memoMethod {
+		return "memo_" + e.cfunc(m) + "(" + e.expr(v.Args[0]) + ", _memo)"
+	}
+	if v.Name == "length" && len(v.Args) == 0 {
+		if sym := spIdentVar(v.Recv); e.lengthOnly[sym] {
+			return e.localName(sym)
+		}
+		if m != nil && m.Owner != nil && m.Owner.Special == "String" && e.canMeasureConcat(v.Recv) {
+			return "((int32_t)(" + e.concatUnits(v.Recv) + "))"
+		}
+	}
 	if e.reflectionCall(m) {
 		// The member tables -- the field and method tables, and the invokers
 		// beside them -- are the one part of a class's metadata that names other
@@ -2610,6 +2677,18 @@ func (e *Emitter) callExpr(v *ast.Call) string {
 		}
 		return "0"
 	}
+	// Pick the dispatch path before rendering its operands. Rendering a call
+	// twice at every level makes a chain of n receivers cost 2^n visits.
+	_, native := nativeTable[nativeKey(m)]
+	native = native && e.nativeIsFinal(m)
+	if !native && !m.External && !v.Static && !m.IsStatic() && !v.Super {
+		if v.Recv == nil {
+			return e.implicitCall(v)
+		}
+		if (m.Selector >= 0 || m.VIndex >= 0) && !m.Mods.Has(ast.ModPrivate) {
+			return e.dispatchCall(v)
+		}
+	}
 	recv := ""
 	recvExp := ast.Expr(nil)
 	if !m.IsStatic() {
@@ -2629,68 +2708,65 @@ func (e *Emitter) callExpr(v *ast.Call) string {
 			recvExp = v.Recv
 		}
 	}
-	if _, ok := nativeTable[nativeKey(m)]; ok && e.nativeIsFinal(m) {
+	if native {
 		return e.nativeCall(m, recv, recvExp, v.Args)
 	}
-	name := e.cfunc(m)
 	a := e.argsFor(receiver(recvExp, recv), v.Args, m, v)
 	if m.External {
 		return e.callTo(a, m.Native+"(", ")")
 	}
+	name := e.cfunc(m)
 	if m.IsStatic() && !v.Super && v.Recv != nil {
 		// touching a static member initializes its class first
 		return e.callTo(a, "("+e.clinitCall(m.Owner)+name+"(", "))")
 	}
-	if v.Static || m.IsStatic() || v.Super {
-		// super calls bind statically to the superclass implementation
-		return e.callTo(a, name+"(", ")")
+	return e.callTo(a, name+"(", ")")
+}
+
+func (e *Emitter) implicitCall(v *ast.Call) string {
+	m := v.Method
+	thisCl := e.thisClass()
+	recv := e.thisExpr()
+	if m.Selector >= 0 {
+		impl := e.devirtInterface(m)
+		if impl == nil && !e.libraryCode() && finalClass(thisCl) {
+			impl = e.selectorImpl(thisCl, m.Selector)
+		}
+		if impl != nil {
+			call := e.argsFor(receiver(nil, "("+cname(impl.Owner)+"*)"+recv), v.Args, impl, v)
+			return e.callTo(call, e.cfunc(impl)+"(", ")")
+		}
 	}
-	if v.Recv == nil {
-		thisCl := e.thisClass()
-		if m.Selector >= 0 {
-			impl := e.devirtInterface(m)
-			if impl == nil && !e.libraryCode() && finalClass(thisCl) {
-				impl = e.selectorImpl(thisCl, m.Selector)
-			}
-			if impl != nil {
-				call := e.argsFor(receiver(nil, "("+cname(impl.Owner)+"*)"+recv), v.Args, impl, v)
-				return e.callTo(call, e.cfunc(impl)+"(", ")")
-			}
+	if (m.Selector >= 0 || m.VIndex >= 0) && !directBind(m) && (e.libraryCode() || !finalClass(thisCl)) {
+		plan := e.classDevirt(m)
+		if plan == nil || plan.impl != m || !plan.unique || thisCl == nil || !e.chaDirectOK(m, &ast.ClassType{Class: thisCl}) {
+			return e.virtCall(m, cname(m.Owner)+"*", recv, v.Args, v)
 		}
-		// A class method no loaded subclass overrides (classDevirt) binds
-		// directly on this too: the runtime class of this is inside the
-		// enumerated hierarchy, which chaDirectOK checks.
-		cha := false
-		if plan := e.classDevirt(m); plan != nil && plan.impl == m && plan.unique && thisCl != nil {
-			cha = e.chaDirectOK(m, &ast.ClassType{Class: thisCl})
-		}
-		if (m.Selector >= 0 || m.VIndex >= 0) && !directBind(m) && !cha &&
-			(e.libraryCode() || !finalClass(thisCl)) {
-			return e.virtCall(m, cname(m.Owner)+"*", e.thisExpr(), v.Args, v)
-		}
-		return e.callTo(a, name+"(", ")")
 	}
-	if (m.Selector >= 0 || m.VIndex >= 0) && !m.Mods.Has(ast.ModPrivate) {
-		if directBind(m) {
+	args := e.argsFor(receiver(nil, recv), v.Args, m, v)
+	return e.callTo(args, e.cfunc(m)+"(", ")")
+}
+
+func (e *Emitter) dispatchCall(v *ast.Call) string {
+	m := v.Method
+	if directBind(m) {
+		return e.bindCall(m, cname(m.Owner)+"*", v.Recv, v.Args, v)
+	}
+	if impl := e.devirtInterface(m); impl != nil {
+		return e.bindCallAs(impl, m, cname(impl.Owner)+"*", v.Recv, v.Args, v)
+	}
+	if impl := e.finalReceiverImpl(m, v.Recv.GetType()); impl != nil {
+		return e.bindCallAs(impl, m, cname(impl.Owner)+"*", v.Recv, v.Args, v)
+	}
+	if plan := e.classDevirt(m); plan != nil && plan.impl != nil {
+		if plan.impl == m && plan.unique && e.chaDirectOK(m, v.Recv.GetType()) {
 			return e.bindCall(m, cname(m.Owner)+"*", v.Recv, v.Args, v)
 		}
-		if impl := e.devirtInterface(m); impl != nil {
-			return e.bindCallAs(impl, m, cname(impl.Owner)+"*", v.Recv, v.Args, v)
+		if len(plan.same) > 0 && len(plan.same) <= maxGuardClasses {
+			return e.guardedCall(plan, m, v.Recv, v.Args, v)
 		}
-		if impl := e.finalReceiverImpl(m, v.Recv.GetType()); impl != nil {
-			return e.bindCallAs(impl, m, cname(impl.Owner)+"*", v.Recv, v.Args, v)
-		}
-		if plan := e.classDevirt(m); plan != nil && plan.impl != nil {
-			if plan.impl == m && plan.unique && e.chaDirectOK(m, v.Recv.GetType()) {
-				return e.bindCall(m, cname(m.Owner)+"*", v.Recv, v.Args, v)
-			}
-			if !e.libraryCode() && len(plan.same) > 0 && len(plan.same) <= maxGuardClasses {
-				return e.guardedCall(plan, m, v.Recv, v.Args, v)
-			}
-		}
-		return e.virtCallTemp(v.Recv, m, v.Args, v)
 	}
-	return e.callTo(a, name+"(", ")")
+	return e.virtCallTemp(v.Recv, m, v.Args, v)
 }
 
 // directBind reports whether a virtual call can be bound at compile time

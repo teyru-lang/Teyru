@@ -528,10 +528,7 @@ void *ty_sb_append_str(void *p, tystr *s) {
   sb->len += s->ulen;
   return p;
 }
-void *ty_sb_append_int(void *p, int64_t v) { return ty_sb_append_str(p, ty_str_of_long(v)); }
-void *ty_sb_append_long(void *p, int64_t v) { return ty_sb_append_str(p, ty_str_of_long(v)); }
 void *ty_sb_append_double(void *p, double v) { return ty_sb_append_str(p, ty_str_of_double(v)); }
-void *ty_sb_append_bool(void *p, int32_t v) { return ty_sb_append_str(p, ty_str_of_bool(v)); }
 /* append(char) appends one code unit, which is one unit even when it is half of
    an astral character: two of them appended in order are that character, and
    the builder's buffer says so because it holds units. */

@@ -425,9 +425,10 @@ func (e *Emitter) emitInvoker(cl *ast.Class, m *ast.Method) {
 		return
 	}
 
-	// A virtual method is called the way a call site calls it: through the
-	// receiver's own class, so that an override runs. Java's Method.invoke is a
-	// virtual call for the same reason.
+	// Method.invoke dispatches like an ordinary call. The runtime has checked
+	// self against the declaring class, so that class is the receiver bound
+	// for the same hierarchy analysis ordinary calls use. Metadata emission
+	// has no current method, so check the prelude boundary explicitly.
 	//
 	// The function pointer is cast to the method's own signature rather than to
 	// a generic one: an indirect call through a mismatched prototype is
@@ -467,6 +468,12 @@ func (e *Emitter) emitInvoker(cl *ast.Class, m *ast.Method) {
 	case m.IsStatic():
 		call = e.cfunc(m) + "(" + callArgs + ")"
 	case m.VIndex >= 0:
+		if !cl.Prelude() {
+			if plan := e.classDevirt(m); plan != nil && plan.unique && plan.impl == m && e.chaDirectOK(m, &ast.ClassType{Class: cl}) {
+				call = e.cfunc(m) + "(" + callArgs + ")"
+				break
+			}
+		}
 		call = fmt.Sprintf("((%s(*)(%s))((tyobj*)self)->cls->vtable[%d])(%s)", ret, strings.Join(ps, ", "), m.VIndex, callArgs)
 	case m.Selector >= 0:
 		call = fmt.Sprintf("((%s(*)(%s))ty_itab(self, %d))(%s)", ret, strings.Join(ps, ", "), m.Selector, callArgs)
